@@ -1,0 +1,149 @@
+using System.Security.Claims;
+using Drive.Api.Data;
+using Drive.Api.Infrastructure;
+using Drive.Contracts;
+using Drive.Contracts.Errors;
+using Drive.Contracts.Mounts;
+using Drive.Contracts.Sync;
+using Microsoft.EntityFrameworkCore;
+
+namespace Drive.Api.Endpoints;
+
+public static class LeaseEndpoints
+{
+    public static void MapLeases(this IEndpointRouteBuilder app)
+    {
+        app.MapPut(Routes.NodeLeaseTemplate, RequestAsync);
+        app.MapDelete(Routes.NodeLeaseTemplate, ReleaseAsync);
+        app.MapPost(Routes.NodeUnlockTemplate, UnlockAsync);
+        app.MapPost(Routes.MountLeasesBatchTemplate, BatchAsync);
+    }
+
+    private static async Task<IResult> RequestAsync(
+        NodeId nodeId,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        LeaseService leases,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        var (node, _) = await access.RequireNodeAsync(caller, nodeId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+
+        var outcomes = await work.RunAsync(
+            node.MountId,
+            txn => leases.GrantAsync(txn, [nodeId.Value], caller.Device, ct),
+            ct).ConfigureAwait(false);
+
+        var outcome = outcomes[0];
+        return outcome.Lease is { } lease
+            ? TypedResults.Ok(lease)
+            : throw Refusal(outcome.ErrorCode);
+    }
+
+    private static async Task<IResult> BatchAsync(
+        MountId mountId,
+        BatchLeaseRequest request,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        LeaseService leases,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        await access.RequireMountAsync(caller, mountId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+
+        var ids = request.NodeIds ?? throw ApiException.Invalid("NodeIds is required.");
+        if (ids.Count > DriveLimits.LeaseBatchMax)
+        {
+            throw ApiException.TooMany("Too many nodes in one batch.", DriveLimits.LeaseBatchMax);
+        }
+
+        if (ids.Count == 0)
+        {
+            return TypedResults.Ok(new BatchLeaseResponse([]));
+        }
+
+        var guids = ids.Select(i => i.Value).ToList();
+        var outcomes = await work.RunAsync(
+            mountId.Value,
+            txn => leases.GrantAsync(txn, guids, caller.Device, ct),
+            ct).ConfigureAwait(false);
+
+        return TypedResults.Ok(new BatchLeaseResponse(
+            outcomes.Select(o => new BatchLeaseItem(NodeId.From(o.NodeId), o.Lease, o.ErrorCode)).ToList()));
+    }
+
+    private static async Task<IResult> ReleaseAsync(
+        NodeId nodeId,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        var (node, _) = await access.RequireNodeAsync(caller, nodeId.Value, MountRole.Reader, ct, allowDeleted: true)
+            .ConfigureAwait(false);
+
+        await work.RunAsync(node.MountId, async txn =>
+        {
+            var lease = await txn.Db.Leases.AsTracking()
+                .SingleOrDefaultAsync(l => l.NodeId == nodeId.Value && l.DeviceId == caller.Device, ct)
+                .ConfigureAwait(false);
+            if (lease is null)
+            {
+                return false;
+            }
+
+            // Letting go of the file also lets go of an upload that was never going to commit.
+            await txn.Db.UploadSessions
+                .Where(s => s.NodeId == nodeId.Value && s.State == UploadState.Open)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, UploadState.Aborted), ct)
+                .ConfigureAwait(false);
+            txn.Db.Leases.Remove(lease);
+            return true;
+        }, ct).ConfigureAwait(false);
+
+        return TypedResults.NoContent();
+    }
+
+    private static async Task<IResult> UnlockAsync(
+        NodeId nodeId,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        var (node, _) = await access.RequireNodeAsync(caller, nodeId.Value, MountRole.Owner, ct).ConfigureAwait(false);
+
+        await work.RunAsync(node.MountId, async txn =>
+        {
+            var lease = await txn.Db.Leases.AsTracking()
+                .SingleOrDefaultAsync(l => l.NodeId == nodeId.Value, ct)
+                .ConfigureAwait(false);
+            await txn.Db.UploadSessions
+                .Where(s => s.NodeId == nodeId.Value && s.State == UploadState.Open)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, UploadState.Aborted), ct)
+                .ConfigureAwait(false);
+
+            if (lease is null)
+            {
+                return false;
+            }
+
+            txn.Db.Leases.Remove(lease);
+            txn.Append(new ChangeSpec(ChangeKind.LeaseRevoked, caller.Device, nodeId.Value, TargetDeviceId: lease.DeviceId));
+            return true;
+        }, ct).ConfigureAwait(false);
+
+        return TypedResults.NoContent();
+    }
+
+    private static ApiException Refusal(string? code) => code switch
+    {
+        ErrorCodes.PendingUpload => new ApiException(ErrorCodes.PendingUpload, "Another device has an upload pending for this file."),
+        ErrorCodes.InvalidRequest => ApiException.Invalid("Only files can be leased."),
+        _ => ApiException.NotFound(),
+    };
+}

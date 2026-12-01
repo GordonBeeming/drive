@@ -1,0 +1,11 @@
+**/bin/
+**/obj/
+.git/
+.dev/
+.github/
+macos/
+infra/
+tests/
+docs/
+**/*.user
+**/.vs/

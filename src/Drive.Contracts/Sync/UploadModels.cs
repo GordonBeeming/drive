@@ -54,8 +54,10 @@ public sealed record ChunkUploadResponse(
     IReadOnlyList<ContentHash> MissingChunks);
 
 /// <summary>
-/// The outcome of a commit. Committing checks that every listed chunk exists and that the chunks hash to
-/// the declared file hash, then writes the version and its change in one transaction. Repeating the commit
-/// returns the same result. Fails with <c>409 chunks_missing</c> or <c>409 version_conflict</c>.
+/// The outcome of a commit. Committing checks that every listed chunk exists, then writes the version, its
+/// chunk list and its change in one transaction. It does not read chunk content back: each chunk was
+/// hashed when it arrived, and re-reading a large file on every small edit would undo what delta sync
+/// saves. Repeating the commit returns the same result. Fails with <c>409 chunks_missing</c> or
+/// <c>409 version_conflict</c>.
 /// </summary>
 public sealed record CommitUploadResponse(NodeInfo Node, VersionInfo Version);

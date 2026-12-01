@@ -1,25 +1,29 @@
+using Drive.Api.Migrator;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging;
 
-var builder = Host.CreateApplicationBuilder(args);
-
-builder.AddServiceDefaults();
-builder.Services.AddHostedService<MigrationWorker>();
-
-await builder.Build().RunAsync();
-
-/// <summary>
-/// Applies database migrations, then stops the host so the process exits and the API can start.
-/// There is nothing to migrate until the API's model exists.
-/// </summary>
-internal sealed class MigrationWorker(
-    ILogger<MigrationWorker> logger,
-    IHostApplicationLifetime lifetime) : BackgroundService
+// An explicit entry class keeps this assembly from also exporting a top-level `Program`, which
+// the API's integration tests need to name unambiguously.
+internal static class MigratorEntry
 {
-    protected override Task ExecuteAsync(CancellationToken stoppingToken)
+    private static async Task<int> Main(string[] args)
     {
-        logger.LogInformation("No migrations to apply.");
-        lifetime.StopApplication();
-        return Task.CompletedTask;
+        if (args.Length == 0 || args[0] is not (OpsHost.MigrateVerb or OpsHost.SweepVerb))
+        {
+            await Console.Error.WriteLineAsync($"Usage: Drive.Api.Migrator <{OpsHost.MigrateVerb}|{OpsHost.SweepVerb}>");
+            return 2;
+        }
+
+        using var cancellation = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            cancellation.Cancel();
+        };
+
+        using var host = OpsHost.CreateBuilder(args[1..]).Build();
+        return args[0] == OpsHost.MigrateVerb
+            ? await host.Services.GetRequiredService<MigrateCommand>().RunAsync(cancellation.Token)
+            : await host.Services.GetRequiredService<SweepCommand>().RunAsync(cancellation.Token);
     }
 }

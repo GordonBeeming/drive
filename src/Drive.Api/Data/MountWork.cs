@@ -1,0 +1,123 @@
+using Drive.Api.Infrastructure;
+using Drive.Contracts.Nodes;
+using Drive.Contracts.Sync;
+using Microsoft.EntityFrameworkCore;
+
+namespace Drive.Api.Data;
+
+/// <summary>A change to record, before it has a sequence number.</summary>
+public sealed record ChangeSpec(
+    ChangeKind Kind,
+    Guid OriginDeviceId,
+    Guid? NodeId = null,
+    Guid? ParentId = null,
+    string? Name = null,
+    NodeKind? NodeKind = null,
+    FileVersion? Version = null,
+    Guid? TargetDeviceId = null);
+
+/// <summary>What a unit of work sees inside a mount transaction.</summary>
+public sealed class MountTxn(DriveDbContext db, Guid mountId, DateTimeOffset now, long head)
+{
+    private readonly List<ChangeSpec> _pending = [];
+
+    public DriveDbContext Db { get; } = db;
+
+    public Guid MountId { get; } = mountId;
+
+    public DateTimeOffset Now { get; } = now;
+
+    /// <summary>The mount's head sequence number when the lock was taken.</summary>
+    public long Head { get; } = head;
+
+    /// <summary>Queues a change. It gets its sequence number when the transaction ends, in queue order.</summary>
+    public void Append(ChangeSpec change) => _pending.Add(change);
+
+    internal IReadOnlyList<ChangeSpec> Pending => _pending;
+}
+
+/// <summary>
+/// Runs a write against one mount inside a transaction that also assigns change sequence numbers.
+/// <para>
+/// Why the sequence has no gaps and never goes backwards: the transaction first reads the mount row
+/// with an update lock, which it keeps until commit. Every other writer to that mount waits at that
+/// same line, so writers to a mount run one at a time, and each takes
+/// <c>HeadSeq + 1 ... HeadSeq + n</c> inside its own transaction, writes the change rows and the new
+/// <c>HeadSeq</c> together, and commits. A rollback undoes the increment as well, so a number is
+/// never consumed without its row, and because the next writer only starts after this commit, a
+/// reader can never see change N + 1 without change N. The price is that writes to one mount are
+/// serialised; writes to different mounts do not wait on each other.
+/// </para>
+/// </summary>
+public sealed class MountWork(DriveDbContext db, TimeProvider clock, ChangeSignal signal)
+{
+    public async Task<T> RunAsync<T>(Guid mountId, Func<MountTxn, Task<T>> work, CancellationToken cancellationToken)
+    {
+        var strategy = db.Database.CreateExecutionStrategy();
+
+        var result = await strategy.ExecuteAsync(async () =>
+        {
+            // A retry starts from nothing: whatever the failed attempt tracked is stale.
+            db.ChangeTracker.Clear();
+            await using var tx = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+            var heads = await db.Database
+                .SqlQuery<long>($"SELECT HeadSeq AS Value FROM Mounts WITH (UPDLOCK, ROWLOCK) WHERE Id = {mountId}")
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (heads.Count == 0)
+            {
+                throw ApiException.NotFound();
+            }
+
+            var txn = new MountTxn(db, mountId, clock.GetUtcNow(), heads[0]);
+            var value = await work(txn).ConfigureAwait(false);
+
+            var count = txn.Pending.Count;
+            if (count > 0)
+            {
+                var seq = txn.Head;
+                foreach (var spec in txn.Pending)
+                {
+                    seq++;
+                    db.Changes.Add(ToRow(mountId, seq, txn.Now, spec));
+                }
+
+                await db.Database
+                    .ExecuteSqlAsync($"UPDATE Mounts SET HeadSeq = {seq} WHERE Id = {mountId}", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return (value, count);
+        }).ConfigureAwait(false);
+
+        if (result.count > 0)
+        {
+            signal.Notify(mountId);
+        }
+
+        return result.value;
+    }
+
+    private static ChangeRow ToRow(Guid mountId, long seq, DateTimeOffset at, ChangeSpec spec) => new()
+    {
+        MountId = mountId,
+        Seq = seq,
+        Kind = spec.Kind,
+        NodeId = spec.NodeId,
+        ParentId = spec.ParentId,
+        Name = spec.Name,
+        NodeKind = spec.NodeKind,
+        VersionId = spec.Version?.Id,
+        VersionNumber = spec.Version?.Number,
+        VersionSha256 = spec.Version?.Sha256,
+        VersionSize = spec.Version?.Size,
+        VersionDeviceId = spec.Version?.DeviceId,
+        VersionCreatedAt = spec.Version?.CreatedAt,
+        OriginDeviceId = spec.OriginDeviceId,
+        TargetDeviceId = spec.TargetDeviceId,
+        At = at,
+    };
+}

@@ -18,6 +18,9 @@ var devRoot = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "..", ".."
 
 var sqlPassword = builder.AddParameter("sql-password", secret: true, value: "DevPass123!");
 
+// Signs access tokens. In Azure the same setting is a Key Vault reference; this value is for local runs only.
+var jwtSigningKey = builder.AddParameter("jwt-signing-key", secret: true, value: "local-dev-signing-key-not-for-deployment-0123456789");
+
 var database = builder.AddSqlServer("sql", sqlPassword, port: SqlPort)
     .WithDataVolume("drive-sql-data")
     .WithLifetime(ContainerLifetime.Persistent)
@@ -33,6 +36,7 @@ var blobs = builder.AddAzureStorage("storage")
 var migrator = builder.AddDotnetProject("migrator", Path.Combine(srcRoot, "Drive.Api.Migrator", "Drive.Api.Migrator.csproj"))
     .WithReference(database)
     .WaitFor(database)
+    .WithArgs("migrate")
     .WithEnvironment(DriveEnvironment.BootstrapAdminEmail, DevAdminEmail)
     .WithEnvironment(DriveEnvironment.BootstrapAdminPassword, DevAdminPassword);
 
@@ -42,6 +46,7 @@ var api = builder.AddDotnetProject("api", Path.Combine(srcRoot, "Drive.Api", "Dr
     .WaitFor(database)
     .WaitFor(blobs)
     .WaitForCompletion(migrator)
+    .WithEnvironment("Drive__Auth__SigningKey", jwtSigningKey)
     .WithHttpEndpoint(port: ApiPort, name: "api")
     .WithHttpHealthCheck("/health");
 
