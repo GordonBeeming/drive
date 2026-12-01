@@ -71,7 +71,7 @@ jobs:
 
       - name: Install xcodegen
         if: steps.macos.outputs.present == 'true'
-        run: brew install xcodegen
+        run: scripts/install-xcodegen.sh
 
       - name: Build Drive.app unsigned
         if: steps.macos.outputs.present == 'true'

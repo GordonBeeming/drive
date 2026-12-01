@@ -61,6 +61,23 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "owner=${REPO_OWNER,,}" >> "$GITHUB_OUTPUT"
 
+      # Anyone who can push a tag could otherwise publish images from any commit. The tagged commit must
+      # already be on the default branch, so it went through review.
+      - name: Require the commit to be on the default branch
+        env:
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          status="$(gh api "repos/${REPO}/compare/${DEFAULT_BRANCH}...${SHA}" --jq .status)"
+          # behind: the commit is an ancestor of the default branch. identical: it is the tip.
+          if [[ "${status}" != "behind" && "${status}" != "identical" ]]; then
+            echo "Commit ${SHA} is not on ${DEFAULT_BRANCH} (compare status: ${status})." >&2
+            exit 1
+          fi
+
       # A version belongs to one commit. This refuses a dispatch whose tag exists elsewhere and creates
       # the tag before anything is published, so a re-run can never publish different bytes under it.
       - name: Bind the version to this commit
@@ -76,6 +93,8 @@ jobs:
     needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Publishing to the registry waits behind the same environment rules as signing.
+    environment: release
     permissions:
       contents: read
       packages: write
@@ -222,7 +241,7 @@ jobs:
           lipo -info cli/drive
 
       - name: Install xcodegen
-        run: brew install xcodegen
+        run: scripts/install-xcodegen.sh
 
       - name: Import signing certificate
         env:

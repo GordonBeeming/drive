@@ -30,6 +30,10 @@ jobs:
     name: Deploy ${{ inputs.version }} to ${{ inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # A run started from any other branch is skipped before the environment's identity and secrets are
+    # released. Restrict the environment's deployment branches too: this line lives in the branch's own copy
+    # of the workflow, so only the environment setting can stop a branch that deletes it.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     # The environment makes the OIDC subject repo:<owner>/drive:environment:<name>, which is what the
     # federated credential in Entra is bound to, and lets the environment require approval.
     environment: ${{ inputs.environment }}
