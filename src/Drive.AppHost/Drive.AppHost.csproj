@@ -1,0 +1,21 @@
+<Project Sdk="Aspire.AppHost.Sdk/13.6.5">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AspireUseCliBundle>true</AspireUseCliBundle>
+    <UserSecretsId>6f0c1d0e-3d62-4a54-9a77-0d4f6a4f5e21</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Aspire.Hosting.SqlServer" />
+    <PackageReference Include="Aspire.Hosting.Azure.Storage" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Drive.Api\Drive.Api.csproj" />
+    <ProjectReference Include="..\Drive.Api.Migrator\Drive.Api.Migrator.csproj" />
+    <ProjectReference Include="..\Drive.Cli\Drive.Cli.csproj" />
+    <ProjectReference Include="..\Drive.Contracts\Drive.Contracts.csproj" IsAspireProjectResource="false" />
+  </ItemGroup>
+
+</Project>
