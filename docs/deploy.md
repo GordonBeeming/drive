@@ -235,7 +235,7 @@ A secret in Key Vault can not be edited from a laptop, because the vault has no 
 1. In the Cloudflare dashboard open the tunnel and refresh its token, which invalidates the old one.
 2. Export the new value as `DRIVE_CLOUDFLARE_TUNNEL_TOKEN` alone, run the deployment from step 5, then restart the `cloudflared` app's revision. The tunnel is down from the refresh until the restart completes.
 
-**Bootstrap admin.** It only matters until the first admin exists. Changing it afterwards changes nothing, use `drive admin user add` and password changes through the API.
+**Bootstrap admin.** It only matters until the first admin exists. Changing it afterwards changes nothing. Use `drive admin user add` and password changes through the API.
 
 ## What costs money
 
