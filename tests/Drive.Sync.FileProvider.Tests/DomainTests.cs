@@ -1,6 +1,7 @@
 using Drive.Contracts;
 using Drive.Sync.FileProvider.Tests.Support;
 using Drive.Sync.FileProvider.Wire;
+using Drive.Sync.Platform;
 using Drive.Sync.Tests.Fakes;
 
 namespace Drive.Sync.FileProvider.Tests;
@@ -122,5 +123,36 @@ public sealed class DomainTests : IAsyncLifetime
         await _daemon.WaitUntilReadyAsync(CancellationToken.None);
 
         Assert.False(_factory.LastAdapter?.StateWasReset);
+    }
+
+    [Fact]
+    public async Task A_mount_restarted_without_its_catalog_is_a_reset_view_and_deletes_nothing()
+    {
+        var mount = _server.CreateMount("Lost");
+        await _server.SeedFileAsync(mount.Id, "keep.txt", "keep"u8.ToArray());
+        await _server.SeedFileAsync(mount.Id, "dir/also.txt", "also"u8.ToArray());
+        await _daemon.AttachAsync(mount.Id.ToString(), Path.Combine(_root, "lost"), null, CancellationToken.None);
+        await _daemon.DisposeAsync();
+        await _factory.DisposeAsync();
+        foreach (var file in Directory.GetFiles(StateOf(mount), "fileprovider-catalog.db*"))
+        {
+            File.Delete(file);
+        }
+
+        _factory = FileProviderAdapterFactory.ForTesting(
+            new FileProviderOptions { GroupContainer = _system.SocketDirectory, WatchDomainFolder = false, PollInterval = TimeSpan.FromHours(1) },
+            _system, _system);
+        _daemon = new SyncDaemon(
+            _server.CreateClient(_device), _factory,
+            new DriveSyncOptions { StateDirectory = Path.Combine(_root, "s"), DeviceName = "mac", DeviceId = _device });
+
+        await _daemon.StartAsync(CancellationToken.None);
+        await _daemon.WaitUntilReadyAsync(CancellationToken.None);
+
+        Assert.True(_factory.LastAdapter?.StateWasReset);
+        Assert.Equal(LocalRootStatus.Reset, (await _factory.LastAdapter!.CheckRootAsync(CancellationToken.None)).Status);
+        Assert.NotNull(_server.Find(mount.Id, "keep.txt"));
+        Assert.NotNull(_server.Find(mount.Id, "dir/also.txt"));
+        Assert.Equal("placeholder", _daemon.GetStatus(mount.Id.ToString(), "keep.txt").Path?.State);
     }
 }

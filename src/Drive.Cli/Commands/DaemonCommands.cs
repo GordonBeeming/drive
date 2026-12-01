@@ -177,7 +177,9 @@ internal static class DaemonCommands
             text.Append('\n').Append(Formatting.Table(["MOUNT", "STATE", "QUEUE", "FILES", "PATH"], rows));
             foreach (var mount in daemon.Mounts.Where(m => m.Error is not null))
             {
-                text.Append("\n").Append(mount.Name).Append(" error: ").Append(mount.Error).Append('\n');
+                // A paused mount is holding local deletions for confirmation; its message says how many and the command.
+                var label = mount.State == "paused" ? " paused: " : " error: ";
+                text.Append("\n").Append(mount.Name).Append(label).Append(mount.Error).Append('\n');
             }
 
             foreach (var failed in daemon.Mounts.SelectMany(m => m.Failed.Select(f => (Mount: m.Name, Item: f))))

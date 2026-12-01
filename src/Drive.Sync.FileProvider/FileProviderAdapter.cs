@@ -85,6 +85,18 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     /// </summary>
     public bool StateWasReset => _catalog.WasCreated;
 
+    /// <inheritdoc />
+    /// <remarks>
+    /// The system owns the domain's folder, so there is no root to lose; what can be lost is the catalog. A catalog
+    /// created on this open knows nothing of what was there, so its view is reported as reset and the engine puts the
+    /// mount's items back instead of reading their absence as deletions. This adapter never infers a deletion from
+    /// absence itself: deletions come from the extension's own delete callbacks.
+    /// </remarks>
+    public Task<LocalRootState> CheckRootAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(StateWasReset
+            ? new LocalRootState(LocalRootStatus.Reset, $"The File Provider catalog for '{_domain}' was created afresh.")
+            : LocalRootState.ReadyState);
+
     /// <summary>The File Provider domain identifier for this mount.</summary>
     public string Domain => _domain;
 

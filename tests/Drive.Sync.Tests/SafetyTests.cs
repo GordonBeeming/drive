@@ -156,6 +156,27 @@ public sealed class SafetyTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_hold_on_local_deletions_never_holds_back_deletions_from_the_server()
+    {
+        _a = await StartAsync("a", o => o.BulkDeleteMinimum = 3);
+        await UploadedAsync(
+            _a, ("docs/one.txt", TestDevice.Random(100, 1)), ("docs/two.txt", TestDevice.Random(100, 2)), ("top.txt", TestDevice.Random(100, 3)),
+            ("other.txt", TestDevice.Random(100, 4)));
+        CountDeletes();
+        Directory.Delete(_a.PathOf("docs"), recursive: true);
+        File.Delete(_a.PathOf("top.txt"));
+        await TestDevice.EventuallyAsync(() => StatusOf(_a).State == "paused", "the local deletions to be held");
+        Assert.Contains("4 files and folders are missing", StatusOf(_a).Error, StringComparison.Ordinal);
+
+        await _server.CreateClient(DeviceId.New()).DeleteNodeAsync(_server.Find(_mount.Id, "other.txt")!.Id, CancellationToken.None);
+
+        await TestDevice.EventuallyAsync(() => !_a.Exists("other.txt"), "the server's deletion to apply while local ones are held");
+        Assert.Equal("paused", StatusOf(_a).State);
+        Assert.Equal(1, Volatile.Read(ref _deletes));
+        Assert.Equal(1, VersionOf("top.txt"));
+    }
+
+    [Fact]
     public async Task Held_deletions_clear_by_themselves_when_the_files_come_back()
     {
         _a = await StartAsync("a", o => o.BulkDeleteMinimum = 2);
