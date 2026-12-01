@@ -98,6 +98,7 @@ deviceBound.MapMounts();
 deviceBound.MapNodes();
 deviceBound.MapLeases();
 deviceBound.MapUploads();
+deviceBound.MapBatches();
 deviceBound.MapSync();
 
 app.Run();

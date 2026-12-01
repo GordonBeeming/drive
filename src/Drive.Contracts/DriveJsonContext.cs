@@ -61,6 +61,19 @@ namespace Drive.Contracts;
 [JsonSerializable(typeof(UploadStatus))]
 [JsonSerializable(typeof(ChunkUploadResponse))]
 [JsonSerializable(typeof(CommitUploadResponse))]
+// Batches
+[JsonSerializable(typeof(BatchCreateNodesRequest))]
+[JsonSerializable(typeof(BatchCreateNodeItem))]
+[JsonSerializable(typeof(BatchCreateNodesResponse))]
+[JsonSerializable(typeof(NewFile))]
+[JsonSerializable(typeof(BatchIntentItem))]
+[JsonSerializable(typeof(BatchDeclareIntentsRequest))]
+[JsonSerializable(typeof(BatchIntentResult))]
+[JsonSerializable(typeof(BatchDeclareIntentsResponse))]
+[JsonSerializable(typeof(MountChunkUploadResponse))]
+[JsonSerializable(typeof(BatchCommitRequest))]
+[JsonSerializable(typeof(BatchCommitItem))]
+[JsonSerializable(typeof(BatchCommitResponse))]
 // Errors
 [JsonSerializable(typeof(ApiProblem))]
 public sealed partial class DriveJsonContext : JsonSerializerContext

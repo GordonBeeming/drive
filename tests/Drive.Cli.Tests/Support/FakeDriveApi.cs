@@ -312,4 +312,112 @@ public sealed class FakeDriveApi : IDriveApi, IDisposable
         var data = ChunkData[hash];
         return Task.FromResult<Stream>(new MemoryStream(CorruptChunk?.Invoke(hash, data) ?? data));
     }
+
+    // Batch routes, composed from the single-item calls above so the two paths cannot drift apart.
+
+    public async Task<BatchCreateNodesResponse> CreateNodesAsync(MountId mountId, BatchCreateNodesRequest request, CancellationToken cancellationToken)
+    {
+        var items = new List<BatchCreateNodeItem>();
+        foreach (var item in request.Items)
+        {
+            try
+            {
+                items.Add(new BatchCreateNodeItem(item.Id, await CreateNodeAsync(mountId, item, cancellationToken), null));
+            }
+            catch (DriveApiException ex)
+            {
+                items.Add(new BatchCreateNodeItem(item.Id, null, ex.Code));
+            }
+        }
+
+        return new BatchCreateNodesResponse(items);
+    }
+
+    public async Task<BatchDeclareIntentsResponse> DeclareIntentsAsync(MountId mountId, BatchDeclareIntentsRequest request, CancellationToken cancellationToken)
+    {
+        var results = new List<BatchIntentResult>();
+        var missing = new List<ContentHash>();
+        foreach (var item in request.Items)
+        {
+            try
+            {
+                if (item.Create is { } create)
+                {
+                    try
+                    {
+                        await CreateNodeAsync(mountId, new CreateNodeRequest(item.NodeId, create.ParentId, create.Name, NodeKind.File), cancellationToken);
+                    }
+                    catch (DriveApiException ex) when (ex.Code == ErrorCodes.AlreadyExists)
+                    {
+                        // The node is already there; the create part of the item has nothing to do.
+                    }
+                }
+
+                var lease = await RequestLeaseAsync(item.NodeId, cancellationToken);
+                var intent = await DeclareIntentAsync(
+                    item.NodeId,
+                    new DeclareIntentRequest(item.UploadSessionId, item.BaseVersion, item.Hash, item.Size, item.Chunks),
+                    cancellationToken);
+                missing.AddRange(intent.MissingChunks.Where(h => !missing.Contains(h)));
+                results.Add(new BatchIntentResult(item.UploadSessionId, item.NodeId, intent.ExpiresAt, lease with { State = LeaseState.Declared }, null));
+            }
+            catch (DriveApiException ex)
+            {
+                results.Add(new BatchIntentResult(item.UploadSessionId, item.NodeId, null, null, ex.Code));
+            }
+        }
+
+        return new BatchDeclareIntentsResponse(results, missing);
+    }
+
+    public async Task<BatchCommitResponse> CommitUploadsAsync(MountId mountId, BatchCommitRequest request, CancellationToken cancellationToken)
+    {
+        var items = new List<BatchCommitItem>();
+        foreach (var id in request.UploadSessionIds)
+        {
+            try
+            {
+                var result = await CommitUploadAsync(id, cancellationToken);
+                if (request.ReleaseLeases)
+                {
+                    await ReleaseLeaseAsync(result.Node.Id, cancellationToken);
+                }
+
+                items.Add(new BatchCommitItem(id, result, null, null));
+            }
+            catch (DriveApiException ex)
+            {
+                items.Add(new BatchCommitItem(id, null, ex.Code, ex.Problem.MissingChunks));
+            }
+        }
+
+        return new BatchCommitResponse(items);
+    }
+
+    public async Task<MountChunkUploadResponse> UploadMountChunksAsync(MountId mountId, Stream pack, CancellationToken cancellationToken)
+    {
+        Record(nameof(UploadMountChunksAsync));
+        var stored = new List<ContentHash>();
+        var already = new List<ContentHash>();
+        var count = 0;
+        await foreach (var entry in ChunkPackReader.ReadAsync(pack, cancellationToken))
+        {
+            if (StoredChunks.Add(entry.Hash))
+            {
+                stored.Add(entry.Hash);
+                UploadedPayloadSizes[entry.Hash] = entry.Payload.Length;
+                ChunkData[entry.Hash] = entry.Payload.ToArray();
+            }
+            else
+            {
+                already.Add(entry.Hash);
+            }
+
+            count++;
+        }
+
+        PackCounts.Add(count);
+        return new MountChunkUploadResponse(stored, already);
+    }
+
 }

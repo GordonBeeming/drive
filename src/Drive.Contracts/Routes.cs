@@ -69,6 +69,12 @@ public static class Routes
     public const string VersionChunksTemplate = Prefix + "/versions/{versionId}/chunks"; // GET chunk list
     public const string MountChunkTemplate = Prefix + "/mounts/{mountId}/chunks/{hash}"; // GET chunk bytes
 
+    // Batches
+    public const string MountNodesBatchTemplate = Prefix + "/mounts/{mountId}/nodes/batch";           // POST
+    public const string MountIntentsBatchTemplate = Prefix + "/mounts/{mountId}/uploads/batch";       // POST
+    public const string MountChunksTemplate = Prefix + "/mounts/{mountId}/chunks";                    // PUT chunk pack
+    public const string MountCommitBatchTemplate = Prefix + "/mounts/{mountId}/uploads/commit-batch"; // POST
+
     // Health, outside the versioned prefix
     public const string Health = "/health";
     public const string Alive = "/alive";
@@ -78,6 +84,10 @@ public static class Routes
     public static string MountMember(MountId id, UserId userId) =>
         Format(MountMemberTemplate, (Params.MountId, id), (Params.UserId, userId));
     public static string MountNodes(MountId id) => Format(MountNodesTemplate, (Params.MountId, id));
+    public static string MountNodesBatch(MountId id) => Format(MountNodesBatchTemplate, (Params.MountId, id));
+    public static string MountIntentsBatch(MountId id) => Format(MountIntentsBatchTemplate, (Params.MountId, id));
+    public static string MountChunks(MountId id) => Format(MountChunksTemplate, (Params.MountId, id));
+    public static string MountCommitBatch(MountId id) => Format(MountCommitBatchTemplate, (Params.MountId, id));
     public static string Node(NodeId id) => Format(NodeTemplate, (Params.NodeId, id));
 
     public static string NodeChildren(NodeId id, string? cursor = null, int? limit = null) =>
@@ -146,7 +156,7 @@ public static class DriveMediaTypes
     public const string Json = "application/json";
     public const string ProblemJson = "application/problem+json";
 
-    /// <summary>Request body of <c>PUT /v1/uploads/{id}/chunks</c>; see <see cref="ChunkPack"/>.</summary>
+    /// <summary>Request body of <c>PUT /v1/uploads/{id}/chunks</c> and <c>PUT /v1/mounts/{id}/chunks</c>; see <see cref="ChunkPack"/>.</summary>
     public const string ChunkPack = "application/vnd.drive.chunk-pack";
 
     /// <summary>Response body of a chunk download: the chunk's raw bytes.</summary>

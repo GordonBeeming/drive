@@ -156,7 +156,7 @@ public static class UploadEndpoints
         }
     }
 
-    private static IReadOnlyList<ChunkRef> ValidateIntent(DeclareIntentRequest request)
+    internal static IReadOnlyList<ChunkRef> ValidateIntent(DeclareIntentRequest request)
     {
         var chunks = request.Chunks ?? throw ApiException.Invalid("Chunks is required.");
         if (chunks.Count > DriveLimits.ChunkListMax)
@@ -251,22 +251,8 @@ public static class UploadEndpoints
             throw new ApiException(ErrorCodes.UploadExpired, "The upload session is no longer open.");
         }
 
-        if (http.ContentLength > DriveLimits.RequestMaxBytes)
-        {
-            throw ApiException.TooMany("The request body is larger than the request limit.", DriveLimits.RequestMaxBytes);
-        }
-
-        if (http.ContentType is null || !http.ContentType.StartsWith(DriveMediaTypes.ChunkPack, StringComparison.OrdinalIgnoreCase))
-        {
-            throw ApiException.Invalid("The body must be a chunk pack.");
-        }
-
         // The whole pack is read and checked before anything is stored, so a bad pack leaves no trace.
-        var entries = new List<ChunkPackEntry>();
-        await foreach (var entry in ChunkPackReader.ReadAsync(new LimitedStream(http.Body, DriveLimits.RequestMaxBytes), ct).ConfigureAwait(false))
-        {
-            entries.Add(entry);
-        }
+        var entries = await ReadPackAsync(http, ct).ConfigureAwait(false);
 
         var hashes = entries.Select(e => e.Hash.Hex).ToList();
         var listed = await db.UploadSessionChunks
@@ -284,31 +270,7 @@ public static class UploadEndpoints
             }
         }
 
-        var present = (await db.Chunks
-            .Where(c => c.MountId == session.MountId && hashes.Contains(c.Sha256))
-            .Select(c => c.Sha256)
-            .ToListAsync(ct)
-            .ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
-
-        var stored = new List<ContentHash>();
-        var already = new List<ContentHash>();
-        foreach (var entry in entries)
-        {
-            if (present.Contains(entry.Hash.Hex))
-            {
-                already.Add(entry.Hash);
-                continue;
-            }
-
-            await store.PutAsync(session.MountId, entry.Hash, entry.Payload, ct).ConfigureAwait(false);
-            var inserted = await db.Database.ExecuteSqlAsync($"""
-                INSERT INTO Chunks (MountId, Sha256, Size, CreatedAt)
-                SELECT {session.MountId}, {entry.Hash.Hex}, {entry.Payload.Length}, {now}
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM Chunks WITH (UPDLOCK, HOLDLOCK) WHERE MountId = {session.MountId} AND Sha256 = {entry.Hash.Hex})
-                """, ct).ConfigureAwait(false);
-            (inserted == 1 ? stored : already).Add(entry.Hash);
-        }
+        var (stored, already) = await StoreEntriesAsync(db, store, session.MountId, entries, now, ct).ConfigureAwait(false);
 
         // Progress keeps the intent, and the lease it holds, alive.
         var expires = now.AddHours(DriveLimits.IntentExpiryHours);
@@ -323,6 +285,70 @@ public static class UploadEndpoints
 
         var missing = await MissingAsync(db, session.Id, session.MountId, ct).ConfigureAwait(false);
         return TypedResults.Ok(new ChunkUploadResponse(stored, already, missing));
+    }
+
+    /// <summary>
+    /// Writes each chunk the mount does not have yet, blob first and row second, and reports what was stored and
+    /// what was already there. Two uploads racing for one chunk both end with it present; only one counts it stored.
+    /// </summary>
+    internal static async Task<(List<ContentHash> Stored, List<ContentHash> Already)> StoreEntriesAsync(
+        DriveDbContext db,
+        IChunkStore store,
+        Guid mountId,
+        IReadOnlyList<ChunkPackEntry> entries,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var hashes = entries.Select(e => e.Hash.Hex).ToList();
+        var present = (await db.Chunks
+            .Where(c => c.MountId == mountId && hashes.Contains(c.Sha256))
+            .Select(c => c.Sha256)
+            .ToListAsync(ct)
+            .ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
+
+        var stored = new List<ContentHash>();
+        var already = new List<ContentHash>();
+        foreach (var entry in entries)
+        {
+            if (present.Contains(entry.Hash.Hex))
+            {
+                already.Add(entry.Hash);
+                continue;
+            }
+
+            await store.PutAsync(mountId, entry.Hash, entry.Payload, ct).ConfigureAwait(false);
+            var inserted = await db.Database.ExecuteSqlAsync($"""
+                INSERT INTO Chunks (MountId, Sha256, Size, CreatedAt)
+                SELECT {mountId}, {entry.Hash.Hex}, {entry.Payload.Length}, {now}
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM Chunks WITH (UPDLOCK, HOLDLOCK) WHERE MountId = {mountId} AND Sha256 = {entry.Hash.Hex})
+                """, ct).ConfigureAwait(false);
+            (inserted == 1 ? stored : already).Add(entry.Hash);
+        }
+
+        return (stored, already);
+    }
+
+    /// <summary>Reads a whole chunk pack from the request, enforcing the type and the 8 MiB cap, before anything is stored.</summary>
+    internal static async Task<List<ChunkPackEntry>> ReadPackAsync(HttpRequest http, CancellationToken ct)
+    {
+        if (http.ContentLength > DriveLimits.RequestMaxBytes)
+        {
+            throw ApiException.TooMany("The request body is larger than the request limit.", DriveLimits.RequestMaxBytes);
+        }
+
+        if (http.ContentType is null || !http.ContentType.StartsWith(DriveMediaTypes.ChunkPack, StringComparison.OrdinalIgnoreCase))
+        {
+            throw ApiException.Invalid("The body must be a chunk pack.");
+        }
+
+        var entries = new List<ChunkPackEntry>();
+        await foreach (var entry in ChunkPackReader.ReadAsync(new LimitedStream(http.Body, DriveLimits.RequestMaxBytes), ct).ConfigureAwait(false))
+        {
+            entries.Add(entry);
+        }
+
+        return entries;
     }
 
     private static async Task<IResult> CommitAsync(
