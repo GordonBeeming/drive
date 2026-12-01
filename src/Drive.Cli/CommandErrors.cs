@@ -76,6 +76,31 @@ internal static class CommandRunner
             context.Console.Error.WriteLine($"error: {ex.Message}");
             return ExitCodes.Failure;
         }
+        catch (DaemonNotRunningException ex)
+        {
+            context.Console.Error.WriteLine($"error: {ex.Message}");
+            return ExitCodes.Failure;
+        }
+        catch (Drive.Sync.Control.ControlException ex)
+        {
+            context.Console.Error.WriteLine($"error: {ex.Code}: {ex.Message}");
+            return ExitCodes.Failure;
+        }
+        catch (Drive.Sync.DaemonAlreadyRunningException ex)
+        {
+            context.Console.Error.WriteLine($"error: {ex.Message}");
+            return ExitCodes.Failure;
+        }
+        catch (AdapterUnavailableException ex)
+        {
+            context.Console.Error.WriteLine($"error: {ex.Message}");
+            return ExitCodes.Failure;
+        }
+        catch (IOException ex) when (ex is not FileNotFoundException)
+        {
+            context.Console.Error.WriteLine($"error: {ex.Message}");
+            return ExitCodes.Failure;
+        }
         catch (InvalidDataException ex)
         {
             context.Console.Error.WriteLine($"error: {ex.Message}");
