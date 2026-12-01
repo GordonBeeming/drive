@@ -1,0 +1,158 @@
+using Drive.Api.Migrator;
+using Drive.Contracts;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Time.Testing;
+
+namespace Drive.Api.Tests.Infrastructure;
+
+/// <summary>
+/// The API hosted in memory against a fresh database and blob container. The clock is fake so intent
+/// and lease expiry can be tested without waiting, and the schema comes from the real migrator.
+/// </summary>
+public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
+{
+    public const string AdminEmail = "admin@test.local";
+    public const string AdminPassword = "TestAdmin123!";
+    public const string CurrentKey = "current-signing-key-for-tests-0123456789abcdef";
+    public const string PreviousKey = "previous-signing-key-for-tests-0123456789abcdef";
+
+    private readonly Dictionary<string, string?> _settings;
+
+    public ApiFactory()
+        : this(null)
+    {
+    }
+
+    internal ApiFactory(Dictionary<string, string?>? overrides)
+    {
+        _settings = new Dictionary<string, string?>
+        {
+            ["Drive:Auth:SigningKey"] = CurrentKey,
+            ["Drive:Auth:PreviousSigningKey"] = PreviousKey,
+            ["Logging:LogLevel:Microsoft.AspNetCore.Authentication"] = "Information",
+            ["Drive:RateLimit:PermitPerMinute"] = "100000",
+            ["Drive:RateLimit:AnonymousPermitPerMinute"] = "100000",
+            ["Drive:LongPollSeconds"] = "3",
+            ["Drive:LongPollRecheckMilliseconds"] = "200",
+            [Drive.Contracts.DriveEnvironment.BootstrapAdminEmail] = AdminEmail,
+            [Drive.Contracts.DriveEnvironment.BootstrapAdminPassword] = AdminPassword,
+        };
+        foreach (var (key, value) in overrides ?? [])
+        {
+            _settings[key] = value;
+        }
+    }
+
+    public FakeTimeProvider Clock { get; } = new(DateTimeOffset.UtcNow);
+
+    public string DatabaseName { get; } = "drive_" + Guid.NewGuid().ToString("N");
+
+    public string ContainerName { get; } = "t" + Guid.NewGuid().ToString("N");
+
+    public string ConnectionString { get; private set; } = string.Empty;
+
+    public string BlobConnectionString { get; private set; } = string.Empty;
+
+    public async ValueTask InitializeAsyncCore()
+    {
+        var containers = await Containers.GetAsync();
+
+        await using (var master = new SqlConnection(containers.Sql.GetConnectionString()))
+        {
+            await master.OpenAsync();
+            await using var create = master.CreateCommand();
+            create.CommandText = $"CREATE DATABASE [{DatabaseName}]";
+            await create.ExecuteNonQueryAsync();
+        }
+
+        ConnectionString = new SqlConnectionStringBuilder(containers.Sql.GetConnectionString())
+        {
+            InitialCatalog = DatabaseName,
+        }.ConnectionString;
+        BlobConnectionString = containers.Azurite.GetConnectionString();
+
+        _settings["ConnectionStrings:drivedb"] = ConnectionString;
+        _settings.TryAdd("ConnectionStrings:blobs", BlobConnectionString);
+        _settings["Drive:Storage:Container"] = ContainerName;
+
+        var migrate = BuildOps();
+        using var host = migrate.Build();
+        var exit = await host.Services.GetRequiredService<MigrateCommand>().RunAsync(CancellationToken.None);
+        Assert.Equal(0, exit);
+    }
+
+    async Task IAsyncLifetime.InitializeAsync() => await InitializeAsyncCore();
+
+    async Task IAsyncLifetime.DisposeAsync() => await base.DisposeAsync();
+
+    /// <summary>A migrator host over the same database, storage and clock, for running a verb in a test.</summary>
+    public Microsoft.Extensions.Hosting.HostApplicationBuilder BuildOps(Action<SweepOptions>? sweep = null)
+    {
+        var builder = OpsHost.CreateBuilder([]);
+        builder.Configuration.AddInMemoryCollection(_settings);
+        builder.Services.AddSingleton<TimeProvider>(Clock);
+        if (sweep is not null)
+        {
+            builder.Services.Configure(sweep);
+        }
+
+        return builder;
+    }
+
+    public async Task<SweepReport> SweepAsync(Action<SweepOptions>? configure = null)
+    {
+        using var host = BuildOps(configure).Build();
+        return await host.Services.GetRequiredService<SweepCommand>().RunReportAsync(CancellationToken.None);
+    }
+
+    /// <summary>Moves the clock and renews each user's access token, which the move would otherwise expire.</summary>
+    public async Task AdvanceAsync(TimeSpan by, params TestUser[] users)
+    {
+        Clock.Advance(by);
+        foreach (var user in users)
+        {
+            await user.RenewAsync();
+        }
+    }
+
+    /// <summary>Runs a statement directly, for setting up states the API itself never produces.</summary>
+    public async Task ExecuteAsync(string sql)
+    {
+        await using var connection = new SqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        await command.ExecuteNonQueryAsync();
+    }
+
+    public async Task<bool> BlobExistsAsync(MountId mount, ContentHash hash)
+    {
+        var container = new Azure.Storage.Blobs.BlobContainerClient(BlobConnectionString, ContainerName);
+        return await container.GetBlobClient($"chunks/{mount}/{hash.Hex}").ExistsAsync();
+    }
+
+    public T WithDb<T>(Func<Drive.Api.Data.DriveDbContext, T> read)
+    {
+        using var scope = Services.CreateScope();
+        return read(scope.ServiceProvider.GetRequiredService<Drive.Api.Data.DriveDbContext>());
+    }
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        foreach (var (key, value) in _settings)
+        {
+            builder.UseSetting(key, value);
+        }
+
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<TimeProvider>();
+            services.AddSingleton<TimeProvider>(Clock);
+        });
+    }
+}
