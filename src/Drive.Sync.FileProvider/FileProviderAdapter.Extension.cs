@@ -82,6 +82,22 @@ public sealed partial class FileProviderAdapter
 
     private ExtensionReply List(WireRequest request)
     {
+        if (request.Parent == WireIds.WorkingSet)
+        {
+            // The working set must hold every item the system keeps track of, and the system keeps track of any item it
+            // has been told about, so it is all of them. Paged by identifier.
+            var limitAll = Math.Clamp(request.Limit ?? DefaultListLimit, 1, MaxListLimit);
+            var everything = _catalog.AllItems(request.Cursor, limitAll + 1);
+            var moreAll = everything.Count > limitAll;
+            var pageAll = moreAll ? everything.Take(limitAll).ToList() : [.. everything];
+            return ExtensionReply.Of(new WireReply
+            {
+                Id = request.Id,
+                Items = [.. pageAll.Select(ToWire)],
+                Cursor = moreAll ? pageAll[^1].Id : null,
+            });
+        }
+
         var parent = _catalog.Get(ItemId(request.Parent));
         if (parent is not { IsDirectory: true })
         {
@@ -328,7 +344,7 @@ public sealed partial class FileProviderAdapter
         var row = _catalog.Update(found.Id, r => r with { ChangeSeq = 1 }) ?? found;
         if (!row.IsDirectory)
         {
-            row = await ReplaceContentsAsync(row, path, payload, ct).ConfigureAwait(false);
+            row = await ReplaceContentsAsync(row, path, payload, request.Mtime, null, ct).ConfigureAwait(false);
         }
 
         _log.LogDebug("The system reported {Path}, which the daemon had already found.", path);
@@ -368,7 +384,7 @@ public sealed partial class FileProviderAdapter
         var path = _catalog.PathOf(id) ?? oldPath;
         if (fields.Contains(WireFields.Contents, StringComparer.Ordinal) && !row.IsDirectory)
         {
-            row = await ReplaceContentsAsync(row, path, payload, ct).ConfigureAwait(false);
+            row = await ReplaceContentsAsync(row, path, payload, request.ContentMtime, request.BaseContentVersion, ct).ConfigureAwait(false);
             TrackSoon(path);
         }
 
@@ -436,7 +452,8 @@ public sealed partial class FileProviderAdapter
     /// Takes the new content of a file. Content the engine already has (the watcher saw the edit first, or the
     /// system replays a modify) changes nothing, so the engine is not asked to upload it twice.
     /// </summary>
-    private async Task<ItemRow> ReplaceContentsAsync(ItemRow row, string path, Stream payload, CancellationToken ct)
+    private async Task<ItemRow> ReplaceContentsAsync(
+        ItemRow row, string path, Stream payload, double? contentMtime, string? baseContentVersion, CancellationToken ct)
     {
         var temp = Path.Combine(_stagingDirectory, Guid.NewGuid().ToString("N") + ".part");
         string hash;
@@ -451,6 +468,8 @@ public sealed partial class FileProviderAdapter
             throw;
         }
 
+        // Read the row again: the poll or the engine may have moved on while the bytes were arriving.
+        row = _catalog.Get(row.Id) ?? row;
         var known = row.CurrentHash;
         if (string.Equals(hash, known, StringComparison.Ordinal) || (known is null && string.Equals(hash, row.CleanHash, StringComparison.Ordinal)))
         {
@@ -458,23 +477,57 @@ public sealed partial class FileProviderAdapter
             return _catalog.Update(row.Id, r => r with { ContentVersion = ContentVersionOfHash(hash), CurrentHash = hash }) ?? row;
         }
 
-        var final = Path.Combine(_stagingDirectory, row.Id + ".p");
+        // A delivery that started from an older version than the one this daemon last gave the system, while newer
+        // content is waiting for upload, is a replay of an earlier save. The newer save stays.
+        if (row.StagedKind == StagedKind.Pending && !string.IsNullOrEmpty(baseContentVersion)
+            && !string.Equals(baseContentVersion, row.ContentVersion, StringComparison.Ordinal))
+        {
+            _log.LogDebug("Ignoring a replayed save of {Path}: it started from {Base}, the file is at {Current}.", path, baseContentVersion, row.ContentVersion);
+            TryDelete(temp);
+            return row;
+        }
+
+        // The folder is also read by the poll. Bytes there that differ from this delivery and were saved after the
+        // delivered content was are a newer save; the delivery is the older one.
+        if (_domainPath is not null && contentMtime is { } delivered
+            && _fs.Stat(LocalFile(_domainPath, path)) is { IsDirectory: false, IsDataless: false } onDisk
+            && (onDisk.ModifiedTicks / (double)TimeSpan.TicksPerSecond) > delivered + 0.002
+            && !string.Equals(await ContentHash.OfFileAsync(LocalFile(_domainPath, path), ct).ConfigureAwait(false), hash, StringComparison.Ordinal))
+        {
+            _log.LogDebug("Ignoring a save of {Path} that the folder has since replaced with a newer one.", path);
+            TryDelete(temp);
+            return row;
+        }
+
+        // Each delivery is its own immutable file, so an upload reading the previous one is never overwritten.
+        var final = Path.Combine(_stagingDirectory, $"{row.Id}.{hash[..16]}.p");
         File.Move(temp, final, overwrite: true);
         var ticks = (new FileInfo(final).LastWriteTimeUtc - DateTime.UnixEpoch).Ticks;
-        var updated = _catalog.Update(row.Id, r => r with
+        string? previous = null;
+        var updated = _catalog.Update(row.Id, r =>
         {
-            Size = length,
-            ContentVersion = ContentVersionOfHash(hash),
-            CurrentHash = hash,
-            HashedSize = length,
-            HashedTicks = ticks,
-            StagedPath = final,
-            StagedKind = StagedKind.Pending,
+            previous = r.StagedPath is { } p && !string.Equals(p, final, StringComparison.Ordinal) && r.StagedKind != StagedKind.None ? p : null;
+            return r with
+            {
+                Size = length,
+                ContentVersion = ContentVersionOfHash(hash),
+                CurrentHash = hash,
+                HashedSize = length,
+                HashedTicks = ticks,
+                Mtime = contentMtime ?? r.Mtime,
+                StagedPath = final,
+                StagedKind = StagedKind.Pending,
+            };
         });
         if (updated is null)
         {
             TryDelete(final);
             return row;
+        }
+
+        if (previous is not null)
+        {
+            TryDelete(previous);
         }
 
         await ReportAsync(new LocalEvent(LocalEventKind.Modified, path), ct).ConfigureAwait(false);

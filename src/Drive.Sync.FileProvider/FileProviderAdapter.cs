@@ -372,32 +372,42 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             return null;
         }
 
+        Source? disk = null;
         if (_domainPath is not null)
         {
             var full = LocalFile(_domainPath, path);
             if (_fs.Stat(full) is { IsDirectory: false, IsDataless: false } info)
             {
-                return new Source(full, info.Size, info.ModifiedTicks);
+                disk = new Source(full, info.Size, info.ModifiedTicks);
             }
         }
 
-        if (row.StagedPath is { } staged && StagedIsLive(row))
+        Source? staged = null;
+        if (row.StagedPath is { } stagedPath && StagedIsLive(row))
         {
             try
             {
-                var file = new FileInfo(staged);
+                var file = new FileInfo(stagedPath);
                 if (file.Exists)
                 {
-                    return new Source(staged, file.Length, (file.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks);
+                    staged = new Source(stagedPath, file.Length, (file.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks);
                 }
             }
             catch (IOException)
             {
-                return null;
+                return disk;
             }
         }
 
-        return null;
+        // A save the system handed over is acknowledged, so it is the content until the folder shows something newer
+        // (the folder poll supersedes it then). A folder copy that merely predates it must not be uploaded in its place;
+        // a folder copy that is the same bytes (its stat is the one the hash was taken at) reads just as well.
+        if (staged is not null && row.StagedKind == StagedKind.Pending)
+        {
+            return disk is { } d && row.HashedSize == d.Size && row.HashedTicks == d.Ticks ? disk : staged;
+        }
+
+        return disk ?? staged;
     }
 
     private bool StagedIsLive(ItemRow row) =>
@@ -488,10 +498,19 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
 
         if (existing is null)
         {
+            // A node id names one item. When the node's file was moved aside (an edit kept as a conflict copy) that item
+            // is the moved file and carries the user's bytes, so the placeholder that takes the name back is a new item.
+            var taken = false;
+            if (engineId is not null && _catalog.Get(engineId) is not null)
+            {
+                taken = true;
+                _catalog.Update(engineId, r => r with { EngineId = null });
+            }
+
             var seq = _catalog.NextSeq();
             _catalog.Save(new ItemRow
             {
-                Id = engineId ?? NewProvisionalId(),
+                Id = engineId is null || taken ? NewProvisionalId() : engineId,
                 Parent = parent.Id,
                 Name = name,
                 IsDirectory = isDir,
@@ -703,8 +722,20 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     }
 
     /// <inheritdoc />
-    public Task MoveAsync(string fromPath, string toPath, CancellationToken cancellationToken)
+    public async Task MoveAsync(string fromPath, string toPath, CancellationToken cancellationToken)
     {
+        // A file moved aside as a conflict copy holds an edit that exists nowhere else. The system renames its own copy
+        // some time after the catalog says so, and until then the new path has no file, so the bytes are staged first.
+        if (_catalog.FindByPath(fromPath) is { IsDirectory: false } moving && SourceOf(moving, fromPath) is { } content
+            && !content.FilePath.StartsWith(_stagingDirectory, StringComparison.Ordinal))
+        {
+            var hash = await CurrentHashAsync(moving, content, cancellationToken).ConfigureAwait(false);
+            if (!string.Equals(hash, moving.CleanHash, StringComparison.Ordinal))
+            {
+                await StagePendingCopyAsync(moving, content, hash, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         var moved = _catalog.InTransaction(() =>
         {
             var row = _catalog.FindByPath(fromPath);
@@ -740,8 +771,43 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         {
             NotifyChanged();
         }
+    }
 
-        return Task.CompletedTask;
+    /// <summary>Keeps an immutable copy of local bytes, named by their hash, as the pending content of an item.</summary>
+    private async Task StagePendingCopyAsync(ItemRow row, Source content, string hash, CancellationToken ct)
+    {
+        var final = Path.Combine(_stagingDirectory, $"{row.Id}.{hash[..16]}.p");
+        var temp = Path.Combine(_stagingDirectory, Guid.NewGuid().ToString("N") + ".part");
+        try
+        {
+            await using (var input = new FileStream(content.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.Asynchronous))
+            await using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
+            {
+                var (copied, _) = await ContentHash.CopyAsync(input, output, ct).ConfigureAwait(false);
+                if (!string.Equals(copied, hash, StringComparison.Ordinal))
+                {
+                    throw new IOException($"'{row.Name}' changed while it was being kept; it will be looked at again.");
+                }
+            }
+
+            File.Move(temp, final, overwrite: true);
+        }
+        catch
+        {
+            TryDelete(temp);
+            throw;
+        }
+
+        string? old = null;
+        _catalog.Update(row.Id, r =>
+        {
+            old = r.StagedPath is { } p && !string.Equals(p, final, StringComparison.Ordinal) ? p : null;
+            return r with { StagedPath = final, StagedKind = StagedKind.Pending, CurrentHash = hash };
+        });
+        if (old is not null)
+        {
+            TryDelete(old);
+        }
     }
 
     /// <inheritdoc />
@@ -830,20 +896,26 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             return;
         }
 
+        // The engine only calls this when the file it uploaded is still the file it sees, so what is read now is what
+        // was confirmed. Anything newer that was staged since (a different hash) stays pending and stays current.
         var hash = await CurrentHashAsync(row, source, cancellationToken).ConfigureAwait(false);
-        var systemHoldsContent = _domainPath is not null
-            && _fs.Stat(LocalFile(_domainPath, path)) is { IsDirectory: false, IsDataless: false };
+        var diskHasIt = _domainPath is not null
+            && _fs.Stat(LocalFile(_domainPath, path)) is { IsDirectory: false, IsDataless: false } onDisk
+            && string.Equals(
+                await ContentHash.OfFileAsync(LocalFile(_domainPath, path), cancellationToken).ConfigureAwait(false), hash, StringComparison.Ordinal)
+            && onDisk.Size == source.Size;
         string? discard = null;
         _catalog.Update(row.Id, r =>
         {
-            var keep = r.StagedKind == StagedKind.Pending && !systemHoldsContent;
-            discard = keep ? null : r.StagedKind == StagedKind.Pending ? r.StagedPath : null;
+            var confirmsPending = r.StagedKind == StagedKind.Pending && string.Equals(r.CurrentHash, hash, StringComparison.Ordinal);
+            var release = confirmsPending && diskHasIt;
+            discard = release ? r.StagedPath : null;
             return r with
             {
                 CleanHash = hash,
-                CurrentHash = hash,
-                StagedPath = keep || r.StagedKind == StagedKind.Hydrated ? r.StagedPath : null,
-                StagedKind = keep || r.StagedKind == StagedKind.Hydrated ? r.StagedKind : StagedKind.None,
+                CurrentHash = string.Equals(r.CurrentHash, hash, StringComparison.Ordinal) || r.StagedKind != StagedKind.Pending ? hash : r.CurrentHash,
+                StagedPath = release ? null : r.StagedPath,
+                StagedKind = release ? StagedKind.None : r.StagedKind,
             };
         });
 

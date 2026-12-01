@@ -339,6 +339,11 @@ public sealed class SyncDaemon : IAsyncDisposable
         {
             engine = FindEngine(mount);
             var unsynced = engine.UnsyncedPaths();
+            if (!force && engine.Adapter is IDetachableAdapter looking)
+            {
+                unsynced = [.. unsynced.Union(await looking.FindUnsyncedAsync(cancellationToken).ConfigureAwait(false)).Order(StringComparer.Ordinal)];
+            }
+
             if (unsynced.Count > 0 && !force)
             {
                 var shown = string.Join(", ", unsynced.Take(5));

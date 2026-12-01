@@ -1,0 +1,173 @@
+using Drive.Sync.FileProvider.Tests.Support;
+using Drive.Sync.FileProvider.Wire;
+using Drive.Sync.Tests.Fakes;
+
+namespace Drive.Sync.FileProvider.Tests;
+
+/// <summary>
+/// A save the system has acknowledged must reach the server whatever order the system's callbacks, the folder poll and
+/// the engine's uploads happen in, and an older replay must never replace a newer save.
+/// </summary>
+public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFixture>
+{
+    private ExtensionClient Extension => mount.Extension;
+
+    private static double Now() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+
+    /// <summary>A file the user made in the folder, uploaded and clean.</summary>
+    private async Task<(Wire.WireItem Item, string Path)> CleanFileAsync(string name, byte[] content)
+    {
+        await File.WriteAllBytesAsync(mount.System.FullPath(name), content);
+        var item = await Extension.CreateAsync(WireIds.Root, name, content);
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion(name) == 1, $"{name} on the server");
+        await TestDevice.EventuallyAsync(
+            () => mount.Ours.GetStatus(null, Path.Combine(mount.LinkPath, name)).Path?.State == "hot", $"{name} clean");
+        return (item, name);
+    }
+
+    private Task PollUntilAsync(Func<bool> condition, string what) =>
+        TestDevice.EventuallyAsync(async () =>
+        {
+            await mount.Adapter.PollNowAsync();
+            return condition();
+        }, what);
+
+    [Fact]
+    public async Task A_save_is_uploaded_even_when_the_folder_still_holds_an_older_copy()
+    {
+        var (item, name) = await CleanFileAsync("stale-disk.txt", TestDevice.Random(2000, 1));
+        var saved = TestDevice.Random(2200, 2);
+
+        // The system's callback carries the new bytes; its folder copy has not caught up.
+        await Extension.ModifyContentsAsync(item.Id, saved);
+
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion(name) == 2, "the acknowledged save on the server");
+        Assert.Equal(saved, mount.Server.ReadFile(mount.Mount.Id, name));
+    }
+
+    [Fact]
+    public async Task A_save_that_arrives_while_the_previous_one_uploads_is_not_lost_when_that_upload_finishes()
+    {
+        var (item, name) = await CleanFileAsync("overlap.txt", TestDevice.Random(2000, 3));
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        mount.Server.Hook = async (device, call, ct) =>
+        {
+            if (device == mount.OurDevice && call == "UploadChunksAsync")
+            {
+                await gate.Task.WaitAsync(ct);
+            }
+        };
+        try
+        {
+            var declared = mount.Server.IntentsDeclared;
+            await Extension.ModifyContentsAsync(item.Id, TestDevice.Random(2400, 4));
+            await TestDevice.EventuallyAsync(() => mount.Server.IntentsDeclared > declared, "the first save to start uploading");
+            var second = TestDevice.Random(2600, 5);
+
+            await Extension.ModifyContentsAsync(item.Id, second);
+            gate.TrySetResult();
+
+            await TestDevice.EventuallyAsync(
+                () => mount.Server.ReadFile(mount.Mount.Id, name)?.AsSpan().SequenceEqual(second) == true, "the newer save to be the server's content");
+        }
+        finally
+        {
+            gate.TrySetResult();
+            mount.Server.Hook = null;
+        }
+    }
+
+    [Fact]
+    public async Task A_delayed_replay_of_an_earlier_save_does_not_replace_a_newer_one()
+    {
+        var (item, name) = await CleanFileAsync("replay.txt", TestDevice.Random(2000, 6));
+        var first = TestDevice.Random(2100, 7);
+        var second = TestDevice.Random(2300, 8);
+        var afterFirst = await Extension.ModifyContentsAsync(item.Id, first, item.ContentVersion);
+        var afterSecond = await Extension.ModifyContentsAsync(item.Id, second, afterFirst.ContentVersion);
+
+        var replayed = await Extension.ModifyContentsAsync(item.Id, first, item.ContentVersion);
+
+        Assert.Equal(afterSecond.ContentVersion, replayed.ContentVersion);
+        await TestDevice.EventuallyAsync(
+            () => mount.Server.ReadFile(mount.Mount.Id, name)?.AsSpan().SequenceEqual(second) == true, "the newer save on the server");
+        await Task.Delay(500);
+        Assert.Equal(second, mount.Server.ReadFile(mount.Mount.Id, name));
+    }
+
+    [Fact]
+    public async Task A_save_the_poll_saw_first_and_a_later_save_in_the_folder_end_with_the_later_one_on_the_server()
+    {
+        var (item, name) = await CleanFileAsync("two-saves.txt", TestDevice.Random(2000, 9));
+        var first = TestDevice.Random(2100, 10);
+        var second = TestDevice.Random(2200, 11);
+        await File.WriteAllBytesAsync(mount.System.FullPath(name), first);
+        await mount.Adapter.PollNowAsync();
+        await File.WriteAllBytesAsync(mount.System.FullPath(name), second);
+        File.SetLastWriteTimeUtc(mount.System.FullPath(name), DateTime.UtcNow.AddSeconds(2));
+
+        // Late, the system delivers the first save, taken from the folder before the second one.
+        await Extension.ModifyContentsAsync(item.Id, first, item.ContentVersion, Now() - 1);
+        await PollUntilAsync(() => mount.Server.ReadFile(mount.Mount.Id, name)?.AsSpan().SequenceEqual(second) == true, "the second save on the server");
+    }
+
+    [Fact]
+    public async Task A_delivered_save_and_a_newer_save_in_the_folder_end_with_the_newer_one_on_the_server()
+    {
+        var (item, name) = await CleanFileAsync("deliver-then-save.txt", TestDevice.Random(2000, 12));
+        var first = TestDevice.Random(2100, 13);
+        var second = TestDevice.Random(2300, 14);
+        await Extension.ModifyContentsAsync(item.Id, first, item.ContentVersion, Now());
+        await File.WriteAllBytesAsync(mount.System.FullPath(name), second);
+        File.SetLastWriteTimeUtc(mount.System.FullPath(name), DateTime.UtcNow.AddSeconds(3));
+
+        await PollUntilAsync(() => mount.Server.ReadFile(mount.Mount.Id, name)?.AsSpan().SequenceEqual(second) == true, "the newer save on the server");
+    }
+
+    [Fact]
+    public async Task A_folder_copy_older_than_the_delivered_save_is_not_taken_for_a_newer_save()
+    {
+        var (item, name) = await CleanFileAsync("old-disk.txt", TestDevice.Random(2000, 15));
+        var saved = TestDevice.Random(2150, 16);
+        File.SetLastWriteTimeUtc(mount.System.FullPath(name), DateTime.UtcNow.AddSeconds(-30));
+        await Extension.ModifyContentsAsync(item.Id, saved, item.ContentVersion, Now());
+
+        await mount.Adapter.PollNowAsync();
+        await mount.Adapter.PollNowAsync();
+
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion(name) == 2, "the delivered save on the server");
+        Assert.Equal(saved, mount.Server.ReadFile(mount.Mount.Id, name));
+    }
+
+    [Fact]
+    public async Task Marking_clean_keeps_a_newer_pending_save()
+    {
+        var (item, name) = await CleanFileAsync("keep-pending.txt", TestDevice.Random(2000, 17));
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        mount.Server.Hook = async (device, call, ct) =>
+        {
+            if (device == mount.OurDevice && call == "UploadChunksAsync")
+            {
+                await gate.Task.WaitAsync(ct);
+            }
+        };
+        try
+        {
+            var declared = mount.Server.IntentsDeclared;
+            await File.WriteAllBytesAsync(mount.System.FullPath(name), TestDevice.Random(2050, 18));
+            await Extension.ModifyContentsAsync(item.Id, TestDevice.Random(2050, 18), item.ContentVersion, Now());
+            await TestDevice.EventuallyAsync(() => mount.Server.IntentsDeclared > declared, "the upload to start");
+            var newest = TestDevice.Random(2090, 19);
+            await Extension.ModifyContentsAsync(item.Id, newest);
+            gate.TrySetResult();
+
+            await TestDevice.EventuallyAsync(
+                () => mount.Server.ReadFile(mount.Mount.Id, name)?.AsSpan().SequenceEqual(newest) == true, "the newest save on the server");
+        }
+        finally
+        {
+            gate.TrySetResult();
+            mount.Server.Hook = null;
+        }
+    }
+}

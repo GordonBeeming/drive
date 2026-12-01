@@ -360,6 +360,19 @@ internal sealed class ItemCatalog : IDisposable
         return result;
     }
 
+    /// <summary>Every item except the root, in id order starting after <paramref name="afterId"/>.</summary>
+    public IReadOnlyList<ItemRow> AllItems(string? afterId, int limit)
+    {
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = $"SELECT {Columns} FROM items WHERE id <> 'root' AND ($after IS NULL OR id > $after) ORDER BY id LIMIT $limit";
+            cmd.Parameters.AddWithValue("$after", (object?)afterId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$limit", limit);
+            return ReadRows(cmd);
+        }
+    }
+
     /// <summary>Rows that hold a staged file, for the sweep of expired ones.</summary>
     public IReadOnlyList<ItemRow> Staged()
     {

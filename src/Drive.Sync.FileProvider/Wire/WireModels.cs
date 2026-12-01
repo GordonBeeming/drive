@@ -39,6 +39,9 @@ public static class WireFields
 public static class WireIds
 {
     public const string Root = "root";
+
+    /// <summary>The parent a list request names to ask for the working set: every item, paged by identifier.</summary>
+    public const string WorkingSet = "working-set";
 }
 
 /// <summary>A request header. Raw payload bytes, when <see cref="Payload"/> is not zero, follow it.</summary>
@@ -72,6 +75,9 @@ public sealed class WireRequest
     public string? BaseMetaVersion { get; set; }
 
     public double? Mtime { get; set; }
+
+    /// <summary>On a modify: the modification time of the content being delivered, so an older delivery can be told from a newer save.</summary>
+    public double? ContentMtime { get; set; }
 
     public bool? MayExist { get; set; }
 
