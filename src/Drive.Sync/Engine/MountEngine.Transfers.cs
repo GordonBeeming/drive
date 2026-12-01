@@ -41,7 +41,7 @@ internal sealed partial class MountEngine
                 IReadOnlyList<TransferRow> claimed;
                 lock (_busyLock)
                 {
-                    claimed = Store.Claim(MountId, _ctx.NowMs, _ctx.Options.LeaseBatchSize, _busy);
+                    claimed = Store.Claim(MountId, _ctx.NowMs, Math.Max(_ctx.Options.LeaseBatchSize, DriveLimits.BatchNodesMax), _busy);
                     foreach (var transfer in claimed)
                     {
                         _busy.Add(transfer.NodeId);
@@ -58,8 +58,19 @@ internal sealed partial class MountEngine
                     continue;
                 }
 
-                var leases = await PrefetchLeasesAsync(claimed, ct).ConfigureAwait(false);
-                foreach (var transfer in claimed)
+                // Uploads and folder creations that are ready together travel as one batch. A lone edited file is a
+                // batch of one, so it still goes as soon as its quiet period is over.
+                var uploads = claimed.Where(t => t.Kind is TransferKind.Upload or TransferKind.CreateFolder).ToList();
+                if (uploads.Count > 0)
+                {
+                    var batchTask = RunUploadBatchAsync(uploads, ct);
+                    running[batchTask] = 0;
+                    _ = batchTask.ContinueWith(t => running.TryRemove(t, out _), TaskScheduler.Default);
+                }
+
+                var singles = claimed.Where(t => t.Kind is not (TransferKind.Upload or TransferKind.CreateFolder)).ToList();
+                var leases = await PrefetchLeasesAsync(singles, ct).ConfigureAwait(false);
+                foreach (var transfer in singles)
                 {
                     var task = RunTransferAsync(transfer, leases, ct);
                     running[task] = 0;
@@ -91,11 +102,11 @@ internal sealed partial class MountEngine
             return new Dictionary<NodeId, PrefetchedLease>();
         }
 
-        foreach (var transfer in claimed.Where(t => t.Kind is TransferKind.Download or TransferKind.Upload))
+        foreach (var transfer in claimed.Where(t => t.Kind == TransferKind.Download))
         {
             var node = Store.GetNode(MountId, transfer.NodeId);
             if (node is { Kind: NodeKind.File, RemoteCreated: true }
-                && (transfer.Kind == TransferKind.Upload || node.State == NodeState.Placeholder))
+                && node.State == NodeState.Placeholder)
             {
                 wanted.Add(node.NodeId);
             }
@@ -176,14 +187,8 @@ internal sealed partial class MountEngine
 
                 switch (transfer.Kind)
                 {
-                    case TransferKind.Upload:
-                        await UploadAsync(transfer, prefetched, ct).ConfigureAwait(false);
-                        break;
                     case TransferKind.Download:
                         await DownloadAsync(prefetched, transfer, ct).ConfigureAwait(false);
-                        break;
-                    case TransferKind.CreateFolder:
-                        await CreateRemoteAsync(transfer, ct).ConfigureAwait(false);
                         break;
                     case TransferKind.Delete:
                         await Api.DeleteNodeAsync(transfer.NodeId, ct).ConfigureAwait(false);
@@ -266,14 +271,6 @@ internal sealed partial class MountEngine
 
     // ---- creating, renaming ----
 
-    private async Task CreateRemoteAsync(TransferRow transfer, CancellationToken ct)
-    {
-        if (Store.GetNode(MountId, transfer.NodeId) is { } node)
-        {
-            await EnsureRemoteCreatedAsync(node, ct).ConfigureAwait(false);
-        }
-    }
-
     /// <summary>Creates the node on the server, ancestors first. Creation is idempotent, so a crash and a repeat are safe.</summary>
     private async Task<NodeRow?> EnsureRemoteCreatedAsync(NodeRow node, CancellationToken ct)
     {
@@ -341,138 +338,7 @@ internal sealed partial class MountEngine
         }
     }
 
-    // ---- upload ----
-
-    private async Task UploadAsync(TransferRow transfer, PrefetchedLease? prefetched, CancellationToken ct)
-    {
-        var node = Store.GetNode(MountId, transfer.NodeId);
-        if (node is null)
-        {
-            return;
-        }
-
-        if (node.Kind == NodeKind.Folder)
-        {
-            await EnsureRemoteCreatedAsync(node, ct).ConfigureAwait(false);
-            return;
-        }
-
-        var created = await EnsureRemoteCreatedAsync(node, ct).ConfigureAwait(false);
-        if (created is null || Store.GetPath(MountId, created.NodeId) is not { } path || _rules.IsIgnored(path))
-        {
-            return;
-        }
-
-        node = created;
-        var before = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
-        if (!before.Exists || !before.IsMaterialized)
-        {
-            return;
-        }
-
-        var quietUntil = before.ModifiedAt.ToUnixTimeMilliseconds() + (long)_ctx.Options.QuietPeriod.TotalMilliseconds;
-        if (_ctx.NowMs < quietUntil)
-        {
-            throw new RescheduleException(quietUntil);
-        }
-
-        var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
-        var after = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
-        if (after.ModifiedAt != before.ModifiedAt || after.Size != before.Size)
-        {
-            throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
-        }
-
-        if (node.VersionNumber > 0 && chunks.Hash == node.Hash)
-        {
-            // The bytes are what the server has; whatever made the file look modified changed nothing.
-            await _adapter.MarkCleanAsync(path, ct).ConfigureAwait(false);
-            Store.InTransaction(() =>
-            {
-                Store.SetState(MountId, node.NodeId, NodeState.Hot);
-                Store.ReplaceChunks(MountId, node.NodeId, ToRefs(chunks));
-            });
-            return;
-        }
-
-        var plan = LoadPlan(transfer.Id);
-        if (plan is null || plan.Hash != chunks.Hash || plan.BaseVersion != node.VersionNumber)
-        {
-            plan = new UploadPlan(UploadSessionId.New(), node.VersionNumber, chunks.Hash, chunks.Size, ToRefs(chunks), false);
-        }
-
-        // The session id is written down before the server hears of it, so a crash resumes the same session.
-        SavePlan(transfer.Id, plan);
-        Store.SetState(MountId, node.NodeId, NodeState.Uploading);
-        await AcquireLeaseAsync(node.NodeId, path, prefetched, ct).ConfigureAwait(false);
-
-        UploadStatus? status = null;
-        if (plan.Declared)
-        {
-            try
-            {
-                status = await Api.GetUploadAsync(plan.SessionId, ct).ConfigureAwait(false);
-            }
-            catch (DriveApiException ex) when (ex.Code is ErrorCodes.NotFound or ErrorCodes.UploadExpired)
-            {
-                plan = plan with { SessionId = UploadSessionId.New(), Declared = false };
-                SavePlan(transfer.Id, plan);
-            }
-        }
-
-        if (status is { State: UploadState.Committed, CommittedVersion: { } committed })
-        {
-            await FinishUploadAsync(node.NodeId, committed, chunks, after, ct).ConfigureAwait(false);
-            return;
-        }
-
-        IReadOnlyList<ContentHash> missing;
-        if (status is { State: UploadState.Open })
-        {
-            missing = status.MissingChunks;
-        }
-        else
-        {
-            if (status is not null)
-            {
-                plan = plan with { SessionId = UploadSessionId.New(), Declared = false };
-                SavePlan(transfer.Id, plan);
-            }
-
-            DeclareIntentResponse intent;
-            try
-            {
-                intent = await Api.DeclareIntentAsync(
-                    node.NodeId,
-                    new DeclareIntentRequest(plan.SessionId, plan.BaseVersion, plan.Hash, plan.Size, plan.Chunks),
-                    ct).ConfigureAwait(false);
-            }
-            catch (DriveApiException ex) when (ex.Code is ErrorCodes.VersionConflict or ErrorCodes.NotFound)
-            {
-                await ResolveUploadConflictAsync(node.NodeId, ct).ConfigureAwait(false);
-                return;
-            }
-
-            plan = plan with { Declared = true };
-            SavePlan(transfer.Id, plan);
-            missing = intent.MissingChunks;
-        }
-
-        await SendChunksAsync(plan.SessionId, chunks, path, missing, ct).ConfigureAwait(false);
-
-        CommitUploadResponse commit;
-        try
-        {
-            commit = await Api.CommitUploadAsync(plan.SessionId, ct).ConfigureAwait(false);
-        }
-        catch (DriveApiException ex) when (ex.Code == ErrorCodes.VersionConflict)
-        {
-            await ResolveUploadConflictAsync(node.NodeId, ct).ConfigureAwait(false);
-            return;
-        }
-
-        await FinishUploadAsync(node.NodeId, commit.Version, chunks, after, ct).ConfigureAwait(false);
-    }
+    // ---- upload plans ----
 
     private UploadPlan? LoadPlan(long transferId) =>
         Store.GetPayload(transferId) is { } json ? JsonSerializer.Deserialize(json, SyncJsonContext.Default.UploadPlan) : null;
@@ -489,79 +355,6 @@ internal sealed partial class MountEngine
                 await ConflictCopyAsync(row, null, ct).ConfigureAwait(false);
             }
         }, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Sends the chunks the server lacks, in file order, packed up to the request limit. Each chunk is re-read and
-    /// re-hashed on the way out, so a file edited since it was chunked is caught instead of uploaded corrupt.
-    /// </summary>
-    private async Task SendChunksAsync(
-        UploadSessionId session, FileChunks file, string path, IReadOnlyList<ContentHash> missing, CancellationToken ct)
-    {
-        if (missing.Count == 0)
-        {
-            return;
-        }
-
-        var wanted = new HashSet<ContentHash>(missing);
-        var sent = new HashSet<ContentHash>();
-        await using var stream = await _adapter.OpenReadAsync(path, ct).ConfigureAwait(false);
-        var writer = new ChunkPackWriter();
-        var position = 0L;
-        ChunkUploadResponse? last = null;
-
-        foreach (var span in file.Chunks)
-        {
-            if (!wanted.Contains(span.Hash) || !sent.Add(span.Hash))
-            {
-                continue;
-            }
-
-            var bytes = new byte[span.Length];
-            if (stream.CanSeek)
-            {
-                stream.Seek(span.Offset, SeekOrigin.Begin);
-            }
-            else
-            {
-                await SkipAsync(stream, span.Offset - position, ct).ConfigureAwait(false);
-            }
-
-            await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
-            position = span.Offset + span.Length;
-            if (ContentHash.Compute(bytes) != span.Hash)
-            {
-                throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
-            }
-
-            if (!writer.TryAdd(span.Hash, bytes))
-            {
-                last = await FlushAsync(session, writer, ct).ConfigureAwait(false);
-                writer = new ChunkPackWriter();
-                if (!writer.TryAdd(span.Hash, bytes))
-                {
-                    throw new InvalidOperationException("A chunk does not fit an empty pack.");
-                }
-            }
-        }
-
-        if (writer.Count > 0)
-        {
-            last = await FlushAsync(session, writer, ct).ConfigureAwait(false);
-        }
-
-        if (last is { MissingChunks.Count: > 0 })
-        {
-            throw new InvalidOperationException("The server still lacks chunks after every one was sent.");
-        }
-    }
-
-    private async Task<ChunkUploadResponse> FlushAsync(UploadSessionId session, ChunkPackWriter writer, CancellationToken ct)
-    {
-        using var body = new MemoryStream(checked((int)writer.EncodedLength));
-        await writer.WriteToAsync(body, ct).ConfigureAwait(false);
-        body.Position = 0;
-        return await Api.UploadChunksAsync(session, body, ct).ConfigureAwait(false);
     }
 
     private static async Task SkipAsync(Stream stream, long count, CancellationToken ct)

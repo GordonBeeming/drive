@@ -1,0 +1,661 @@
+using System.Collections.Concurrent;
+using Drive.Contracts;
+using Drive.Contracts.Errors;
+using Drive.Contracts.Nodes;
+using Drive.Contracts.Sync;
+using Drive.Sync.Chunking;
+using Drive.Sync.Platform;
+using Drive.Sync.State;
+using Microsoft.Extensions.Logging;
+
+namespace Drive.Sync.Engine;
+
+/// <summary>
+/// The upload path. Everything that is ready at once (a folder import, a clone into the folder, one edited file)
+/// is handled as one batch: missing folders are created in order, the uploads are declared together (which also
+/// creates new files and takes their leases), the chunks the mount lacks travel in packs that mix files, and the
+/// commits go in one call. Each item is judged on its own: one that conflicts or has to wait never fails or delays
+/// the others. Every step is repeatable, so a batch interrupted anywhere is declared again with the same session
+/// ids and sends only what is still missing.
+/// </summary>
+internal sealed partial class MountEngine
+{
+    // A file this big goes in a batch of its own so one slow transfer does not hold a hundred small ones.
+    private const long LargeFileBytes = 64L * 1024 * 1024;
+
+    // Keeps one batch from growing without bound while its content is read and packed.
+    private const long BatchContentBytes = 256L * 1024 * 1024;
+
+    private const int ChunksMissingRounds = 2;
+
+    private sealed class UploadItem(TransferRow transfer, NodeRow node, string path, FileChunks chunks, LocalState snapshot, UploadPlan plan)
+    {
+        public TransferRow Transfer { get; } = transfer;
+
+        public NodeRow Node { get; set; } = node;
+
+        public string Path { get; } = path;
+
+        public FileChunks Chunks { get; } = chunks;
+
+        public LocalState Snapshot { get; } = snapshot;
+
+        public UploadPlan Plan { get; set; } = plan;
+    }
+
+    /// <summary>The transfers of one batch that have reached a final answer, so a batch-wide failure can settle the rest.</summary>
+    private sealed class BatchState
+    {
+        private readonly HashSet<long> _finished = [];
+
+        public void Mark(TransferRow transfer)
+        {
+            lock (_finished)
+            {
+                _finished.Add(transfer.Id);
+            }
+        }
+
+        public bool IsFinished(TransferRow transfer)
+        {
+            lock (_finished)
+            {
+                return _finished.Contains(transfer.Id);
+            }
+        }
+    }
+
+    private async Task RunUploadBatchAsync(IReadOnlyList<TransferRow> transfers, CancellationToken ct)
+    {
+        var state = new BatchState();
+        try
+        {
+            await _slots.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (IsReader)
+                {
+                    // Refused here, without asking, so the failed list says why and nothing reaches the server.
+                    throw ApiError(ErrorCodes.InsufficientRole);
+                }
+
+                await ProcessBatchAsync(transfers, state, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _slots.Release();
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Stopping: unfinished rows stay running in the store and are queued again at the next start.
+        }
+        catch (Exception ex)
+        {
+            foreach (var transfer in transfers.Where(t => !state.IsFinished(t)))
+            {
+                HandleTransferFailure(transfer, ex);
+            }
+        }
+        finally
+        {
+            lock (_busyLock)
+            {
+                foreach (var transfer in transfers)
+                {
+                    _busy.Remove(transfer.NodeId);
+                }
+            }
+
+            _doneSignal.Set();
+            _workSignal.Set();
+        }
+    }
+
+    private async Task ProcessBatchAsync(IReadOnlyList<TransferRow> transfers, BatchState state, CancellationToken ct)
+    {
+        var folderTransfers = transfers.Where(t => t.Kind == TransferKind.CreateFolder).ToList();
+        var items = await PrepareUploadsAsync(transfers.Where(t => t.Kind == TransferKind.Upload).ToList(), state, ct).ConfigureAwait(false);
+
+        items = await CreateFoldersAsync(folderTransfers, items, state, ct).ConfigureAwait(false);
+
+        foreach (var group in GroupForUpload(items))
+        {
+            await UploadGroupAsync(group, state, ct).ConfigureAwait(false);
+        }
+    }
+
+    // ---- outcomes ----
+
+    private void FinishDone(BatchState state, TransferRow transfer)
+    {
+        Store.Complete(transfer);
+        state.Mark(transfer);
+    }
+
+    private void FinishRetry(BatchState state, TransferRow transfer, long notBeforeMs, bool countAttempt, string? error)
+    {
+        Store.Retry(transfer, notBeforeMs, countAttempt, error);
+        RestoreIdleState(transfer);
+        state.Mark(transfer);
+    }
+
+    private void FinishFailed(BatchState state, TransferRow transfer, string reason)
+    {
+        Store.Fail(transfer, reason);
+        RestoreIdleState(transfer);
+        state.Mark(transfer);
+    }
+
+    private void FinishException(BatchState state, TransferRow transfer, Exception ex)
+    {
+        HandleTransferFailure(transfer, ex);
+        state.Mark(transfer);
+    }
+
+    private long RetryAt(TransferRow transfer, bool backoff) =>
+        _ctx.NowMs + (backoff ? (long)Backoff.Delay(transfer.Attempts, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap).TotalMilliseconds : 0);
+
+    // ---- prepare ----
+
+    private async Task<List<UploadItem>> PrepareUploadsAsync(IReadOnlyList<TransferRow> uploads, BatchState state, CancellationToken ct)
+    {
+        var ready = new ConcurrentBag<UploadItem>();
+        await Parallel.ForEachAsync(
+            uploads,
+            new ParallelOptions { MaxDegreeOfParallelism = _ctx.Options.TransferConcurrency, CancellationToken = ct },
+            async (transfer, token) =>
+            {
+                try
+                {
+                    if (await PrepareOneAsync(transfer, state, token).ConfigureAwait(false) is { } item)
+                    {
+                        ready.Add(item);
+                    }
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (RescheduleException reschedule)
+                {
+                    FinishRetry(state, transfer, reschedule.NotBeforeMs, false, null);
+                }
+                catch (Exception ex)
+                {
+                    FinishException(state, transfer, ex);
+                }
+            }).ConfigureAwait(false);
+
+        var items = ready.OrderBy(i => i.Transfer.Id).ToList();
+        Store.InTransaction(() =>
+        {
+            foreach (var item in items)
+            {
+                // The session id is written down before the server hears of it, so a crash resumes the same session.
+                SavePlan(item.Transfer.Id, item.Plan);
+                Store.SetState(MountId, item.Node.NodeId, NodeState.Uploading);
+            }
+        });
+        return items;
+    }
+
+    private async Task<UploadItem?> PrepareOneAsync(TransferRow transfer, BatchState state, CancellationToken ct)
+    {
+        var node = Store.GetNode(MountId, transfer.NodeId);
+        if (node is not { Kind: NodeKind.File } || Store.GetPath(MountId, node.NodeId) is not { } path || _rules.IsIgnored(path))
+        {
+            FinishDone(state, transfer);
+            return null;
+        }
+
+        var before = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+        if (!before.Exists || !before.IsMaterialized)
+        {
+            FinishDone(state, transfer);
+            return null;
+        }
+
+        var quietUntil = before.ModifiedAt.ToUnixTimeMilliseconds() + (long)_ctx.Options.QuietPeriod.TotalMilliseconds;
+        if (_ctx.NowMs < quietUntil)
+        {
+            throw new RescheduleException(quietUntil);
+        }
+
+        var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
+        var after = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+        if (after.ModifiedAt != before.ModifiedAt || after.Size != before.Size)
+        {
+            throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
+        }
+
+        if (node.VersionNumber > 0 && chunks.Hash == node.Hash)
+        {
+            // The bytes are what the server has; whatever made the file look modified changed nothing.
+            await _adapter.MarkCleanAsync(path, ct).ConfigureAwait(false);
+            Store.InTransaction(() =>
+            {
+                Store.SetState(MountId, node.NodeId, NodeState.Hot);
+                Store.ReplaceChunks(MountId, node.NodeId, ToRefs(chunks));
+            });
+            FinishDone(state, transfer);
+            return null;
+        }
+
+        var plan = LoadPlan(transfer.Id);
+        if (plan is null || plan.Hash != chunks.Hash || plan.BaseVersion != node.VersionNumber)
+        {
+            plan = new UploadPlan(UploadSessionId.New(), node.VersionNumber, chunks.Hash, chunks.Size, ToRefs(chunks), false);
+        }
+
+        return new UploadItem(transfer, node, path, chunks, after, plan);
+    }
+
+    // ---- folders ----
+
+    /// <summary>
+    /// Creates, in as few calls as the limit allows and parents first, every folder the batch needs that the server
+    /// does not have yet: the folders asked for and the missing ancestors of the files. Returns the uploads whose
+    /// folders now exist; the others wait for the next attempt.
+    /// </summary>
+    private async Task<List<UploadItem>> CreateFoldersAsync(
+        IReadOnlyList<TransferRow> folderTransfers, List<UploadItem> items, BatchState state, CancellationToken ct)
+    {
+        var needed = new Dictionary<NodeId, NodeRow>();
+
+        void AddChain(NodeRow? row)
+        {
+            while (row is { RemoteCreated: false } && needed.TryAdd(row.NodeId, row))
+            {
+                row = row.ParentId is { } parent ? Store.GetNode(MountId, parent) : null;
+            }
+        }
+
+        foreach (var transfer in folderTransfers)
+        {
+            AddChain(Store.GetNode(MountId, transfer.NodeId));
+        }
+
+        foreach (var item in items)
+        {
+            AddChain(item.Node.ParentId is { } parent ? Store.GetNode(MountId, parent) : null);
+        }
+
+        var errors = new Dictionary<NodeId, string>();
+        for (var round = 0; round < 3 && needed.Count > 0; round++)
+        {
+            var ordered = needed.Values
+                .Select(r => (Row: Store.GetNode(MountId, r.NodeId), Depth: Store.GetPath(MountId, r.NodeId)?.Count(c => c == '/') ?? 0))
+                .Where(x => x.Row is { RemoteCreated: false })
+                .OrderBy(x => x.Depth)
+                .Select(x => x.Row ?? throw new InvalidOperationException())
+                .ToList();
+            needed.Clear();
+            foreach (var slice in ordered.Chunk(DriveLimits.BatchNodesMax))
+            {
+                var request = new BatchCreateNodesRequest(
+                    slice.Select(n => new CreateNodeRequest(n.NodeId, n.ParentId ?? RootId, n.Name, n.Kind)).ToList());
+                var response = await Api.CreateNodesAsync(MountId, request, ct).ConfigureAwait(false);
+                for (var i = 0; i < slice.Length; i++)
+                {
+                    var result = response.Items[i];
+                    if (result.ErrorCode is null)
+                    {
+                        Store.SetRemoteCreated(MountId, slice[i].NodeId);
+                    }
+                    else if (result.ErrorCode == ErrorCodes.NameConflict)
+                    {
+                        // Someone else made a node with this name first. Ours moves aside under a conflict name.
+                        var row = Store.GetNode(MountId, slice[i].NodeId);
+                        if (row is not null)
+                        {
+                            await WithTreeLockAsync(() => RelocateRowAsConflictAsync(row, ct), ct).ConfigureAwait(false);
+                            needed[row.NodeId] = row;
+                        }
+                    }
+                    else
+                    {
+                        errors[slice[i].NodeId] = result.ErrorCode;
+                    }
+                }
+            }
+        }
+
+        foreach (var transfer in folderTransfers)
+        {
+            var row = Store.GetNode(MountId, transfer.NodeId);
+            if (row is null || row.RemoteCreated)
+            {
+                FinishDone(state, transfer);
+            }
+            else
+            {
+                var reason = errors.TryGetValue(row.NodeId, out var code) ? code : "the folder could not be created";
+                FinishRetry(state, transfer, RetryAt(transfer, true), true, reason);
+            }
+        }
+
+        var usable = new List<UploadItem>();
+        foreach (var item in items)
+        {
+            var parent = item.Node.ParentId is { } p ? Store.GetNode(MountId, p) : null;
+            var fresh = Store.GetNode(MountId, item.Node.NodeId);
+            if (fresh is null)
+            {
+                FinishDone(state, item.Transfer);
+            }
+            else if (parent is { RemoteCreated: true } or null)
+            {
+                item.Node = fresh;
+                usable.Add(item);
+            }
+            else
+            {
+                FinishRetry(state, item.Transfer, RetryAt(item.Transfer, true), true, "the folder it belongs in could not be created");
+            }
+        }
+
+        return usable;
+    }
+
+    // ---- declare, send, commit ----
+
+    private static IEnumerable<List<UploadItem>> GroupForUpload(IReadOnlyList<UploadItem> items)
+    {
+        var group = new List<UploadItem>();
+        var refs = 0;
+        var bytes = 0L;
+        foreach (var item in items)
+        {
+            var big = item.Chunks.Size >= LargeFileBytes;
+            var wouldOverflow = group.Count >= DriveLimits.BatchIntentsMax
+                || refs + item.Plan.Chunks.Count > DriveLimits.BatchChunkRefsMax
+                || bytes + item.Chunks.Size > BatchContentBytes;
+            if (group.Count > 0 && (big || wouldOverflow))
+            {
+                yield return group;
+                group = [];
+                refs = 0;
+                bytes = 0;
+            }
+
+            group.Add(item);
+            refs += item.Plan.Chunks.Count;
+            bytes += item.Chunks.Size;
+            if (big)
+            {
+                yield return group;
+                group = [];
+                refs = 0;
+                bytes = 0;
+            }
+        }
+
+        if (group.Count > 0)
+        {
+            yield return group;
+        }
+    }
+
+    private async Task UploadGroupAsync(List<UploadItem> group, BatchState state, CancellationToken ct)
+    {
+        var request = new BatchDeclareIntentsRequest(
+            group.Select(i => new BatchIntentItem(
+                i.Plan.SessionId,
+                i.Node.NodeId,
+                i.Node.RemoteCreated ? null : new NewFile(i.Node.ParentId ?? RootId, i.Node.Name),
+                i.Plan.BaseVersion,
+                i.Plan.Hash,
+                i.Plan.Size,
+                i.Plan.Chunks)).ToList());
+        var response = await Api.DeclareIntentsAsync(MountId, request, ct).ConfigureAwait(false);
+
+        var accepted = new List<UploadItem>();
+        for (var i = 0; i < group.Count; i++)
+        {
+            var item = group[i];
+            var result = response.Items[i];
+            if (result.ErrorCode is null)
+            {
+                item.Plan = item.Plan with { Declared = true };
+                accepted.Add(item);
+                continue;
+            }
+
+            await HandleDeclareErrorAsync(item, result.ErrorCode, state, ct).ConfigureAwait(false);
+        }
+
+        Store.InTransaction(() =>
+        {
+            foreach (var item in accepted)
+            {
+                SavePlan(item.Transfer.Id, item.Plan);
+                if (!item.Node.RemoteCreated)
+                {
+                    Store.SetRemoteCreated(MountId, item.Node.NodeId);
+                }
+            }
+        });
+
+        var unreadable = await SendChunksAsync(accepted, new HashSet<ContentHash>(response.MissingChunks), state, ct).ConfigureAwait(false);
+        await CommitAsync(accepted.Where(i => !unreadable.Contains(i)).ToList(), state, ct).ConfigureAwait(false);
+    }
+
+    private async Task HandleDeclareErrorAsync(UploadItem item, string code, BatchState state, CancellationToken ct)
+    {
+        var transfer = item.Transfer;
+        switch (code)
+        {
+            case ErrorCodes.PendingUpload:
+                // Another device is uploading this file: wait, as an open of a cold file would.
+                FinishRetry(state, transfer, RetryAt(transfer, true), false, code);
+                break;
+
+            case ErrorCodes.VersionConflict:
+                await ResolveUploadConflictAsync(item.Node.NodeId, ct).ConfigureAwait(false);
+                FinishDone(state, transfer);
+                break;
+
+            case ErrorCodes.NotFound when !item.Node.RemoteCreated:
+                FinishRetry(state, transfer, RetryAt(transfer, true), true, "the folder it belongs in is gone");
+                break;
+
+            case ErrorCodes.NotFound:
+                // The server deleted the file while we edited it: what we have is all that is left of it.
+                await ResolveUploadConflictAsync(item.Node.NodeId, ct).ConfigureAwait(false);
+                FinishDone(state, transfer);
+                break;
+
+            case ErrorCodes.NameConflict:
+                if (Store.GetNode(MountId, item.Node.NodeId) is { } row)
+                {
+                    await WithTreeLockAsync(() => RelocateRowAsConflictAsync(row, ct), ct).ConfigureAwait(false);
+                }
+
+                FinishRetry(state, transfer, _ctx.NowMs, false, code);
+                break;
+
+            case ErrorCodes.UploadExpired:
+                ReplaceSession(item);
+                FinishRetry(state, transfer, _ctx.NowMs, false, code);
+                break;
+
+            case ErrorCodes.LimitExceeded or ErrorCodes.InvalidRequest:
+                FinishFailed(state, transfer, code);
+                break;
+
+            default:
+                FinishRetry(state, transfer, RetryAt(transfer, true), true, code);
+                break;
+        }
+    }
+
+    /// <summary>Starts over with a new session for the same bytes, for when the server no longer has the old one.</summary>
+    private void ReplaceSession(UploadItem item) =>
+        SavePlan(item.Transfer.Id, item.Plan with { SessionId = UploadSessionId.New(), Declared = false });
+
+    /// <summary>
+    /// Sends the chunks the mount lacks, in file order, packed up to the request limit with chunks of different files
+    /// side by side. A chunk several files share goes once. Each chunk is read again and hashed on the way out, so a
+    /// file edited since it was chunked is caught instead of uploaded corrupt; that file is rescheduled and returned.
+    /// </summary>
+    private async Task<HashSet<UploadItem>> SendChunksAsync(
+        IReadOnlyList<UploadItem> items, HashSet<ContentHash> needed, BatchState state, CancellationToken ct)
+    {
+        var unreadable = new HashSet<UploadItem>();
+        if (needed.Count == 0)
+        {
+            return unreadable;
+        }
+
+        var writer = new ChunkPackWriter();
+        foreach (var item in items)
+        {
+            if (needed.Count == 0)
+            {
+                break;
+            }
+
+            var wanted = item.Chunks.Chunks.Where(c => needed.Contains(c.Hash)).ToList();
+            if (wanted.Count == 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                await using var stream = await _adapter.OpenReadAsync(item.Path, ct).ConfigureAwait(false);
+                var position = 0L;
+                foreach (var span in wanted)
+                {
+                    if (!needed.Contains(span.Hash))
+                    {
+                        continue;
+                    }
+
+                    var bytes = new byte[span.Length];
+                    if (stream.CanSeek)
+                    {
+                        stream.Seek(span.Offset, SeekOrigin.Begin);
+                    }
+                    else
+                    {
+                        await SkipAsync(stream, span.Offset - position, ct).ConfigureAwait(false);
+                    }
+
+                    await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+                    position = span.Offset + span.Length;
+                    if (ContentHash.Compute(bytes) != span.Hash)
+                    {
+                        throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
+                    }
+
+                    if (!writer.TryAdd(span.Hash, bytes))
+                    {
+                        await FlushPackAsync(writer, ct).ConfigureAwait(false);
+                        writer = new ChunkPackWriter();
+                        if (!writer.TryAdd(span.Hash, bytes))
+                        {
+                            throw new InvalidOperationException("A chunk does not fit an empty pack.");
+                        }
+                    }
+
+                    needed.Remove(span.Hash);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (RescheduleException reschedule)
+            {
+                unreadable.Add(item);
+                FinishRetry(state, item.Transfer, reschedule.NotBeforeMs, false, null);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                unreadable.Add(item);
+                FinishException(state, item.Transfer, ex);
+            }
+        }
+
+        if (writer.Count > 0)
+        {
+            await FlushPackAsync(writer, ct).ConfigureAwait(false);
+        }
+
+        return unreadable;
+    }
+
+    private async Task FlushPackAsync(ChunkPackWriter writer, CancellationToken ct)
+    {
+        using var body = new MemoryStream(checked((int)writer.EncodedLength));
+        await writer.WriteToAsync(body, ct).ConfigureAwait(false);
+        body.Position = 0;
+        await Api.UploadMountChunksAsync(MountId, body, ct).ConfigureAwait(false);
+    }
+
+    private async Task CommitAsync(List<UploadItem> items, BatchState state, CancellationToken ct)
+    {
+        var pending = items;
+        for (var round = 0; round <= ChunksMissingRounds && pending.Count > 0; round++)
+        {
+            var again = new List<(UploadItem Item, IReadOnlyList<ContentHash> Missing)>();
+            foreach (var slice in pending.Chunk(DriveLimits.BatchCommitMax))
+            {
+                var response = await Api.CommitUploadsAsync(
+                    MountId, new BatchCommitRequest(slice.Select(i => i.Plan.SessionId).ToList()), ct).ConfigureAwait(false);
+                for (var i = 0; i < slice.Length; i++)
+                {
+                    var item = slice[i];
+                    var result = response.Items[i];
+                    if (result.Result is { } commit)
+                    {
+                        await FinishUploadAsync(item.Node.NodeId, commit.Version, item.Chunks, item.Snapshot, ct).ConfigureAwait(false);
+                        FinishDone(state, item.Transfer);
+                    }
+                    else if (result.ErrorCode == ErrorCodes.ChunksMissing && result.MissingChunks is { Count: > 0 } missing && round < ChunksMissingRounds)
+                    {
+                        again.Add((item, missing));
+                    }
+                    else
+                    {
+                        await HandleCommitErrorAsync(item, result.ErrorCode ?? "unknown", state, ct).ConfigureAwait(false);
+                    }
+                }
+            }
+
+            pending = [];
+            if (again.Count == 0)
+            {
+                continue;
+            }
+
+            var needed = new HashSet<ContentHash>(again.SelectMany(a => a.Missing));
+            var unreadable = await SendChunksAsync(again.Select(a => a.Item).ToList(), needed, state, ct).ConfigureAwait(false);
+            pending = again.Select(a => a.Item).Where(i => !unreadable.Contains(i)).ToList();
+        }
+    }
+
+    private async Task HandleCommitErrorAsync(UploadItem item, string code, BatchState state, CancellationToken ct)
+    {
+        var transfer = item.Transfer;
+        switch (code)
+        {
+            case ErrorCodes.VersionConflict:
+                await ResolveUploadConflictAsync(item.Node.NodeId, ct).ConfigureAwait(false);
+                FinishDone(state, transfer);
+                break;
+
+            case ErrorCodes.LeaseNotHeld or ErrorCodes.UploadExpired or ErrorCodes.NotFound:
+                // The session or the lease is gone: declare again with a new session, which also takes the lease again.
+                ReplaceSession(item);
+                FinishRetry(state, transfer, _ctx.NowMs, false, code);
+                break;
+
+            default:
+                FinishRetry(state, transfer, RetryAt(transfer, true), true, code);
+                break;
+        }
+    }
+}

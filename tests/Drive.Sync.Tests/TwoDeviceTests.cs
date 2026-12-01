@@ -74,7 +74,7 @@ public sealed class TwoDeviceTests : IAsyncLifetime
         var blocked = 0;
         _server.Hook = async (device, call, ct) =>
         {
-            if (device == _a.Id && call == "UploadChunksAsync")
+            if (device == _a.Id && call == "UploadMountChunksAsync")
             {
                 Interlocked.Increment(ref blocked);
                 await gate.Task.WaitAsync(ct);

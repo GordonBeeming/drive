@@ -81,10 +81,12 @@ public sealed class DeltaAndBatchTests(E2EHost host, ITestOutputHelper output)
         var (s, leases, intents, chunkPuts, commits, total) = await CreateManyAsync();
         await using var scenario = s;
 
-        // Each file is its own upload session, so intent, chunks and commit are one request each at minimum;
-        // this guards against the count growing past a few requests per file.
-        Assert.Equal(Files, intents);
-        Assert.Equal(Files, commits);
+        // Intents and commits travel in batches now, so they are counted in calls; every file is still its own upload
+        // session (CreateManyAsync checks on the server that all 2,000 committed).
+        var batchIntents = s.A.Handler.Count(r => r.IsIntentBatch);
+        var batchCommits = s.A.Handler.Count(r => r.IsCommitBatch);
+        Assert.True(intents + batchIntents <= Files / 10, $"{intents + batchIntents} intent calls for {Files} files");
+        Assert.True(commits + batchCommits <= Files / 10, $"{commits + batchCommits} commit calls for {Files} files");
         Assert.True(chunkPuts <= Files, $"{chunkPuts} chunk uploads for {Files} files");
         Assert.True(total <= Files * 6, $"{total} requests for {Files} files (about {total / (double)Files:0.0} each)");
         Assert.True(leases <= Files * 2, $"{leases} lease calls for {Files} files");
@@ -92,7 +94,7 @@ public sealed class DeltaAndBatchTests(E2EHost host, ITestOutputHelper output)
         Assert.Equal(0, s.B.Handler.Count(r => r.IsChunkDownload));
     }
 
-    [KnownBugFact("Drive.Sync / contract: uploads take a lease, an intent, a chunk pack and a commit per file (about 5 requests each, 2002 lease calls for 2000 files); the pack format cannot carry chunks of several sessions, so small files are never batched.")]
+    [Fact]
     [Trait("Category", "Slow")]
     public async Task Two_thousand_small_files_upload_in_far_fewer_requests_than_files()
     {

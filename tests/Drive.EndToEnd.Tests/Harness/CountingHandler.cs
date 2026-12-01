@@ -5,11 +5,17 @@ namespace Drive.EndToEnd.Tests.Harness;
 /// <summary>One request the daemon's client made, as the test harness saw it.</summary>
 public sealed record RequestRecord(string Method, string Path, int Status, long RequestBytes)
 {
-    public bool IsChunkUpload => Method == "PUT" && Path.EndsWith("/chunks", StringComparison.Ordinal) && Path.Contains("/uploads/", StringComparison.Ordinal);
+    // A chunk pack goes to a session or, for batches, to the mount.
+    public bool IsChunkUpload => Method == "PUT" && Path.EndsWith("/chunks", StringComparison.Ordinal)
+        && (Path.Contains("/uploads/", StringComparison.Ordinal) || Path.Contains("/mounts/", StringComparison.Ordinal));
 
     public bool IsIntent => Method == "POST" && Path.EndsWith("/intent", StringComparison.Ordinal);
 
     public bool IsCommit => Method == "POST" && Path.EndsWith("/commit", StringComparison.Ordinal);
+
+    public bool IsIntentBatch => Method == "POST" && Path.EndsWith("/uploads/batch", StringComparison.Ordinal);
+
+    public bool IsCommitBatch => Method == "POST" && Path.EndsWith("/uploads/commit-batch", StringComparison.Ordinal);
 
     public bool IsLease => Path.Contains("/lease", StringComparison.Ordinal);
 
