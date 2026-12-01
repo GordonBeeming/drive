@@ -1,0 +1,565 @@
+using Drive.Sync.FileProvider.Catalog;
+using Drive.Sync.FileProvider.Host;
+using Drive.Sync.FileProvider.Native;
+using Drive.Sync.Platform;
+using Microsoft.Extensions.Logging;
+
+namespace Drive.Sync.FileProvider;
+
+public sealed partial class FileProviderAdapter
+{
+    private const int DownloadBatch = 200;
+    private const int DownloadsInFlight = 4;
+    private const int MaxDownloadAttempts = 5;
+
+    /// <summary>Tells the system, soon, that the catalog has changes it has not seen.</summary>
+    private void NotifyChanged() => _changeSignal.Set();
+
+    private async Task SignalLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await _changeSignal.WaitAsync(ct).ConfigureAwait(false);
+                // A burst of changes (the first listing of a mount) becomes one signal.
+                await Task.Delay(_options.SignalDelay, _time, ct).ConfigureAwait(false);
+                try
+                {
+                    await _host.SignalWorkingSetAsync(_domain, ct).ConfigureAwait(false);
+                }
+                catch (HostUnavailableException ex)
+                {
+                    _log.LogWarning(ex, "Could not tell the system about changes in {Domain}; will try again.", _domain);
+                    await Task.Delay(TimeSpan.FromSeconds(2), _time, ct).ConfigureAwait(false);
+                    _changeSignal.Set();
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopping.
+        }
+    }
+
+    /// <summary>Batches the engine's hydrations into download requests, so a project pull is a few calls.</summary>
+    private async Task DownloadLoopAsync(CancellationToken ct)
+    {
+        using var inFlight = new SemaphoreSlim(DownloadsInFlight);
+        var running = new List<Task>();
+        try
+        {
+            var reader = _downloads.Reader;
+            while (await reader.WaitToReadAsync(ct).ConfigureAwait(false))
+            {
+                var batch = await ReadBatchAsync(reader, DownloadBatch, TimeSpan.FromMilliseconds(40), ct).ConfigureAwait(false);
+                if (batch.Count == 0)
+                {
+                    continue;
+                }
+
+                await inFlight.WaitAsync(ct).ConfigureAwait(false);
+                running.RemoveAll(t => t.IsCompleted);
+                running.Add(Task.Run(() => RequestDownloadsAsync(batch, inFlight, ct), CancellationToken.None));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopping.
+        }
+
+        await Task.WhenAll(running).ConfigureAwait(false);
+    }
+
+    private async Task RequestDownloadsAsync(List<string> ids, SemaphoreSlim inFlight, CancellationToken ct)
+    {
+        try
+        {
+            var failures = await _host.RequestDownloadAsync(_domain, ids, ct).ConfigureAwait(false);
+            foreach (var id in ids.Except(failures.Select(f => f.ItemId)))
+            {
+                _downloadAttempts.TryRemove(id, out _);
+            }
+
+            foreach (var failure in failures)
+            {
+                // Most often the system has not been told about the item yet; it will have been shortly.
+                var attempt = _downloadAttempts.AddOrUpdate(failure.ItemId, 1, (_, n) => n + 1);
+                if (attempt >= MaxDownloadAttempts)
+                {
+                    _downloadAttempts.TryRemove(failure.ItemId, out _);
+                    _log.LogWarning("The system could not download {Item}: {Message}", failure.ItemId, failure.Message);
+                    continue;
+                }
+
+                _ = RetryDownloadLaterAsync(failure.ItemId, attempt, ct);
+            }
+        }
+        catch (HostUnavailableException ex)
+        {
+            // The staged copies expire on their own; the next open downloads through fetch.
+            _log.LogWarning(ex, "Could not ask the system to download {Count} items.", ids.Count);
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopping.
+        }
+        finally
+        {
+            inFlight.Release();
+        }
+    }
+
+    private async Task RetryDownloadLaterAsync(string id, int attempt, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(3 * attempt), _time, ct).ConfigureAwait(false);
+            if (_catalog.Get(id) is { } row && row.StagedKind == StagedKind.Hydrated && StagedIsLive(row))
+            {
+                _downloads.Writer.TryWrite(id);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopping.
+        }
+    }
+
+    /// <summary>Takes what is queued, waiting a moment for a burst to finish so it travels as one request.</summary>
+    private static async Task<List<string>> ReadBatchAsync(
+        System.Threading.Channels.ChannelReader<string> reader, int max, TimeSpan linger, CancellationToken ct)
+    {
+        var batch = new List<string>();
+        var until = DateTime.UtcNow + linger;
+        while (batch.Count < max)
+        {
+            if (reader.TryRead(out var id))
+            {
+                if (!batch.Contains(id))
+                {
+                    batch.Add(id);
+                }
+
+                continue;
+            }
+
+            if (DateTime.UtcNow >= until)
+            {
+                break;
+            }
+
+            await Task.Delay(5, ct).ConfigureAwait(false);
+        }
+
+        return batch;
+    }
+
+    private async Task ModifyRequestLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            var reader = _requestModification.Reader;
+            while (await reader.WaitToReadAsync(ct).ConfigureAwait(false))
+            {
+                var batch = await ReadBatchAsync(reader, DownloadBatch, TimeSpan.FromMilliseconds(100), ct).ConfigureAwait(false);
+                if (batch.Count == 0)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    await _host.RequestModificationAsync(_domain, batch, ct).ConfigureAwait(false);
+                }
+                catch (HostUnavailableException ex)
+                {
+                    _log.LogWarning(ex, "Could not ask the system to report {Count} edited files.", batch.Count);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopping.
+        }
+    }
+
+    /// <summary>
+    /// Looks at every tracked file's size and modification time. Reading them is cheap and always current, so an
+    /// edit is found within one pass however late (or never) the file system event for it arrives.
+    /// </summary>
+    private async Task PollLoopAsync(ILocalEventSink sink, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                // A big tree is polled less often so the pass stays a small, steady cost.
+                var seconds = Math.Clamp(_tracked.Count / 5000.0, _options.PollInterval.TotalSeconds, 10);
+                await Task.Delay(TimeSpan.FromSeconds(seconds), _time, ct).ConfigureAwait(false);
+                await PollOnceAsync(sink, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopping.
+        }
+    }
+
+    internal async Task PollOnceAsync(ILocalEventSink sink, CancellationToken ct)
+    {
+        if (_domainPath is null)
+        {
+            return;
+        }
+
+        var domainPath = _domainPath;
+        await PollEditsAsync(domainPath, sink, ct).ConfigureAwait(false);
+        await FindNewItemsAsync(domainPath, sink, ct).ConfigureAwait(false);
+        await ForgetVanishedAsync(domainPath, sink, ct).ConfigureAwait(false);
+    }
+
+    private async Task PollEditsAsync(string domainPath, ILocalEventSink sink, CancellationToken ct)
+    {        foreach (var (waiting, until) in _awaitingTrack)
+        {
+            if (_fs.Stat(LocalFile(domainPath, waiting)) is { IsDirectory: false, IsDataless: false } here)
+            {
+                // The first look at a file the system just placed is also the check that it is what the engine gave it.
+                _awaitingTrack.TryRemove(waiting, out _);
+                _tracked[waiting] = (here.Size, here.ModifiedTicks);
+                await CheckAgainstEngineAsync(waiting, sink, ct).ConfigureAwait(false);
+            }
+            else if (until <= NowMs)
+            {
+                _awaitingTrack.TryRemove(waiting, out _);
+            }
+        }
+
+
+        foreach (var (path, last) in _tracked)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (sink.IsIgnored(path) || _fs.Stat(LocalFile(domainPath, path)) is not { IsDirectory: false, IsDataless: false } info)
+            {
+                _tracked.TryRemove(path, out _);
+                continue;
+            }
+
+            if (info.Size == last.Size && info.ModifiedTicks == last.Ticks)
+            {
+                continue;
+            }
+
+            _tracked[path] = (info.Size, info.ModifiedTicks);
+            await CheckAgainstEngineAsync(path, sink, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task CheckAgainstEngineAsync(string path, ILocalEventSink sink, CancellationToken ct)
+    {
+        if (sink.IsIgnored(path))
+        {
+            return;
+        }
+
+        try
+        {
+            await OnWatchedPathAsync(path, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.LogWarning(ex, "Could not look at {Path} after a change.", path);
+        }
+    }
+
+    /// <summary>
+    /// The system learns of a new file in its folder when its own scan gets round to it, which has been minutes. A
+    /// folder whose modification time changed is read here, and what is in it but unknown is registered once it has
+    /// stopped changing (an editor's temporary file is gone before that). The system's own report of the file, when it
+    /// comes, adopts the registered item instead of creating a second one.
+    /// </summary>
+    private async Task FindNewItemsAsync(string domainPath, ILocalEventSink sink, CancellationToken ct)
+    {
+        var folders = _catalog.Folders();
+        var byId = folders.ToDictionary(f => f.Id, StringComparer.Ordinal);
+        foreach (var folder in folders)
+        {
+            ct.ThrowIfCancellationRequested();
+            var folderPath = PathFrom(byId, folder);
+            if (folderPath is null || (folderPath.Length > 0 && sink.IsIgnored(folderPath)))
+            {
+                continue;
+            }
+
+            var full = LocalFile(domainPath, folderPath);
+            if (_fs.Stat(full) is not { IsDirectory: true, IsDataless: false } info)
+            {
+                _scannedFolders.TryRemove(folderPath, out _);
+                continue;
+            }
+
+            if (_scannedFolders.TryGetValue(folderPath, out var scanned) && scanned == info.ModifiedTicks)
+            {
+                continue;
+            }
+
+            var settled = true;
+            foreach (var entry in EnumerateNames(full))
+            {
+                if (_catalog.FindChild(folder.Id, entry) is not null)
+                {
+                    continue;
+                }
+
+                var childPath = folderPath.Length == 0 ? entry : folderPath + "/" + entry;
+                if (sink.IsIgnored(childPath) || _fs.Stat(LocalFile(domainPath, childPath)) is not { IsDataless: false } found)
+                {
+                    continue;
+                }
+
+                if (!HasSettled(childPath, found))
+                {
+                    settled = false;
+                    continue;
+                }
+
+                await RegisterFoundAsync(domainPath, folder, entry, childPath, found, sink, ct).ConfigureAwait(false);
+            }
+
+            if (settled)
+            {
+                _scannedFolders[folderPath] = info.ModifiedTicks;
+            }
+        }
+    }
+
+    /// <summary>The path of a folder from rows already in memory, so a pass over thousands of folders is not thousands of queries.</summary>
+    private static string? PathFrom(Dictionary<string, ItemRow> byId, ItemRow folder)
+    {
+        var names = new List<string>();
+        var current = folder;
+        for (var depth = 0; depth < 1024; depth++)
+        {
+            if (current.Id == ItemCatalog.RootId)
+            {
+                names.Reverse();
+                return string.Join('/', names);
+            }
+
+            names.Add(current.Name);
+            if (!byId.TryGetValue(current.Parent, out var parent))
+            {
+                return null;
+            }
+
+            current = parent;
+        }
+
+        return null;
+    }
+
+    private IEnumerable<string> EnumerateNames(string folder)
+    {
+        try
+        {
+            return [.. Directory.EnumerateFileSystemEntries(folder).Select(Path.GetFileName).OfType<string>()];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.LogWarning(ex, "Could not read the folder {Folder}.", folder);
+            return [];
+        }
+    }
+
+    /// <summary>True once a path has had the same size and modification time on two looks at least <see cref="FileProviderOptions.CreateSettle"/> apart.</summary>
+    private bool HasSettled(string path, DomainFileInfo info)
+    {
+        var now = NowMs;
+        if (_candidates.TryGetValue(path, out var seen) && seen.Size == info.Size && seen.Ticks == info.ModifiedTicks)
+        {
+            return now - seen.FirstSeenMs >= (long)_options.CreateSettle.TotalMilliseconds;
+        }
+
+        _candidates[path] = (info.Size, info.ModifiedTicks, now);
+        return false;
+    }
+
+    private async Task RegisterFoundAsync(
+        string domainPath, ItemRow parent, string name, string path, DomainFileInfo info, ILocalEventSink sink, CancellationToken ct)
+    {
+        _candidates.TryRemove(path, out _);
+        var seq = _catalog.NextSeq();
+        var row = new ItemRow
+        {
+            Id = NewWatcherId(),
+            Parent = parent.Id,
+            Name = name,
+            IsDirectory = info.IsDirectory,
+            Size = info.IsDirectory ? 0 : info.Size,
+            ContentVersion = "s0",
+            MetaVersion = seq,
+            Mtime = (info.ModifiedTicks / (double)TimeSpan.TicksPerSecond),
+            ChangeSeq = 0,
+        };
+
+        if (!info.IsDirectory)
+        {
+            var hash = await ContentHash.OfFileAsync(LocalFile(domainPath, path), ct).ConfigureAwait(false);
+            row = row with
+            {
+                ContentVersion = ContentVersionOfHash(hash),
+                CurrentHash = hash,
+                HashedSize = info.Size,
+                HashedTicks = info.ModifiedTicks,
+            };
+        }
+
+        try
+        {
+            _catalog.Save(row);
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException)
+        {
+            // The system reported the same item between the look and the insert; its report wins.
+            return;
+        }
+
+        if (!info.IsDirectory)
+        {
+            _tracked[path] = (info.Size, info.ModifiedTicks);
+        }
+
+        _log.LogDebug("Found {Path} in the folder before the system reported it.", path);
+        await sink.ReportAsync(new LocalEvent(LocalEventKind.Created, path), ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// An item the daemon registered from the folder, that the system never reported and that is no longer there,
+    /// was a file that came and went (an editor's temporary file). The system never knew it, so nothing is told to
+    /// it; the engine is told the path is gone.
+    /// </summary>
+    private async Task ForgetVanishedAsync(string domainPath, ILocalEventSink sink, CancellationToken ct)
+    {
+        foreach (var row in _catalog.Unconfirmed(WatcherIdPrefix))
+        {
+            var path = _catalog.PathOf(row.Id);
+            if (path is null)
+            {
+                continue;
+            }
+
+            if (_fs.Stat(LocalFile(domainPath, path)) is not null)
+            {
+                _vanished.TryRemove(row.Id, out _);
+                continue;
+            }
+
+            if (_vanished.AddOrUpdate(row.Id, 1, (_, n) => n + 1) < 2)
+            {
+                continue;
+            }
+
+            _vanished.TryRemove(row.Id, out _);
+            foreach (var removed in _catalog.RemoveSubtree(row.Id, tombstone: false))
+            {
+                DeleteStaged(removed);
+            }
+
+            _tracked.TryRemove(path, out _);
+            await sink.ReportAsync(new LocalEvent(LocalEventKind.Deleted, path), ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Runs one polling pass; tests call it instead of waiting for the loop.</summary>
+    internal async Task PollOnceAsyncForTest() => await PollOnceAsync(await _sinkReady.Task.ConfigureAwait(false), CancellationToken.None).ConfigureAwait(false);
+
+    /// <summary>Drops staged copies nobody came for, and leftovers of an earlier run.</summary>
+    private async Task SweepLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), _time, ct).ConfigureAwait(false);
+                SweepStaged();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopping.
+        }
+    }
+
+    internal void SweepStaged()
+    {
+        var referenced = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var row in _catalog.Staged())
+        {
+            if (row.StagedPath is not { } staged)
+            {
+                continue;
+            }
+
+            if (row.StagedKind == StagedKind.Hydrated && row.StagedUntilMs <= NowMs)
+            {
+                TryDelete(staged);
+                _catalog.Update(row.Id, r => r with { StagedPath = null, StagedKind = StagedKind.None, StagedUntilMs = 0 });
+            }
+            else
+            {
+                referenced.Add(staged);
+            }
+        }
+
+        foreach (var file in Directory.EnumerateFiles(_stagingDirectory))
+        {
+            if (!referenced.Contains(file) && DateTime.UtcNow - File.GetLastWriteTimeUtc(file) > TimeSpan.FromMinutes(10))
+            {
+                TryDelete(file);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A path in the domain folder changed. When the content of a file the system holds differs from what the
+    /// engine last saw, tell the engine now instead of waiting for the system to report the edit.
+    /// </summary>
+    internal async Task OnWatchedPathAsync(string path, CancellationToken ct)
+    {
+        var row = _catalog.FindByPath(path);
+        if (row is null)
+        {
+            // Something new showed up; the next pass reads its folder instead of waiting for the folder's change time.
+            var slash = path.LastIndexOf('/');
+            _scannedFolders.TryRemove(slash < 0 ? string.Empty : path[..slash], out _);
+            return;
+        }
+
+        if (row.IsDirectory || _domainPath is null || !_sinkReady.Task.IsCompletedSuccessfully)
+        {
+            return;
+        }
+
+        var full = LocalFile(_domainPath, path);
+        if (_fs.Stat(full) is not { IsDirectory: false, IsDataless: false } info)
+        {
+            return;
+        }
+
+        var before = row.CurrentHash;
+        var hash = await CurrentHashAsync(row, new Source(full, info.Size, info.ModifiedTicks), ct).ConfigureAwait(false);
+        if (string.Equals(hash, before, StringComparison.Ordinal)
+            || (before is null && string.Equals(hash, row.CleanHash, StringComparison.Ordinal)))
+        {
+            return;
+        }
+
+        var sink = await _sinkReady.Task.ConfigureAwait(false);
+        _log.LogDebug("Edit seen in the folder at {Path}.", path);
+        await sink.ReportAsync(new LocalEvent(LocalEventKind.Modified, path), ct).ConfigureAwait(false);
+        if (_options.RequestModificationAfterWatch)
+        {
+            _requestModification.Writer.TryWrite(row.Id);
+        }
+    }
+}

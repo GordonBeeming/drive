@@ -86,12 +86,17 @@ func run(_ arguments: [String]) async throws {
         print("reimport requested for \(id)")
 
     case "ping":
-        let client = try DaemonClient.fromAppGroup()
+        let client = try DaemonClient.fromAppGroup(domain: rest.first)
         let reply = try client.send(DaemonClient.makeRequest(.hello))
         print("daemon ok anchor=\(reply.anchor ?? "-") socket=\(client.socketPath) bytes=\(client.socketPath.utf8.count)")
 
     case "socket-path":
         print(try DriveConfig.socketPath())
+
+    case "helper":
+        // helper --socket <path>: the long-lived mode the daemon starts and supervises.
+        guard rest.count == 2, rest[0] == "--socket" else { throw UsageError(description: "helper --socket <path>") }
+        try await Helper.run(socketPath: rest[1])
 
     default:
         throw UsageError(description: "unknown command \(command)")

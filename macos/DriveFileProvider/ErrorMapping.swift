@@ -15,7 +15,13 @@ func fileProviderError(from error: Error) -> Error {
             switch remote.code {
             case .notFound: return NSFileProviderError(.noSuchItem)
             case .exists: return NSFileProviderError(.filenameCollision)
-            case .versionConflict: return NSFileProviderError(.cannotSynchronize)
+            case .pendingUpload:
+                // Another device has changes it is still uploading, so this one cannot open the file yet. Of the
+                // codes the system understands, `.unsyncedEdits` is one it treats as transient: it does not park the
+                // whole item behind `signalErrorResolved` the way `.cannotSynchronize` and `.serverUnreachable`
+                // are, so opening the file again after the upload commits works with nothing more to do. Whatever
+                // the code, the opener sees the system's own "Operation timed out" (ETIMEDOUT) on this macOS.
+                return NSFileProviderError(.unsyncedEdits, userInfo: [NSLocalizedDescriptionKey: remote.message])
             case .invalid: return NSFileProviderError(.cannotSynchronize)
             case .unavailable: return NSFileProviderError(.serverUnreachable)
             case .internalError: return NSFileProviderError(.cannotSynchronize)

@@ -15,6 +15,8 @@
     <Project Path="tests/Drive.Api.Tests/Drive.Api.Tests.csproj" />
     <Project Path="tests/Drive.Cli.Tests/Drive.Cli.Tests.csproj" />
     <Project Path="tests/Drive.EndToEnd.Tests/Drive.EndToEnd.Tests.csproj" />
+    <Project Path="tests/Drive.Sync.FileProvider.Host/Drive.Sync.FileProvider.Host.csproj" />
+    <Project Path="tests/Drive.Sync.FileProvider.Tests/Drive.Sync.FileProvider.Tests.csproj" />
     <Project Path="tests/Drive.Sync.Tests/Drive.Sync.Tests.csproj" />
   </Folder>
 </Solution>

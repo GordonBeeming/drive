@@ -68,7 +68,7 @@ public sealed class AccessTests(E2EHost host)
         Assert.Equal(content, await s.ServerContentAsync("shared.txt"));
     }
 
-    [KnownBugFact("Drive.Sync: hydrating asks for a lease, and the API (correctly) refuses one to a Reader, so a Reader cannot pull what it may download.")]
+    [Fact]
     public async Task A_reader_can_pull_and_a_local_edit_of_what_it_pulled_is_refused()
     {
         var (s, d, content) = await StartWithReaderAsync();

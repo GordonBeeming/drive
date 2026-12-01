@@ -25,7 +25,9 @@ public interface IPlatformAdapterFactory
 /// <param name="Kind">File or folder. A folder is a real directory, never a placeholder.</param>
 /// <param name="Size">The size of the content a hydrated file would have, in bytes.</param>
 /// <param name="Version">The version number of that content, 0 for a file with none.</param>
-public sealed record PlaceholderSpec(string Path, NodeKind Kind, long Size, long Version);
+/// <param name="NodeId">The engine's id for the node, when it has one. Adapters whose platform needs stable item
+/// identifiers use it as theirs.</param>
+public sealed record PlaceholderSpec(string Path, NodeKind Kind, long Size, long Version, NodeId? NodeId = null);
 
 /// <summary>One child found by <see cref="IPlatformAdapter.EnumerateAsync"/>.</summary>
 /// <param name="Path">Mount-relative path of the entry.</param>
@@ -41,13 +43,19 @@ public sealed record LocalEntry(string Path, NodeKind Kind, bool IsMaterialized)
 /// marked clean. A placeholder is never dirty.</param>
 /// <param name="Size">The content length for a materialised file, or the placeholder's logical size.</param>
 /// <param name="ModifiedAt">Last modification time, UTC.</param>
+/// <param name="MovedFrom">Set when this path holds a file the adapter recognises, by its own mark and not by timing, as
+/// the one that was at this earlier path: the file was moved or renamed here. The adapter has already carried its
+/// bookkeeping over, so the engine's job is to rename the node, never to treat this as a new file.</param>
+/// <param name="MovedTo">Set on a missing path when the file that was there has been found at this other path.</param>
 public sealed record LocalState(
     bool Exists,
     NodeKind Kind,
     bool IsMaterialized,
     bool IsDirty,
     long Size,
-    DateTimeOffset ModifiedAt)
+    DateTimeOffset ModifiedAt,
+    string? MovedFrom = null,
+    string? MovedTo = null)
 {
     /// <summary>The state of a path with nothing at it.</summary>
     public static LocalState Missing { get; } = new(false, NodeKind.File, false, false, 0, default);
@@ -162,6 +170,20 @@ public interface IPlatformAdapter : IAsyncDisposable
     /// after a commit.
     /// </summary>
     Task MarkCleanAsync(string path, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Implemented by an adapter that creates things outside its own state when a mount is attached (a File Provider
+/// domain and the link to it) and has to take them away again when the mount is detached or an attach fails.
+/// </summary>
+public interface IDetachableAdapter
+{
+    /// <summary>
+    /// Removes what the adapter made for the mount: never a real folder or file of the user's, only the links and
+    /// registrations it created. Called with the engine stopped, before the adapter is disposed; the adapter then
+    /// discards its own state when it is disposed.
+    /// </summary>
+    Task DetachAsync(CancellationToken cancellationToken);
 }
 
 /// <summary>

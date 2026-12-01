@@ -31,9 +31,12 @@ public final class FramedSocket {
         close(fd)
     }
 
-    /// Connects to a Unix socket path. `timeout` bounds every later read and write as well,
-    /// so a daemon that accepts and then stalls cannot hang the extension.
-    public static func connect(path: String, timeout: TimeInterval) throws -> FramedSocket {
+    /// Connects to a Unix socket path. `ioTimeout` bounds every later read and write, so a daemon
+    /// that accepts and then stalls cannot hang the extension; 0 means never time out, which the
+    /// host helper's long-lived connection uses. A local connect completes or fails at once, so
+    /// `connectTimeout` is only kept so callers state their intent.
+    public static func connect(path: String, connectTimeout: TimeInterval = 2, ioTimeout: TimeInterval) throws -> FramedSocket {
+        let timeout = ioTimeout
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let capacity = MemoryLayout.size(ofValue: addr.sun_path)

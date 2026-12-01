@@ -1,0 +1,464 @@
+using Drive.Sync.FileProvider.Tests.Support;
+using Drive.Sync.FileProvider.Wire;
+using Drive.Sync.Tests.Fakes;
+
+namespace Drive.Sync.FileProvider.Tests;
+
+public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixture>
+{
+    private ExtensionClient Extension => mount.Extension;
+
+    /// <summary>The user saves a new file in the domain folder; the system then reports it to the extension.</summary>
+    private async Task<WireItem> UserCreatesAsync(string parentId, string parentPath, string name, byte[] content)
+    {
+        var path = parentPath.Length == 0 ? name : parentPath + "/" + name;
+        Directory.CreateDirectory(Path.GetDirectoryName(mount.System.FullPath(path)) ?? string.Empty);
+        await File.WriteAllBytesAsync(mount.System.FullPath(path), content);
+        return await Extension.CreateAsync(parentId, name, content);
+    }
+
+    [Fact]
+    public async Task A_file_made_on_another_device_lists_as_a_placeholder_with_its_size_and_version()
+    {
+        await mount.SeedAsync("notes/a.txt", 1234);
+        await mount.WaitForPlaceholderAsync("notes/a.txt");
+
+        var root = await Extension.ListAsync(WireIds.Root);
+        var folder = Assert.Single(root, i => i.Name == "notes");
+        var file = Assert.Single(await Extension.ListAsync(folder.Id));
+
+        Assert.Equal("a.txt", file.Name);
+        Assert.Equal(WireKinds.File, file.Kind);
+        Assert.Equal(1234UL, file.Size);
+        Assert.Equal("s1", file.ContentVersion);
+        Assert.Equal(folder.Id, file.Parent);
+        Assert.Equal(file.Id, (await Extension.StatAsync(file.Id)).Item?.Id);
+        Assert.Equal(Guid.Parse(file.Id), Guid.Parse(file.Id));
+    }
+
+    [Fact]
+    public async Task Items_are_identified_by_the_engines_node_ids()
+    {
+        await mount.SeedAsync("ids.txt");
+        await mount.WaitForPlaceholderAsync("ids.txt");
+
+        var item = (await Extension.ListAsync(WireIds.Root)).Single(i => i.Name == "ids.txt");
+
+        Assert.Equal(mount.Server.Find(mount.Mount.Id, "ids.txt")?.Id.ToString(), item.Id);
+    }
+
+    [Fact]
+    public async Task Fetching_a_placeholder_hydrates_it_and_returns_the_bytes()
+    {
+        var content = await mount.SeedAsync("open.bin", 50_000, 7);
+        await mount.WaitForPlaceholderAsync("open.bin");
+        var id = mount.ItemId("open.bin");
+
+        var (reply, payload) = await Extension.SendAsync(new WireRequest { Op = WireOps.Fetch, Item = id });
+
+        Assert.True(reply.Ok, reply.Error?.Message);
+        Assert.Equal(content, payload);
+        Assert.Equal((ulong)content.Length, reply.Payload);
+        Assert.Equal(mount.OurDevice, mount.Server.LeaseHolder(mount.Mount.Id, "open.bin"));
+    }
+
+    [Fact]
+    public async Task Opening_one_file_in_a_project_downloads_the_rest_through_the_system()
+    {
+        await mount.SeedAsync("proj/.git/HEAD", 40);
+        await mount.SeedAsync("proj/src/a.cs", 900, 2);
+        await mount.SeedAsync("proj/src/b.cs", 900, 3);
+        await mount.WaitForPlaceholderAsync("proj/src/b.cs");
+        await mount.WaitForPlaceholderAsync("proj/.git/HEAD");
+
+        await Extension.OkAsync(new WireRequest { Op = WireOps.Fetch, Item = mount.ItemId("proj/src/a.cs") });
+
+        await TestDevice.EventuallyAsync(
+            () => mount.System.Downloads.Contains(mount.ItemId("proj/src/b.cs")) && mount.System.Downloads.Contains(mount.ItemId("proj/.git/HEAD")),
+            "the system to be asked to download the rest of the project");
+        await TestDevice.EventuallyAsync(
+            () => !mount.System.IsDataless("proj/src/b.cs") && !mount.System.IsDataless("proj/.git/HEAD"), "the rest of the project on disk");
+    }
+
+    [Fact]
+    public async Task A_download_the_system_could_not_do_yet_is_asked_for_again()
+    {
+        await mount.SeedAsync("retry/.git/HEAD", 40);
+        await mount.SeedAsync("retry/one.txt", 900, 2);
+        await mount.SeedAsync("retry/two.txt", 900, 3);
+        await mount.WaitForPlaceholderAsync("retry/two.txt");
+        await mount.WaitForPlaceholderAsync("retry/.git/HEAD");
+        mount.System.FailNextDownloads = 2;
+
+        await Extension.OkAsync(new WireRequest { Op = WireOps.Fetch, Item = mount.ItemId("retry/one.txt") });
+
+        await TestDevice.EventuallyAsync(
+            () => !mount.System.IsDataless("retry/two.txt") && !mount.System.IsDataless("retry/.git/HEAD"), "the rest of the project after a retry");
+    }
+
+    [Fact]
+    public async Task A_file_with_an_upload_pending_elsewhere_fails_to_open_with_a_clear_error()
+    {
+        await mount.SeedAsync("busy.bin", 3 * 1024 * 1024, 4);
+        await mount.WaitForPlaceholderAsync("busy.bin");
+        await mount.Other.Daemon.PullAsync(null, mount.Other.PathOf("busy.bin"), true, CancellationToken.None);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        mount.Server.Hook = async (device, call, ct) =>
+        {
+            if (device == mount.Other.Id && call == "UploadChunksAsync")
+            {
+                await gate.Task.WaitAsync(ct);
+            }
+        };
+
+        var declared = mount.Server.IntentsDeclared;
+        try
+        {
+            mount.Other.Write("busy.bin", TestDevice.Random(3 * 1024 * 1024, 5));
+            await TestDevice.EventuallyAsync(() => mount.Server.IntentsDeclared > declared, "the other device to declare its upload");
+
+            var (reply, _) = await Extension.SendAsync(new WireRequest { Op = WireOps.Fetch, Item = mount.ItemId("busy.bin") });
+
+            Assert.False(reply.Ok);
+            Assert.Equal(WireErrorCodes.PendingUpload, reply.Error?.Code);
+            Assert.Contains("busy.bin", reply.Error?.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            gate.TrySetResult();
+            mount.Server.Hook = null;
+        }
+    }
+
+    [Fact]
+    public async Task A_created_file_is_uploaded_and_a_replayed_create_does_not_upload_it_again()
+    {
+        var content = TestDevice.Random(20_000, 8);
+
+        var item = await UserCreatesAsync(WireIds.Root, string.Empty, "made.txt", content);
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion("made.txt") == 1, "made.txt on the server");
+        var again = await Extension.CreateAsync(WireIds.Root, "made.txt", content, mayExist: true);
+
+        Assert.Equal(item.Id, again.Id);
+        Assert.Equal(content, mount.Server.ReadFile(mount.Mount.Id, "made.txt"));
+        await Task.Delay(500);
+        Assert.Equal(1, mount.ServerVersion("made.txt"));
+    }
+
+    [Fact]
+    public async Task A_new_file_in_the_folder_is_found_and_uploaded_before_the_system_reports_it()
+    {
+        var content = TestDevice.Random(6000, 11);
+        await File.WriteAllBytesAsync(mount.System.FullPath("found.txt"), content);
+
+        await PollUntilAsync(() => mount.ServerVersion("found.txt") == 1, "found.txt on the server");
+
+        Assert.Equal(content, mount.Server.ReadFile(mount.Mount.Id, "found.txt"));
+    }
+
+    [Fact]
+    public async Task The_systems_later_report_of_a_found_file_adopts_it_instead_of_making_a_second_one()
+    {
+        var content = TestDevice.Random(6000, 12);
+        await File.WriteAllBytesAsync(mount.System.FullPath("adopt.txt"), content);
+        await PollUntilAsync(() => mount.ServerVersion("adopt.txt") == 1, "adopt.txt on the server");
+        var found = (await Extension.ListAsync(WireIds.Root)).Single(i => i.Name == "adopt.txt");
+
+        var reported = await Extension.CreateAsync(WireIds.Root, "adopt.txt", content);
+        await Task.Delay(500);
+
+        Assert.Equal(found.Id, reported.Id);
+        Assert.Equal(1, mount.ServerVersion("adopt.txt"));
+        Assert.Single(await Extension.ListAsync(WireIds.Root), i => i.Name == "adopt.txt");
+    }
+
+    [Fact]
+    public async Task A_found_file_the_system_reports_with_different_content_is_uploaded_again()
+    {
+        await File.WriteAllBytesAsync(mount.System.FullPath("differs.txt"), TestDevice.Random(2000, 1));
+        await PollUntilAsync(() => mount.ServerVersion("differs.txt") == 1, "differs.txt on the server");
+        var later = TestDevice.Random(2500, 2);
+        await File.WriteAllBytesAsync(mount.System.FullPath("differs.txt"), later);
+
+        await Extension.CreateAsync(WireIds.Root, "differs.txt", later);
+
+        await PollUntilAsync(() => mount.ServerVersion("differs.txt") == 2, "the newer content on the server");
+        Assert.Equal(later, mount.Server.ReadFile(mount.Mount.Id, "differs.txt"));
+    }
+
+    [Fact]
+    public async Task A_temporary_file_that_vanishes_before_it_settles_is_never_registered()
+    {
+        await File.WriteAllBytesAsync(mount.System.FullPath("scratch.tmp"), [1, 2, 3]);
+        await mount.Adapter.PollOnceAsyncForTest();
+        File.Delete(mount.System.FullPath("scratch.tmp"));
+        await Task.Delay(100);
+        await mount.Adapter.PollOnceAsyncForTest();
+        await mount.Adapter.PollOnceAsyncForTest();
+
+        Assert.DoesNotContain(await Extension.ListAsync(WireIds.Root), i => i.Name == "scratch.tmp");
+        Assert.Equal(0, mount.ServerVersion("scratch.tmp"));
+    }
+
+    [Fact]
+    public async Task A_registered_file_that_disappears_before_the_system_reports_it_is_forgotten()
+    {
+        await File.WriteAllBytesAsync(mount.System.FullPath("short.txt"), TestDevice.Random(1000, 5));
+        await PollUntilAsync(() => mount.ServerVersion("short.txt") == 1, "short.txt on the server");
+
+        File.Delete(mount.System.FullPath("short.txt"));
+
+        await PollUntilAsync(() => mount.Server.Find(mount.Mount.Id, "short.txt") is null, "short.txt gone from the server");
+        Assert.DoesNotContain(await Extension.ListAsync(WireIds.Root), i => i.Name == "short.txt");
+    }
+
+    [Fact]
+    public async Task Found_items_are_not_announced_to_the_system_which_will_report_them_itself()
+    {
+        var anchor = await Extension.AnchorAsync();
+        await File.WriteAllBytesAsync(mount.System.FullPath("quiet.txt"), [7]);
+        await PollUntilAsync(() => mount.ServerVersion("quiet.txt") == 1, "quiet.txt on the server");
+
+        var changes = await Extension.ChangesAsync(anchor);
+
+        Assert.DoesNotContain(changes.Items ?? [], i => i.Name == "quiet.txt");
+    }
+
+    private async Task PollUntilAsync(Func<bool> condition, string what) =>
+        await TestDevice.EventuallyAsync(async () =>
+        {
+            await mount.Adapter.PollOnceAsyncForTest();
+            return condition();
+        }, what);
+
+    [Fact]
+    public async Task Creating_over_an_existing_name_without_may_exist_is_refused()
+    {
+        await Extension.CreateAsync(WireIds.Root, "dup.txt", [1, 2, 3]);
+
+        var (reply, _) = await Extension.SendAsync(
+            new WireRequest { Op = WireOps.Create, Parent = WireIds.Root, Name = "dup.txt", Kind = WireKinds.File }, [4]);
+
+        Assert.False(reply.Ok);
+        Assert.Equal(WireErrorCodes.Exists, reply.Error?.Code);
+    }
+
+    [Fact]
+    public async Task A_created_folder_with_a_file_in_it_reaches_the_server()
+    {
+        var folder = await Extension.CreateAsync(WireIds.Root, "made-dir", null);
+        await Extension.CreateAsync(folder.Id, "inside.txt", [9, 9, 9]);
+
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion("made-dir/inside.txt") == 1, "the file in the new folder on the server");
+    }
+
+    [Fact]
+    public async Task An_edit_reported_by_the_system_is_uploaded_once_even_when_the_watcher_saw_it_first()
+    {
+        var item = await UserCreatesAsync(WireIds.Root, string.Empty, "edit.txt", TestDevice.Random(5000, 1));
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion("edit.txt") == 1, "edit.txt on the server");
+        await TestDevice.EventuallyAsync(
+            () => mount.Ours.GetStatus(null, Path.Combine(mount.LinkPath, "edit.txt")).Path?.State == "hot", "edit.txt to be clean");
+        var edited = TestDevice.Random(5000, 2);
+
+        // The user saves in the system's folder; the daemon's own look at the folder finds it before the system reports it.
+        File.WriteAllBytes(mount.System.FullPath("edit.txt"), edited);
+        await mount.Adapter.PollOnceAsyncForTest();
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion("edit.txt") == 2, "the edit on the server");
+        var uploads = mount.Server.Commits;
+
+        var reply = await Extension.ModifyContentsAsync(item.Id, edited);
+        await Task.Delay(700);
+
+        Assert.Equal(edited, mount.Server.ReadFile(mount.Mount.Id, "edit.txt"));
+        Assert.Equal(2, mount.ServerVersion("edit.txt"));
+        Assert.Equal(uploads, mount.Server.Commits);
+        Assert.Equal(item.Id, reply.Id);
+    }
+
+    [Fact]
+    public async Task An_edit_reported_only_by_the_system_is_uploaded()
+    {
+        var item = await UserCreatesAsync(WireIds.Root, string.Empty, "sys.txt", TestDevice.Random(3000, 1));
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion("sys.txt") == 1, "sys.txt on the server");
+        await TestDevice.EventuallyAsync(
+            () => mount.Ours.GetStatus(null, Path.Combine(mount.LinkPath, "sys.txt")).Path?.State == "hot", "sys.txt to be clean");
+        var edited = TestDevice.Random(3500, 2);
+
+        // The system hands the extension the content of the file the user just saved in its folder.
+        File.WriteAllBytes(mount.System.FullPath("sys.txt"), edited);
+        await Extension.ModifyContentsAsync(item.Id, edited);
+
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion("sys.txt") == 2, "the edit on the server");
+        Assert.Equal(edited, mount.Server.ReadFile(mount.Mount.Id, "sys.txt"));
+    }
+
+    [Fact]
+    public async Task Deleting_through_the_extension_deletes_on_the_server()
+    {
+        var item = await UserCreatesAsync(WireIds.Root, string.Empty, "gone.txt", [1]);
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion("gone.txt") == 1, "gone.txt on the server");
+
+        await Extension.DeleteAsync(item.Id);
+
+        await TestDevice.EventuallyAsync(() => mount.Server.Find(mount.Mount.Id, "gone.txt") is null, "gone.txt removed from the server");
+        var (reply, _) = await Extension.SendAsync(new WireRequest { Op = WireOps.Stat, Item = item.Id });
+        Assert.Equal(WireErrorCodes.NotFound, reply.Error?.Code);
+    }
+
+    [Fact]
+    public async Task Renaming_through_the_extension_renames_on_the_server()
+    {
+        var item = await UserCreatesAsync(WireIds.Root, string.Empty, "before.txt", [1, 2]);
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion("before.txt") == 1, "before.txt on the server");
+        var folder = await Extension.CreateAsync(WireIds.Root, "moved-to", null);
+        await TestDevice.EventuallyAsync(() => mount.Server.Find(mount.Mount.Id, "moved-to") is not null, "moved-to on the server");
+
+        var reply = await Extension.OkAsync(new WireRequest
+        {
+            Op = WireOps.Modify, Item = item.Id, Fields = [WireFields.Name, WireFields.Parent], Name = "after.txt", Parent = folder.Id,
+        });
+
+        Assert.Equal("after.txt", reply.Item?.Name);
+        Assert.Equal(folder.Id, reply.Item?.Parent);
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion("moved-to/after.txt") == 1, "the renamed file on the server");
+        await TestDevice.EventuallyAsync(() => mount.Server.Find(mount.Mount.Id, "before.txt") is null, "before.txt gone from the server");
+        Assert.Equal([1, 2], mount.Server.ReadFile(mount.Mount.Id, "moved-to/after.txt"));
+    }
+
+    [Fact]
+    public async Task The_changes_feed_reports_remote_creates_renames_and_deletes_after_an_anchor()
+    {
+        var anchor = await Extension.AnchorAsync();
+
+        await mount.SeedAsync("feed/one.txt", 100);
+        await TestDevice.EventuallyAsync(async () => (await Extension.ChangesAsync(anchor)).Items?.Any(i => i.Name == "one.txt") == true, "the new file in the feed");
+        var changes = await Extension.ChangesAsync(anchor);
+        var one = Assert.Single(changes.Items ?? [], i => i.Name == "one.txt");
+
+        Assert.NotEqual(anchor, changes.Anchor);
+        Assert.Contains(changes.Items ?? [], i => i.Name == "feed");
+        var next = changes.Anchor ?? throw new InvalidDataException("No anchor.");
+
+        await TestDevice.EventuallyAsync(async () => (await Extension.ChangesAsync(next)).Items is not { Count: > 0 } || true, "quiet");
+        Assert.Empty((await Extension.ChangesAsync(next)).Items ?? []);
+
+        mount.Other.Daemon.GetStatus(null, null);
+        File.Delete(mount.Other.PathOf("feed/one.txt"));
+        await TestDevice.EventuallyAsync(async () => (await Extension.ChangesAsync(next)).Deleted?.Contains(one.Id) == true, "the deletion in the feed");
+    }
+
+    [Fact]
+    public async Task A_large_change_set_arrives_in_pages_with_more_coming()
+    {
+        var anchor = await Extension.AnchorAsync();
+        for (var i = 0; i < 8; i++)
+        {
+            await mount.SeedAsync($"page/pg{i}.txt", 10, i);
+        }
+
+        await TestDevice.EventuallyAsync(async () =>
+        {
+            var all = new List<string>();
+            var since = anchor;
+            var pages = 0;
+            while (true)
+            {
+                var reply = await Extension.ChangesAsync(since);
+                all.AddRange((reply.Items ?? []).Select(i => i.Name));
+                since = reply.Anchor ?? throw new InvalidDataException("No anchor.");
+                pages++;
+                if (reply.More != true)
+                {
+                    return all.Count(n => n.StartsWith("pg", StringComparison.Ordinal)) == 8 && pages > 1;
+                }
+            }
+        }, "eight files in more than one page");
+    }
+
+    [Fact]
+    public async Task An_anchor_the_daemon_does_not_know_is_refused_so_the_system_starts_over()
+    {
+        var (reply, _) = await Extension.SendAsync(new WireRequest { Op = WireOps.Changes, Since = "someone-elses.99" });
+
+        Assert.False(reply.Ok);
+        Assert.Equal(WireErrorCodes.Invalid, reply.Error?.Code);
+    }
+
+    [Fact]
+    public async Task Evicting_asks_the_system_to_drop_the_content_and_keeps_the_item()
+    {
+        await mount.SeedAsync("cold.txt", 700, 3);
+        await mount.WaitForPlaceholderAsync("cold.txt");
+        await mount.System.DownloadAsync(mount.ItemId("cold.txt"));
+        await TestDevice.EventuallyAsync(
+            () => mount.Ours.GetStatus(null, Path.Combine(mount.LinkPath, "cold.txt")).Path?.State == "hot", "cold.txt to be hot");
+
+        var result = await mount.Ours.EvictAsync(null, Path.Combine(mount.LinkPath, "cold.txt"), CancellationToken.None);
+
+        Assert.Equal(1, result.Evicted);
+        Assert.Contains(mount.ItemId("cold.txt"), mount.System.Evictions);
+        Assert.True(mount.System.IsDataless("cold.txt"));
+        Assert.Equal(700UL, (await Extension.StatAsync(mount.ItemId("cold.txt"))).Item?.Size);
+    }
+
+    [Fact]
+    public async Task A_second_device_taking_a_file_evicts_it_here()
+    {
+        await mount.SeedAsync("taken.txt", 900, 3);
+        await mount.WaitForPlaceholderAsync("taken.txt");
+        await mount.System.DownloadAsync(mount.ItemId("taken.txt"));
+        await TestDevice.EventuallyAsync(
+            () => mount.Ours.GetStatus(null, Path.Combine(mount.LinkPath, "taken.txt")).Path?.State == "hot", "taken.txt to be hot");
+
+        await mount.Other.Daemon.PullAsync(null, mount.Other.PathOf("taken.txt"), true, CancellationToken.None);
+
+        await TestDevice.EventuallyAsync(() => mount.System.IsDataless("taken.txt"), "taken.txt to go back to a placeholder here");
+        Assert.Contains(mount.ItemId("taken.txt"), mount.System.Evictions);
+    }
+
+    [Fact]
+    public async Task Changes_the_engine_makes_signal_the_system()
+    {
+        var before = mount.System.Signals;
+
+        await mount.SeedAsync("signal.txt", 10);
+
+        await TestDevice.EventuallyAsync(() => mount.System.Signals > before, "the system to be signalled");
+    }
+
+    [Fact]
+    public async Task The_system_is_told_errors_are_resolved_once_the_mount_is_up()
+    {
+        await TestDevice.EventuallyAsync(() => mount.System.ResolvedErrors > 0, "errors to be resolved");
+    }
+
+    [Fact]
+    public async Task A_request_for_an_unattached_domain_says_so()
+    {
+        var stranger = new ExtensionClient(mount.System.SocketPath, "nobody");
+
+        var (reply, _) = await stranger.SendAsync(new WireRequest { Op = WireOps.Hello });
+
+        Assert.False(reply.Ok);
+        Assert.Equal(WireErrorCodes.Unavailable, reply.Error?.Code);
+    }
+
+    [Fact]
+    public async Task An_unknown_item_is_not_found_and_an_unknown_operation_is_invalid()
+    {
+        var (missing, _) = await Extension.SendAsync(new WireRequest { Op = WireOps.Fetch, Item = "nope" });
+        var (unknown, _) = await Extension.SendAsync(new WireRequest { Op = "frobnicate" });
+
+        Assert.Equal(WireErrorCodes.NotFound, missing.Error?.Code);
+        Assert.Equal(WireErrorCodes.Invalid, unknown.Error?.Code);
+    }
+
+    [Fact]
+    public async Task Hello_answers_with_the_current_anchor()
+    {
+        var hello = await Extension.OkAsync(new WireRequest { Op = WireOps.Hello });
+
+        Assert.Equal(await Extension.AnchorAsync(), hello.Anchor);
+    }
+}

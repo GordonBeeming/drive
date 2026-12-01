@@ -1,170 +1,196 @@
-# Extension to daemon socket protocol
+# Extension and helper protocols
 
-The File Provider extension (sandboxed, Swift) is a thin shim. Each File Provider callback becomes
-one request to the daemon (non-sandboxed, .NET), and the reply is mapped back. All sync logic lives
-in the daemon. The Swift types are in `macos/Shared/Wire.swift` and `macos/Shared/Framing.swift`;
-this document is what a .NET implementation follows.
+Two sockets, both Unix domain sockets in the app group container, both served by the sync daemon
+(`src/Drive.Sync.FileProvider`):
 
-Status: version 1, exercised end to end by the proof against the stub daemon in
-`spikes/fileprovider` (list, fetch, create, changes and the replayed-create case; see the spike report for what was not reached).
+| socket | client | purpose |
+|---|---|---|
+| `d.sock` | the File Provider extension (sandboxed Swift shim) | one request per File Provider callback |
+| `h.sock` | the host app's helper mode (`Drive helper --socket <path>`) | what only a process with the app's identity can do: domains, download, evict, signal |
+
+The Swift on both sides is a thin shim with no sync logic. Swift types are in `macos/Shared/Wire.swift`,
+`macos/Shared/Framing.swift` and `macos/Drive/Helper.swift`; the daemon's are in
+`src/Drive.Sync.FileProvider/Wire` and `src/Drive.Sync.FileProvider/Host`.
 
 ## Transport
 
-- Unix domain socket, `SOCK_STREAM`, at `<app group container>/d.sock`. The container is
+- `SOCK_STREAM` at `<app group container>/d.sock` and `h.sock`. The container is
   `~/Library/Group Containers/<TEAMID>.dev.drivesync/`. A sandboxed process finds it with
-  `containerURL(forSecurityApplicationGroupIdentifier:)`; the daemon uses the literal path.
-- `sockaddr_un.sun_path` holds 103 usable bytes. The container path is about 70 bytes (77 with the
-  team id of the spike), so the socket file name stays short (`d.sock`) and nothing is nested under
-  the container. A longer home directory name eats into the same budget; the daemon must refuse to
-  start when the path is 104 bytes or more rather than truncate.
-- The daemon creates the socket (unlink stale file, bind, listen). It cannot create
-  the container directory itself on a fresh machine: macOS only creates it when a process holding
-  the group entitlement first asks for it, so the host app (or any process signed with the group)
-  runs first and the daemon waits for the directory.
-- One request per connection from the extension: connect, send one request, read one reply, close.
-  The daemon must also accept several sequential requests on one connection, because other
-  clients (the CLI) may reuse them.
-- The extension bounds connect at 2 s and every read and write at 30 s. A daemon that accepts and
-  stalls therefore fails the callback with `serverUnreachable` instead of hanging Finder.
+  `containerURL(forSecurityApplicationGroupIdentifier:)`. The daemon learns the path by running
+  `Drive socket-path` from the host app (`DRIVE_HOST_APP`, default `/Applications/Drive.app`), or from
+  `DRIVE_GROUP_CONTAINER` when set; no team id is written in any committed file.
+- `sockaddr_un.sun_path` holds 103 usable bytes and the container path is already about 70, so the socket file
+  names stay short and nothing is nested under the container. The daemon refuses to start when the path is too long.
+- The daemon creates both sockets (unlinking a stale file) with mode 0600. The container directory only exists after a
+  process holding the group entitlement has asked for it; running `Drive socket-path` is that process.
+- `d.sock`: one request per connection from the extension (connect, send, read the reply, close). The daemon also
+  accepts several in a row on one connection. The extension bounds connect at 2 s and reads and writes at 30 s, except
+  for `fetch`, `create` and `modify`, which move content and get 1800 s: a fetch waits while the daemon downloads.
+- `h.sock`: one long-lived connection, opened by the helper and kept for as long as the daemon runs.
 
-## Framing
+## Framing (both sockets)
 
 ```
-frame   := header-length  header-json  payload
+frame         := header-length  header-json  payload
 header-length := 4 bytes, unsigned, big-endian, 1 .. 1048576
 header-json   := UTF-8 JSON object, exactly header-length bytes
 payload       := raw bytes, exactly header-json.payload bytes (0 when absent)
 ```
 
-A request frame goes extension to daemon, then exactly one reply frame comes back. Unknown JSON
-fields are ignored on both sides, so fields can be added without bumping `v`.
+Unknown JSON fields are ignored on both sides. File content crosses the socket as the payload, in 1 MiB pieces.
 
-### Why raw bytes on the socket and not file paths
-
-File content crosses the socket as the frame payload, streamed in 1 MiB chunks. Passing paths in
-the app group container was considered and rejected for version 1:
-
-- It works inside the sandbox only for files under the group container; File Provider hands the
-  extension content URLs elsewhere (its own temporary directory), so a copy into the container
-  would be needed anyway.
-- It leaves cleanup of the shared files undefined if either side dies.
-- A TCP-style stream gives the daemon the byte count up front and lets it verify and hash while
-  receiving, which the delta-sync design wants.
-
-Path passing stays available as an optimisation for very large files later; it would be a new
-optional field, not a change to the framing.
-
-## Common fields
+## Extension protocol (`d.sock`), version 2
 
 Request header:
 
 | field | type | notes |
 |---|---|---|
-| `v` | int | protocol version, `1` |
+| `v` | int | `2`. Anything else is refused with `invalid`. |
 | `id` | uint64 | chosen by the extension, echoed in the reply |
 | `op` | string | `hello`, `stat`, `list`, `fetch`, `create`, `modify`, `delete`, `changes` |
+| `domain` | string | the File Provider domain identifier, which is the mount's name. One daemon serves every attached mount and routes on this. A domain with no attached mount gets `unavailable`. |
 | `payload` | uint64 | bytes following the header, default 0 |
 
-Reply header:
+Reply header: `v`, `id`, `ok`, `error` (`{code, message}`), `payload`, plus the fields each operation lists.
 
-| field | type | notes |
-|---|---|---|
-| `v` | int | `1` |
-| `id` | uint64 | the request's id |
-| `ok` | bool | false means `error` is present |
-| `error` | `{code, message}` | see error codes |
-| `payload` | uint64 | bytes following the header, default 0 |
+Item (`WireItem`):
 
-Item (`WireItem`), used wherever a reply carries an item:
+| field | notes |
+|---|---|
+| `id` | opaque, stable for the life of the item; `root` is the domain's root folder. For an item the engine knows it is the engine's node id; an item made on this Mac before the engine knew it has a `p...` id (or `w...` when the daemon found it in the folder first). |
+| `parent` | id of the containing folder; the root's parent is `root` |
+| `name` | verbatim from the server; the root's name is empty (the extension substitutes a display name, because the system aborts on an empty file name) |
+| `kind` | `file` or `dir` |
+| `size`, `mtime` | bytes (0 for a folder); seconds since the Unix epoch |
+| `contentVersion` | `s<server version number>` while the content is the server's, `h<16 hex of the content hash>` for content made on this Mac. The system compares it to tell whether content changed. |
+| `metaVersion` | `m<sequence>`; changes on rename or move |
 
-| field | type | notes |
-|---|---|---|
-| `id` | string | opaque, stable for the life of the item; `root` is the root folder |
-| `parent` | string | id of the containing folder; the root's parent is `root` |
-| `name` | string | file name, verbatim from the server (no normalisation by the daemon) |
-| `kind` | `file` or `dir` | |
-| `size` | uint64 | bytes; 0 for folders |
-| `mtime` | double | seconds since the Unix epoch |
-| `contentVersion` | string | opaque; changes whenever content changes |
-| `metaVersion` | string | opaque; changes on rename, move, or other metadata change |
-
-The two versions map to `NSFileProviderItemVersion.contentVersion` and `.metadataVersion`.
-
-Error codes: `not_found`, `exists`, `version_conflict`, `invalid`, `unavailable`, `internal`.
-The extension maps them to `NSFileProviderError`: `not_found` to `.noSuchItem`, `exists` to
-`.filenameCollision`, `version_conflict` and `internal` to `.cannotSynchronize`, `unavailable`
-and any socket failure to `.serverUnreachable`. `invalid` on `changes` becomes `.syncAnchorExpired`.
-
-## Operations
+Error codes: `not_found`, `exists`, `pending_upload`, `invalid`, `unavailable`, `internal`. The extension maps them:
+`not_found` to `.noSuchItem`, `exists` to `.filenameCollision`, `pending_upload` to `.unsyncedEdits` with the message as the
+localized description, `unavailable` and any socket failure to `.serverUnreachable`, `internal` and `invalid` to
+`.cannotSynchronize`; `invalid` on `changes` becomes `.syncAnchorExpired`. `.serverUnreachable` and `.cannotSynchronize`
+are the kind the system parks until told they are resolved, which is why the daemon asks the helper to resolve them each
+time a mount starts. `pending_upload` uses a code outside that list so the next open after the other device's upload
+commits needs nothing more. On this macOS the process that opened the file sees `ETIMEDOUT` ("Operation timed out") for
+every code tried (`.cannotSynchronize`, `.serverUnreachable`, `.unsyncedEdits`,
+`.providerDomainTemporarilyUnavailable`, `EBUSY`, `NSFileLockingError`), so the message reaches logs and Finder's
+sync status, not the failing `open`.
 
 ### `hello`
 
-Health check and current anchor. Request: no fields. Reply: `anchor`.
+Reply: `anchor`.
 
 ### `stat`
 
-Request: `item`. Reply: `item`. Errors: `not_found`.
-Backs `item(for:)`.
+Request: `item`. Reply: `item`. Errors: `not_found`. Backs `item(for:)`.
 
 ### `list`
 
-Request: `parent`, optional `cursor`, optional `limit` (default 500, daemon caps at 5000).
-Reply: `items` (a page), `cursor` present only when more pages remain. The cursor is opaque to the
-extension, which hands it back as the `NSFileProviderPage`. Order must be stable across pages of one
-enumeration. Errors: `not_found` (no such folder).
-Backs `enumerateItems`.
+Request: `parent`, optional `cursor`, optional `limit` (default 500, capped at 1000). Reply: `items` ordered by name and
+`cursor` (the last name) only when more remain. Errors: `not_found`. Backs `enumerateItems`.
 
 ### `fetch`
 
-Request: `item`, optional `baseContentVersion` (the version the system asked for).
-Reply: `item` and `payload` = file size, followed by that many content bytes.
-Errors: `not_found`. A directory is `not_found`.
-The extension writes the bytes to a file in the provider's temporary directory and returns it.
-Backs `fetchContents`.
+Request: `item`. Reply: `item` and `payload` = size followed by that many content bytes. The daemon reports the open to the
+engine, waits for it to download the file, and streams the bytes. Errors: `not_found` (also a folder), `pending_upload`
+(another device has declared an upload of this file and has not committed it; the message says so), `unavailable` (the
+download failed, usually offline). Backs `fetchContents`.
 
 ### `create`
 
-Request: `parent`, `name`, `kind`, optional `mtime`, optional `mayExist`. For `kind` `file`, `payload` = size followed
-by the content bytes (an empty file has payload 0). Reply: `item` (with the daemon's id and
-versions). Errors: `not_found` (parent), `exists`.
-`mayExist` is set when the system is replaying a create (it passes `.mayAlreadyExist` after a
-domain reset or an interrupted upload). The daemon then returns the existing item with the same
-parent, name and kind instead of `exists`, and must not overwrite its content; the system compares
-versions and follows up with a `modify` if its copy differs.
-Symlinks are not representable in version 1; the extension refuses to create one.
-Backs `createItem`.
+Request: `parent`, `name`, `kind`, optional `mtime`, optional `mayExist`; for a file `payload` = size followed by the
+content. Reply: `item`. Errors: `not_found` (parent), `exists`.
+
+- `mayExist` is set when the system replays a create (after a domain reset or an interrupted upload). An item with that
+  parent and name is returned as it is and its content is not overwritten; the system compares versions and follows up
+  with a `modify`.
+- The daemon may already have found the file in the domain folder itself (see "Local changes"). The system's report then
+  adopts that item, keeping its id; if the content differs it is uploaded again.
+
+Symlinks are not representable; the extension refuses to create one. Backs `createItem`.
 
 ### `modify`
 
-Request: `item`, `fields`, plus the new values for the fields listed.
-`fields` is any of `contents`, `name`, `parent`, `mtime`. `contents` means `payload` = size and the
-new content follows; the others use `name`, `parent` and `mtime`. `baseContentVersion` and
-`baseMetaVersion` carry the versions the edit started from. If `contents` is listed and
-`baseContentVersion` no longer matches, reply `version_conflict` and change nothing.
-Reply: `item`. Errors: `not_found`, `version_conflict`, `exists` (rename onto an existing name).
-Backs `modifyItem`.
+Request: `item`, `fields` (any of `contents`, `name`, `parent`, `mtime`) and the values for the fields listed; `contents`
+means `payload` = size and the new content. Reply: `item`. Errors: `not_found`, `exists` (rename onto an existing name),
+`invalid` (a folder into itself).
+
+The daemon never refuses a modify for a stale base version: whether the edit conflicts with a remote change is the
+engine's decision, made with its own lease and version state. Content equal to what the daemon already has (the folder
+poll saw the edit first, or the system replays a modify) changes nothing, so it is not uploaded twice. Backs `modifyItem`.
 
 ### `delete`
 
-Request: `item`, optional `baseContentVersion` and `baseMetaVersion`. Reply: ok. Deleting a folder
-deletes everything below it. `not_found` is reported as an error; the extension treats it as success
-because the system may replay a delete.
-Backs `deleteItem`.
+Request: `item`. Deleting a folder deletes everything below it. `not_found` is an error, which the extension treats as
+success because the system may replay a delete. Backs `deleteItem`.
 
 ### `changes`
 
-Request: optional `since` (an anchor from a previous reply).
-Without `since`, the reply carries only `anchor`, the current position (backs `currentSyncAnchor`).
-With `since`, the reply carries `anchor` (the new position), `items` (created or updated since),
-and `deleted` (ids removed since). Anchors are opaque strings; the daemon replies `invalid` for one
-it no longer knows, which makes the system re-enumerate. Backs `enumerateChanges`.
+Without `since`: reply `anchor`, the current position (backs `currentSyncAnchor`). With `since`: reply `items` (created
+or updated), `deleted` (ids removed), `anchor` (the position the reply reaches) and `more` (true when the page was cut at
+1000 items and another request with the new `anchor` continues; the extension passes it as `moreComing`).
 
-The host app asks the system to call `enumerateChanges` with `signalEnumerator(for: .workingSet)`
-after the daemon has recorded remote changes.
+An anchor is `<catalog epoch>.<sequence>`. An anchor from another epoch (the catalog was recreated), from the future, or
+older than the pruned history is refused with `invalid`, which becomes `.syncAnchorExpired` and makes the system
+re-enumerate. The feed is driven by what the engine does: placeholders it materialises, versions it downloads, files it
+removes or moves. Items the system itself created, modified or deleted are not echoed back. Backs `enumerateChanges`;
+after the daemon changes the catalog it asks the helper to signal the working set so the system calls it.
 
-## Not in version 1
+## Local changes
 
-- Streaming progress for large transfers (the extension reports 0 then 1 on its `Progress`).
-- Pinning, trash, versions, and extended attributes. Extended attributes on files inside the domain
-  are kept by the system on its own copy only.
-- Authentication on the socket: the group container directory (mode 0700, owner only) is the whole access control.
+The system reports edits, creates, renames and deletes to the extension on its own schedule. Measured here, edits of
+files the system holds arrive within seconds, but a new file can take many minutes to be noticed (see the notes at the end
+of this file). So the daemon, which is not sandboxed, looks at the domain folder itself:
+
+- Every file the system holds content for is polled by size and modification time (default every second, less often for a
+  very large tree). A change is reported to the engine at once; a hash comparison with the content the engine last saw
+  decides whether it really changed. Afterwards the system's own `modify` for the same bytes is a no-op.
+- A folder whose modification time changed is read, and a file in it that the catalog does not know and that stays the
+  same for a second is registered and reported to the engine as created. An editor's temporary file is gone before then.
+  The system's later `create` adopts the item. If the file vanishes before the system ever reports it, it is forgotten.
+- Deletes and renames are taken from the extension only.
+
+## Helper protocol (`h.sock`), version 1
+
+The daemon starts the helper (`<host app>/Contents/MacOS/Drive helper --socket <h.sock>`), restarts it with a backoff when
+it exits, and kills it when the daemon stops. The helper dials the daemon; when the connection ends the helper exits.
+
+The helper sends one `hello` request. After the daemon's reply the daemon sends requests and the helper answers each with
+a reply carrying the same `id`. Requests are handled concurrently and answered in any order.
+
+Request: `v`, `id`, `op`, and as the operation needs `domain`, `displayName`, `items` (item ids, as on the wire above) and
+`target`. Reply: `v`, `id`, `ok`, `error`, `path`, `failed` (`[{item, message}]`).
+
+| op | request | reply |
+|---|---|---|
+| `add-domain` | `domain`, `displayName` | `path`: the user-visible folder. Idempotent. Waits until the folder exists. |
+| `remove-domain` | `domain` | ok. A missing domain is ok. |
+| `domain-path` | `domain` | `path`, or none when there is no such domain |
+| `download` | `domain`, `items` | `failed`: items the system could not download or did not answer for within 30 s (an item it has not heard of yet). Up to 16 requests run at once; a project pull sends batches of 200. |
+| `evict` | `domain`, `items` | `failed`: items that could not be evicted (the system refuses an item with unsynced changes) |
+| `signal` | `domain`, `target` (`working-set`, `root` or an item id) | ok |
+| `resolve-errors` | `domain` | ok. Tells the system the problems behind its backoff are over. |
+| `request-modification` | `domain`, `items` | `failed`. Asks the system to call `modifyItem` for edited files, so its idea of the file catches up with the daemon's. |
+
+## Behaviour of the system that shaped this
+
+- A new domain's first read from any app is gated by a macOS consent prompt (`kTCCServiceFileProviderDomain`, per client
+  app and per domain identifier). The read blocks until it is answered. Unattended runs must use a domain that was approved
+  before; `scripts/macos-fileprovider-smoke.sh` defaults to the mount name `DriveTest`.
+- The extension must be registered (`pluginkit -a <appex>`) before a domain is added, and the user must have enabled it
+  under System Settings, General, Login Items & Extensions, File Providers.
+- The daemon registers the domain's request handler before it adds the domain, because the system asks the extension
+  about the new domain at once and an `unavailable` answer starts a backoff that lasts minutes.
+- Opening a placeholder from a process whose tree has dataless materialisation switched off fails with `EDEADLK`.
+  `scripts/macos-materialize-exec.py` turns it back on for a command.
+- `NSFileProviderItem.contentPolicy` is `.downloadLazily` on every item; with the inherited policy eviction is refused.
+- Notifications about file system changes in the domain folder (FSEvents) are delayed by seconds and sometimes coalesced
+  or dropped, which is why edits are found by polling and the events are only hints.
+
+## Not in version 2
+
+- Progress for large transfers (the extension reports 0 then 1 on its `Progress`).
+- Pinning, trash, versions and extended attributes.
+- Importing an existing folder into a domain (`drive mount attach --at <path>` refuses a path that exists and is not the
+  link it would make).
+- Authentication on the sockets: the group container directory and the socket mode (owner only) are the access control.

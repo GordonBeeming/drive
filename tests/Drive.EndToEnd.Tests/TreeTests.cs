@@ -101,7 +101,7 @@ public sealed class TreeTests(E2EHost host)
         Assert.Equal(c, await s.ServerContentAsync("c2.txt"));
     }
 
-    [KnownBugFact("Drive.Sync.Folder: moving a placeholder is reported as delete + create, so the original node is deleted and an EMPTY file is uploaded in its place.")]
+    [Fact]
     public async Task Renaming_a_placeholder_keeps_the_node_and_its_content()
     {
         await using var s = await Scenario.StartAsync(host);

@@ -21,6 +21,8 @@ public sealed class TestDevice : IAsyncDisposable
 {
     private readonly FakeDriveServer _server;
     private readonly Action<DriveSyncOptions>? _tweak;
+    private Action<FolderAdapterOptions>? _adapterTweak;
+    private MountRole _role;
 
     private TestDevice(FakeDriveServer server, string name, string home, DeviceId id, SkewedTimeProvider clock, Action<DriveSyncOptions>? tweak)
     {
@@ -60,9 +62,11 @@ public sealed class TestDevice : IAsyncDisposable
 
     public static async Task<TestDevice> StartAsync(
         FakeDriveServer server, string name, string? home = null, DeviceId? id = null, SkewedTimeProvider? clock = null,
-        Action<DriveSyncOptions>? tweak = null)
+        Action<DriveSyncOptions>? tweak = null, Action<FolderAdapterOptions>? adapterTweak = null, MountRole role = MountRole.Owner)
     {
         var device = new TestDevice(server, name, home ?? NewHome(), id ?? DeviceId.New(), clock ?? new SkewedTimeProvider(), tweak);
+        device._adapterTweak = adapterTweak;
+        device._role = role;
         await device.StartDaemonAsync();
         return device;
     }
@@ -70,6 +74,7 @@ public sealed class TestDevice : IAsyncDisposable
     public async Task StartDaemonAsync()
     {
         _api = _server.CreateClient(Id);
+        _api.Role = _role;
         Directory.CreateDirectory(Root);
         var options = new DriveSyncOptions
         {
@@ -82,9 +87,11 @@ public sealed class TestDevice : IAsyncDisposable
             TimeProvider = Clock,
         };
         _tweak?.Invoke(options);
+        var adapterOptions = new FolderAdapterOptions { ScanInterval = TimeSpan.FromMilliseconds(250) };
+        _adapterTweak?.Invoke(adapterOptions);
         _daemon = new SyncDaemon(
             Api,
-            new FolderAdapterFactory(new FolderAdapterOptions { ScanInterval = TimeSpan.FromMilliseconds(250) }),
+            new FolderAdapterFactory(adapterOptions),
             options,
             FileLoggerFactory.FromEnvironment());
         await Daemon.StartAsync(CancellationToken.None);

@@ -1,1 +1,0 @@
-../../../../macos/Shared/Wire.swift

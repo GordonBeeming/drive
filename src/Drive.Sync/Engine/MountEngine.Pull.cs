@@ -185,6 +185,22 @@ internal sealed partial class MountEngine
 
         if (node.Kind == NodeKind.File)
         {
+            if (node.State == NodeState.Hot)
+            {
+                var onDisk = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+                if (onDisk.Exists && !onDisk.IsMaterialized)
+                {
+                    // The platform dropped the content by itself (the user, or low disk space); what the engine
+                    // calls hot is a placeholder again, so it is downloaded like one.
+                    Store.InTransaction(() =>
+                    {
+                        Store.SetState(MountId, node.NodeId, NodeState.Placeholder);
+                        Store.ReplaceChunks(MountId, node.NodeId, []);
+                    });
+                    node = node with { State = NodeState.Placeholder };
+                }
+            }
+
             if (node.State == NodeState.Placeholder)
             {
                 if (wait)
@@ -415,7 +431,7 @@ internal sealed partial class MountEngine
             return true;
         }, ct).ConfigureAwait(false);
 
-        if (done)
+        if (done && !IsReader)
         {
             try
             {

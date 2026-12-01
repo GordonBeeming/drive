@@ -42,6 +42,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private RuleSet _ruleSet;
     private volatile string _state = "starting";
     private volatile string? _error;
+    private volatile MountRole _role = MountRole.Owner;
 
     public MountEngine(SyncContext ctx, AttachmentRow attachment, IPlatformAdapter adapter)
     {
@@ -69,9 +70,21 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     /// <summary>Completes once the mount has caught up with the server and scanned the local tree.</summary>
     public Task Ready => _ready.Task;
 
+    /// <summary>The adapter this mount drives.</summary>
+    public IPlatformAdapter Adapter => _adapter;
+
+    /// <summary>Paths of files whose edits have not been uploaded.</summary>
+    public IReadOnlyList<string> UnsyncedPaths() =>
+        [.. new[] { NodeState.Dirty, NodeState.Uploading, NodeState.Conflict }
+            .SelectMany(state => Store.ListByState(MountId, state))
+            .Select(PathOf)
+            .Order(StringComparer.Ordinal)];
+
     public string State => _state;
 
     public string? Error => _error;
+
+    private bool IsReader => _role == MountRole.Reader;
 
     private StateStore Store => _ctx.Store;
 
@@ -224,7 +237,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private NodeRow? FindByPath(string path) => Store.FindByPath(MountId, RootId, path);
 
     private static PlaceholderSpec SpecFor(string path, NodeRow node) =>
-        new(path, node.Kind, node.Size, node.VersionNumber);
+        new(path, node.Kind, node.Size, node.VersionNumber, node.NodeId);
 
     private async Task<FileChunks> HashLocalAsync(string path, CancellationToken ct)
     {

@@ -86,6 +86,11 @@ internal sealed partial class MountEngine
         IReadOnlyList<TransferRow> claimed, CancellationToken ct)
     {
         var wanted = new List<NodeId>();
+        if (IsReader)
+        {
+            return new Dictionary<NodeId, PrefetchedLease>();
+        }
+
         foreach (var transfer in claimed.Where(t => t.Kind is TransferKind.Download or TransferKind.Upload))
         {
             var node = Store.GetNode(MountId, transfer.NodeId);
@@ -118,6 +123,14 @@ internal sealed partial class MountEngine
 
     private async Task<LeaseInfo> AcquireLeaseAsync(NodeId nodeId, string path, PrefetchedLease? prefetched, CancellationToken ct)
     {
+        if (IsReader)
+        {
+            // A reader may download but never write, so it takes no lease (the API refuses it one). What the lease
+            // would have said, the file's current version, is read from the node instead.
+            var node = await Api.GetNodeAsync(nodeId, ct).ConfigureAwait(false);
+            return new LeaseInfo(nodeId, _ctx.DeviceId, LeaseState.Held, _ctx.Now.AddHours(1), node.Version, null);
+        }
+
         if (prefetched is not null)
         {
             if (prefetched.Lease is { } lease && lease.ExpiresAt > _ctx.Now + LeaseSafetyMargin)
@@ -155,6 +168,12 @@ internal sealed partial class MountEngine
             try
             {
                 leases.TryGetValue(transfer.NodeId, out var prefetched);
+                if (IsReader && transfer.Kind != TransferKind.Download)
+                {
+                    // Refused here, without asking, so the failed list says why and nothing reaches the server.
+                    throw ApiError(ErrorCodes.InsufficientRole);
+                }
+
                 switch (transfer.Kind)
                 {
                     case TransferKind.Upload:
