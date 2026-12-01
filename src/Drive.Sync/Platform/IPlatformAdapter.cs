@@ -134,7 +134,8 @@ public interface IPlatformAdapter : IAsyncDisposable
     /// <summary>
     /// Turns the placeholder at <paramref name="path"/> into a file with the bytes of <paramref name="content"/>,
     /// atomically: a reader sees the placeholder or the whole file, never part of it. Afterwards the file counts
-    /// as clean.
+    /// as clean. Fails with <see cref="ConcurrentEditException"/>, replacing nothing, when the file at the path holds
+    /// edits that are not yet recorded as uploaded.
     /// </summary>
     Task HydrateAsync(string path, Stream content, long version, CancellationToken cancellationToken);
 
@@ -184,6 +185,23 @@ public interface IDetachableAdapter
     /// discards its own state when it is disposed.
     /// </summary>
     Task DetachAsync(CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Thrown by <see cref="IPlatformAdapter.HydrateAsync"/> when the file at the path was changed by someone else after
+/// the engine last looked, so replacing it would destroy an edit. Nothing was replaced.
+/// </summary>
+public sealed class ConcurrentEditException : IOException
+{
+    /// <summary>Creates the exception for <paramref name="path"/>.</summary>
+    public ConcurrentEditException(string path)
+        : base($"'{path}' was changed while its new content was being prepared.")
+    {
+        Path = path;
+    }
+
+    /// <summary>The mount-relative path.</summary>
+    public string Path { get; }
 }
 
 /// <summary>

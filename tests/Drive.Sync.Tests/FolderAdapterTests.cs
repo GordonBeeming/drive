@@ -106,6 +106,32 @@ public sealed class FolderAdapterTests : IDisposable
     }
 
     [Fact]
+    public async Task Hydrate_refuses_to_replace_a_file_edited_since_it_was_last_clean()
+    {
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("f.bin", NodeKind.File, 3, 1), default);
+        await _adapter.HydrateAsync("f.bin", new MemoryStream([1, 2, 3]), 1, default);
+        File.WriteAllBytes(Path.Combine(_root, "f.bin"), [9, 9, 9, 9]);
+
+        await Assert.ThrowsAsync<ConcurrentEditException>(
+            () => _adapter.HydrateAsync("f.bin", new MemoryStream([7, 7, 7]), 2, default));
+
+        Assert.Equal([9, 9, 9, 9], File.ReadAllBytes(Path.Combine(_root, "f.bin")));
+        Assert.Empty(Directory.GetFiles(_root, ".drive-tmp-*"));
+    }
+
+    [Fact]
+    public async Task Hydrate_refuses_to_replace_a_placeholder_someone_wrote_into()
+    {
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("f.bin", NodeKind.File, 3, 1), default);
+        File.WriteAllBytes(Path.Combine(_root, "f.bin"), [5, 5]);
+
+        await Assert.ThrowsAsync<ConcurrentEditException>(
+            () => _adapter.HydrateAsync("f.bin", new MemoryStream([1, 2, 3]), 1, default));
+
+        Assert.Equal([5, 5], File.ReadAllBytes(Path.Combine(_root, "f.bin")));
+    }
+
+    [Fact]
     public async Task Evict_goes_back_to_a_placeholder()
     {
         await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("f.bin", NodeKind.File, 3, 1), default);
