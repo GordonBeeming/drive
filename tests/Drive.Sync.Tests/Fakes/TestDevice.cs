@@ -158,6 +158,27 @@ public sealed class TestDevice : IAsyncDisposable
         return data;
     }
 
+    /// <summary>Waits for a path to reach a state, and says what state and queue it was stuck in when it does not.</summary>
+    public async Task EventuallyStateAsync(string rel, string expected, int seconds = 30)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(seconds);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (StateOf(rel) == expected)
+            {
+                return;
+            }
+
+            await Task.Delay(50);
+        }
+
+        var status = Daemon.GetStatus(null, null).Mounts[0];
+        var path = Daemon.GetStatus(null, PathOf(rel)).Path;
+        Assert.Fail(
+            $"{Name}: {rel} should be {expected} but is {StateOf(rel)} (version {path?.Version}, size {path?.Size}, file length {LengthOf(rel)}, queue {status.QueueDepth}, failed {status.Failed.Count}, "
+            + $"states {string.Join(',', status.FileStates.Where(kv => kv.Value > 0).Select(kv => kv.Key + "=" + kv.Value))})");
+    }
+
     public static async Task EventuallyAsync(Func<bool> condition, string what, int seconds = 30)
     {
         var deadline = DateTime.UtcNow.AddSeconds(seconds);
