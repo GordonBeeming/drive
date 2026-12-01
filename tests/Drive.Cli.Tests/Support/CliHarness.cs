@@ -117,6 +117,11 @@ internal sealed class CliHarness : IDisposable
     /// <summary>Set to make every connection attempt fail as if the service were not running.</summary>
     public DaemonNotRunningException? DaemonDown { get; set; }
 
+    /// <summary>When set, this many connection attempts fail with <see cref="DaemonDown"/> before the daemon answers.</summary>
+    public int FailuresBeforeDaemonUp { get; set; }
+
+    public int ConnectAttempts { get; private set; }
+
     public RecordingInstaller Installer { get; }
 
     public TestConsole Console { get; }
@@ -144,7 +149,14 @@ internal sealed class CliHarness : IDisposable
             return Api;
         },
         CreateServiceInstaller = () => Installer,
-        ConnectDaemon = (_, _) => DaemonDown is null ? Task.FromResult<IDaemonClient>(Daemon) : Task.FromException<IDaemonClient>(DaemonDown),
+        ConnectDaemon = (_, _) =>
+        {
+            ConnectAttempts++;
+            return DaemonDown is { } down && (FailuresBeforeDaemonUp == 0 || ConnectAttempts <= FailuresBeforeDaemonUp)
+                ? Task.FromException<IDaemonClient>(down)
+                : Task.FromResult<IDaemonClient>(Daemon);
+        },
+        ConnectRetryWindow = TimeSpan.FromMilliseconds(600),
         MachineName = "test-mac",
         PlatformName = "macos",
         TimeZone = TimeZoneInfo.Utc,

@@ -65,7 +65,7 @@ Copy `infra/main.bicepparam` to `infra/main.<env>.bicepparam` and replace each `
 | --- | --- |
 | `environmentName` | `dev`, `uat`, `prod`. Lowercase letters and digits, 8 at most. |
 | `location` | The Azure region. |
-| `imageOwner`, `apiImageTag`, `migratorImageTag` | The ghcr.io owner and the image tags to run. |
+| `imageOwner`, `apiImageDigest`, `migratorImageDigest` | The ghcr.io owner and the image digests (`sha256:...`) to run. |
 | `cloudflaredImageDigest` | Digest of the cloudflared image, `docker buildx imagetools inspect cloudflare/cloudflared:<version>`. The deployment refuses `latest`. |
 | `sqlAdminObjectId`, `sqlAdminLogin`, `sqlAdminPrincipalType` | The Entra admin of the SQL server. |
 | `sqlDatabaseSku` | `S1` by default. `S2` for a large first import; change it back afterwards with another deployment. |
@@ -264,5 +264,5 @@ These need a real deployment to confirm, so check them on the `dev` run.
 
 - **Deny-all NSGs on the apps subnet.** The rules follow [Microsoft's list for workload profiles environments](https://learn.microsoft.com/en-us/azure/container-apps/firewall-integration). Microsoft warns that deny rules can interrupt the platform. If the environment fails to provision or the apps do not start, read the environment's system logs and the NSG rule counters in the workspace to find what was blocked, then add the missing rule by name.
 - **VNet flow logs and Container Apps.** The [VNet flow logs overview](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-overview) lists Azure Container Apps as an incompatible service. The flow log is deployed as asked, but it may record nothing for traffic that starts in the apps subnet. NSG diagnostic logs and the endpoint subnets' flow records still apply.
-- **Job alerts.** The queries read Container Apps console and system logs, because jobs expose no result metrics. The sweep alert looks for the line `sweep completed` in the console output, so the migrator image has to print it. Confirm the column names (`ContainerJobName`, `Reason`) against the workspace after the first runs and adjust `infra/modules/alerts.bicep`.
+- **Job alerts.** The queries read Container Apps console and system logs, because jobs expose no result metrics. The sweep alert looks for the line `Sweep done` (the start of what `SweepCommand` logs when a run finishes) in the console output. The queries match the `JobName` column of both tables; confirm the other column names (`Reason`) against the workspace after the first runs and adjust `infra/modules/alerts.bicep`.
 - **Flow log storage with shared key disabled.** The flow log account allows trusted Microsoft services only. If Network Watcher can not write to it, set `allowSharedKeyAccess` to `true` on that one account.

@@ -339,4 +339,21 @@ public sealed class MountAndNodeCommandTests
         Assert.Matches(@"^\d+\.\d+\.\d+", cli.Console.StdOut.Split('\n').Last(l => l.Length > 0));
         Assert.DoesNotContain("+", cli.Console.StdOut.Split('\n').Last(l => l.Length > 0));
     }
+
+    [Theory]
+    [InlineData(409)]
+    [InlineData(403)]
+    public async Task An_insufficient_role_reads_the_same_whatever_status_the_api_sends_it_with(int status)
+    {
+        using var cli = new CliHarness();
+        cli.Api.AddMount("work", MountRole.Reader);
+        cli.Api.FailEverythingWith = new Drive.Contracts.Errors.DriveApiException(
+            Drive.Contracts.Errors.ApiProblem.For(Drive.Contracts.Errors.ErrorCodes.InsufficientRole, "Your role in this mount does not allow this.")
+                with { Status = status });
+
+        var code = await cli.RunAsync("mount", "share", "work", "friend@example.com", "--role", "reader");
+
+        Assert.Equal(ExitCodes.Failure, code);
+        Assert.Equal("error: insufficient_role: Your role in this mount does not allow this.\n", cli.Console.StdErr.ReplaceLineEndings("\n"));
+    }
 }

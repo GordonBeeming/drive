@@ -18,7 +18,7 @@ run() { # statuses [extra env assignments...]; sets $out, $code, $calls
   : > "$work/calls.log"
   rm -f "$work/calls.log.count"
   out="$(env PATH="$work/bin:$PATH" FAKE_AZ_LOG="$work/calls.log" FAKE_AZ_JOB_STATUSES="$statuses" \
-    RESOURCE_GROUP=rg-drive MIGRATE_JOB_NAME=migrate API_APP_NAME=api \
+    RESOURCE_GROUP=rg-drive MIGRATE_JOB_NAME=migrate SWEEP_JOB_NAME=sweep API_APP_NAME=api \
     MIGRATOR_IMAGE=ghcr.io/o/drive-migrator:1.2.3 API_IMAGE=ghcr.io/o/drive-api:1.2.3 \
     LOG_ANALYTICS_WORKSPACE_ID=00000000-0000-0000-0000-000000000000 \
     POLL_INTERVAL_SECONDS=1 MIGRATE_TIMEOUT_SECONDS=3 HEALTH_TIMEOUT_SECONDS=3 \
@@ -31,12 +31,14 @@ run() { # statuses [extra env assignments...]; sets $out, $code, $calls
 run "Running Running Succeeded"
 assert_eq "success: exit 0" 0 "$code"
 assert_contains "success: migrator image set on the job" "$calls" "containerapp job update --resource-group rg-drive --name migrate --image ghcr.io/o/drive-migrator:1.2.3"
+assert_contains "success: sweep moved to the new image" "$calls" "containerapp job update --resource-group rg-drive --name sweep --image ghcr.io/o/drive-migrator:1.2.3"
 assert_contains "success: API rolled" "$calls" "containerapp update --resource-group rg-drive --name api --image ghcr.io/o/drive-api:1.2.3"
 assert_contains "success: waited for the revision" "$calls" "containerapp revision show"
 
 run "Running Failed" FAKE_AZ_LOG_ROWS=$'2026-01-01T00:00:00Z\tMigration blew up'
 assert_eq "failure: exit 1" 1 "$code"
 assert_not_contains "failure: API not rolled" "$calls" "containerapp update"
+assert_not_contains "failure: sweep not moved" "$calls" "--name sweep"
 assert_not_contains "failure: API not inspected" "$calls" "containerapp revision show"
 assert_contains "failure: logs queried" "$calls" "monitor log-analytics query"
 assert_contains "failure: console table queried" "$calls" "ContainerAppConsoleLogs | where JobName == 'migrate' and ContainerGroupName startswith 'migrate-exec-1'"
@@ -47,6 +49,7 @@ assert_contains "failure: log lines printed" "$out" "Migration blew up"
 run "Running" 
 assert_eq "timeout: exit 2" 2 "$code"
 assert_not_contains "timeout: API not rolled" "$calls" "containerapp update"
+assert_not_contains "timeout: sweep not moved" "$calls" "--name sweep"
 assert_contains "timeout: says so" "$out" "giving up"
 
 run "Succeeded" FAKE_AZ_REVISION_STATE="Provisioned\tFailed\tNone"

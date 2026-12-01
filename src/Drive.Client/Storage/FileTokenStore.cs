@@ -62,6 +62,9 @@ public sealed class FileTokenStore(string path) : ITokenStore
         }
     }
 
+    public ValueTask<IAsyncDisposable> LockRefreshAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
+        AtomicFile.LockAsync(FilePath + ".lock", timeout, cancellationToken);
+
     public void Clear()
     {
         lock (_gate)

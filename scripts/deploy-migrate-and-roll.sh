@@ -4,11 +4,14 @@
 # The migrate job runs inside the VNet, so the runner never touches SQL: every call here is an ARM
 # call. The API is never touched unless the execution ends in Succeeded.
 #
+# The images are digest references (name@sha256:...), never tags.
+#
 # Exit codes: 0 rolled, 1 migration failed or API unhealthy, 2 timed out, 64 bad usage.
 set -euo pipefail
 
 : "${RESOURCE_GROUP:?RESOURCE_GROUP is required}"
 : "${MIGRATE_JOB_NAME:?MIGRATE_JOB_NAME is required}"
+: "${SWEEP_JOB_NAME:?SWEEP_JOB_NAME is required}"
 : "${API_APP_NAME:?API_APP_NAME is required}"
 : "${MIGRATOR_IMAGE:?MIGRATOR_IMAGE is required}"
 : "${API_IMAGE:?API_IMAGE is required}"
@@ -21,7 +24,7 @@ LOG_QUERY_DELAY_SECONDS="${LOG_QUERY_DELAY_SECONDS:-30}"
 
 # These names end up inside a KQL string, so refuse anything that isn't a plain resource name.
 name_pattern='^[A-Za-z0-9][A-Za-z0-9._-]*$'
-for pair in "RESOURCE_GROUP=$RESOURCE_GROUP" "MIGRATE_JOB_NAME=$MIGRATE_JOB_NAME" "API_APP_NAME=$API_APP_NAME"; do
+for pair in "RESOURCE_GROUP=$RESOURCE_GROUP" "MIGRATE_JOB_NAME=$MIGRATE_JOB_NAME" "SWEEP_JOB_NAME=$SWEEP_JOB_NAME" "API_APP_NAME=$API_APP_NAME"; do
   if [[ ! "${pair#*=}" =~ $name_pattern ]]; then
     echo "deploy: ${pair%%=*} is not a plain resource name" >&2
     exit 64
@@ -123,6 +126,14 @@ while :; do
 done
 
 summary "Migration execution \`$execution\` succeeded."
+
+# The nightly sweep runs the same image and must not keep running old retention code against the
+# migrated schema. It moves only here, after success; the next Bicep run is given this job's image
+# (not the migrate job's) as the one to keep, so a failed migration never drags the sweep forward.
+echo "deploy: pointing sweep job $SWEEP_JOB_NAME at $MIGRATOR_IMAGE"
+az containerapp job update \
+  --resource-group "$RESOURCE_GROUP" --name "$SWEEP_JOB_NAME" \
+  --image "$MIGRATOR_IMAGE" --only-show-errors --output none
 
 echo "deploy: rolling $API_APP_NAME to $API_IMAGE"
 az containerapp update \

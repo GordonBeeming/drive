@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Stand-in for `gh api`. FAKE_GH_TAG_SHA is the commit the tag resolves to; empty means no such tag;
+# FAKE_GH_ERROR makes the lookup fail with a non-404 error.
+set -euo pipefail
+echo "$*" >> "${FAKE_GH_LOG:?}"
+if [[ "$1 $2" == "api -X" ]]; then
+  exit 0
+fi
+if [[ -n "${FAKE_GH_ERROR:-}" ]]; then
+  echo "gh: HTTP 403: rate limited" >&2
+  exit 1
+fi
+if [[ -z "${FAKE_GH_TAG_SHA:-}" ]]; then
+  echo "gh: Not Found (HTTP 404)" >&2
+  exit 1
+fi
+echo "$FAKE_GH_TAG_SHA"

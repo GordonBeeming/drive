@@ -44,11 +44,15 @@ param flowLogRetentionDays int = 30
 @description('GitHub owner of the ghcr.io images.')
 param imageOwner string
 
-@description('Tag of the drive-api image.')
-param apiImageTag string
+@description('Digest of the drive-api image, in the form sha256:<64 hex characters>. Images are pinned by digest so a tag can never change what runs.')
+@minLength(71)
+@maxLength(71)
+param apiImageDigest string
 
-@description('Tag of the drive-migrator image, used by the migrate and sweep jobs.')
-param migratorImageTag string
+@description('Digest of the drive-migrator image, used by the migrate and sweep jobs. The deploy pipeline passes the digest the sweep job already runs and moves it forward itself once the migration has succeeded.')
+@minLength(71)
+@maxLength(71)
+param migratorImageDigest string
 
 @description('Digest of the cloudflare/cloudflared image, in the form sha256:<64 hex characters>.')
 param cloudflaredImageDigest string
@@ -281,7 +285,7 @@ module api 'modules/api-app.bicep' = {
     identityId: identities.outputs.api.id
     identityClientId: identities.outputs.api.clientId
     keyVaultUri: keyVault.outputs.uri
-    image: 'ghcr.io/${imageOwner}/drive-api:${apiImageTag}'
+    image: 'ghcr.io/${imageOwner}/drive-api@${apiImageDigest}'
     sqlServerFqdn: sql.outputs.fqdn
     sqlDatabaseName: sql.outputs.databaseName
     blobEndpoint: storage.outputs.blobEndpoint
@@ -315,7 +319,7 @@ module jobs 'modules/jobs.bicep' = {
     identityId: identities.outputs.ops.id
     identityClientId: identities.outputs.ops.clientId
     keyVaultUri: keyVault.outputs.uri
-    image: 'ghcr.io/${imageOwner}/drive-migrator:${migratorImageTag}'
+    image: 'ghcr.io/${imageOwner}/drive-migrator@${migratorImageDigest}'
     sqlServerFqdn: sql.outputs.fqdn
     sqlDatabaseName: sql.outputs.databaseName
     blobEndpoint: storage.outputs.blobEndpoint
