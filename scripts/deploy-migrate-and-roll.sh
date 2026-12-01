@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# Runs the database migration job to completion, then (and only then) rolls the API to the new image.
+#
+# The migrate job runs inside the VNet, so the runner never touches SQL: every call here is an ARM
+# call. The API is never touched unless the execution ends in Succeeded.
+#
+# Exit codes: 0 rolled, 1 migration failed or API unhealthy, 2 timed out, 64 bad usage.
+set -euo pipefail
+
+: "${RESOURCE_GROUP:?RESOURCE_GROUP is required}"
+: "${MIGRATE_JOB_NAME:?MIGRATE_JOB_NAME is required}"
+: "${API_APP_NAME:?API_APP_NAME is required}"
+: "${MIGRATOR_IMAGE:?MIGRATOR_IMAGE is required}"
+: "${API_IMAGE:?API_IMAGE is required}"
+LOG_ANALYTICS_WORKSPACE_ID="${LOG_ANALYTICS_WORKSPACE_ID:-}"
+MIGRATE_TIMEOUT_SECONDS="${MIGRATE_TIMEOUT_SECONDS:-900}"
+HEALTH_TIMEOUT_SECONDS="${HEALTH_TIMEOUT_SECONDS:-600}"
+POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-10}"
+LOG_QUERY_ATTEMPTS="${LOG_QUERY_ATTEMPTS:-4}"
+LOG_QUERY_DELAY_SECONDS="${LOG_QUERY_DELAY_SECONDS:-30}"
+
+# These names end up inside a KQL string, so refuse anything that isn't a plain resource name.
+name_pattern='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+for pair in "RESOURCE_GROUP=$RESOURCE_GROUP" "MIGRATE_JOB_NAME=$MIGRATE_JOB_NAME" "API_APP_NAME=$API_APP_NAME"; do
+  if [[ ! "${pair#*=}" =~ $name_pattern ]]; then
+    echo "deploy: ${pair%%=*} is not a plain resource name" >&2
+    exit 64
+  fi
+done
+if [[ -n "$LOG_ANALYTICS_WORKSPACE_ID" && ! "$LOG_ANALYTICS_WORKSPACE_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+  echo "deploy: LOG_ANALYTICS_WORKSPACE_ID must be the workspace customer id (a GUID)" >&2
+  exit 64
+fi
+
+summary() {
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    printf '%s\n' "$*" >> "$GITHUB_STEP_SUMMARY"
+  fi
+}
+
+print_job_logs() {
+  local execution="$1"
+  if [[ -z "$LOG_ANALYTICS_WORKSPACE_ID" ]]; then
+    echo "deploy: LOG_ANALYTICS_WORKSPACE_ID is not set, cannot fetch the job logs" >&2
+    return 0
+  fi
+
+  local console_query system_query attempt rows
+  console_query="ContainerAppConsoleLogs_CL | where ContainerJobName_s == '${MIGRATE_JOB_NAME}' | where ContainerGroupName_s startswith '${execution}' | order by TimeGenerated asc | project TimeGenerated, Log_s"
+  system_query="ContainerAppSystemLogs_CL | where JobName_s == '${MIGRATE_JOB_NAME}' | where ExecutionName_s == '${execution}' | order by TimeGenerated asc | project TimeGenerated, Reason_s, Log_s"
+
+  # Ingestion into Log Analytics trails the container by a minute or more, so an empty result is retried.
+  for ((attempt = 1; attempt <= LOG_QUERY_ATTEMPTS; attempt++)); do
+    rows="$(az monitor log-analytics query --workspace "$LOG_ANALYTICS_WORKSPACE_ID" \
+      --analytics-query "$console_query" --query '[].[TimeGenerated, Log_s]' -o tsv 2>&1)" || rows=""
+    if [[ -n "$rows" ]]; then
+      echo "::group::migrate job console logs"
+      printf '%s\n' "$rows"
+      echo "::endgroup::"
+      summary $'\n```\n'"$rows"$'\n```'
+      break
+    fi
+    if ((attempt < LOG_QUERY_ATTEMPTS)); then
+      echo "deploy: no console log rows yet (attempt $attempt/$LOG_QUERY_ATTEMPTS), waiting ${LOG_QUERY_DELAY_SECONDS}s"
+      sleep "$LOG_QUERY_DELAY_SECONDS"
+    else
+      echo "deploy: no console log rows found for execution $execution" >&2
+    fi
+  done
+
+  rows="$(az monitor log-analytics query --workspace "$LOG_ANALYTICS_WORKSPACE_ID" \
+    --analytics-query "$system_query" --query '[].[TimeGenerated, Reason_s, Log_s]' -o tsv 2>&1)" || rows=""
+  if [[ -n "$rows" ]]; then
+    echo "::group::migrate job system logs"
+    printf '%s\n' "$rows"
+    echo "::endgroup::"
+  fi
+}
+
+echo "deploy: pointing job $MIGRATE_JOB_NAME at $MIGRATOR_IMAGE"
+az containerapp job update \
+  --resource-group "$RESOURCE_GROUP" --name "$MIGRATE_JOB_NAME" \
+  --image "$MIGRATOR_IMAGE" --only-show-errors --output none
+
+execution="$(az containerapp job start \
+  --resource-group "$RESOURCE_GROUP" --name "$MIGRATE_JOB_NAME" \
+  --query name --output tsv)"
+if [[ -z "$execution" ]]; then
+  echo "deploy: the job start returned no execution name" >&2
+  exit 1
+fi
+echo "deploy: started execution $execution"
+
+status=""
+deadline=$((SECONDS + MIGRATE_TIMEOUT_SECONDS))
+while :; do
+  status="$(az containerapp job execution show \
+    --resource-group "$RESOURCE_GROUP" --name "$MIGRATE_JOB_NAME" \
+    --job-execution-name "$execution" \
+    --query properties.status --output tsv)"
+  echo "deploy: execution $execution is $status"
+
+  case "$status" in
+    Succeeded) break ;;
+    Failed | Stopped | Degraded | Cancelled)
+      echo "deploy: migration ended as $status, the API will not be rolled" >&2
+      summary "Migration execution \`$execution\` ended as **$status**. The API was not rolled."
+      print_job_logs "$execution"
+      exit 1
+      ;;
+  esac
+
+  if ((SECONDS >= deadline)); then
+    echo "deploy: migration still $status after ${MIGRATE_TIMEOUT_SECONDS}s, giving up. The API will not be rolled." >&2
+    echo "deploy: execution $execution is left running; check it before deploying again." >&2
+    summary "Migration execution \`$execution\` timed out (last status **$status**). The API was not rolled."
+    exit 2
+  fi
+  sleep "$POLL_INTERVAL_SECONDS"
+done
+
+summary "Migration execution \`$execution\` succeeded."
+
+echo "deploy: rolling $API_APP_NAME to $API_IMAGE"
+az containerapp update \
+  --resource-group "$RESOURCE_GROUP" --name "$API_APP_NAME" \
+  --image "$API_IMAGE" --only-show-errors --output none
+
+revision="$(az containerapp show \
+  --resource-group "$RESOURCE_GROUP" --name "$API_APP_NAME" \
+  --query properties.latestRevisionName --output tsv)"
+if [[ -z "$revision" ]]; then
+  echo "deploy: could not read the latest revision of $API_APP_NAME" >&2
+  exit 1
+fi
+
+deadline=$((SECONDS + HEALTH_TIMEOUT_SECONDS))
+while :; do
+  state="$(az containerapp revision show \
+    --resource-group "$RESOURCE_GROUP" --name "$API_APP_NAME" --revision "$revision" \
+    --query '[properties.provisioningState, properties.runningState, properties.healthState]' --output tsv | tr '\t' ' ')"
+  echo "deploy: revision $revision (provisioning running health): $state"
+
+  case "$state" in
+    "Provisioned Running Healthy")
+      summary "API revision \`$revision\` is healthy on \`$API_IMAGE\`."
+      echo "deploy: done"
+      exit 0
+      ;;
+    Failed* | *" Failed "*)
+      # Unhealthy is not terminal: probes report it while the container is still starting, so only the timeout ends that case.
+      # Single-revision mode keeps the previous revision serving until the new one is ready.
+      echo "deploy: revision $revision did not come up ($state)" >&2
+      summary "API revision \`$revision\` failed ($state). The previous revision keeps serving."
+      exit 1
+      ;;
+  esac
+
+  if ((SECONDS >= deadline)); then
+    echo "deploy: revision $revision not healthy after ${HEALTH_TIMEOUT_SECONDS}s ($state)" >&2
+    summary "API revision \`$revision\` was not healthy after ${HEALTH_TIMEOUT_SECONDS}s."
+    exit 1
+  fi
+  sleep "$POLL_INTERVAL_SECONDS"
+done
