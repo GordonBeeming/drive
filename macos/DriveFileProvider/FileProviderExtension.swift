@@ -43,6 +43,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         }
     }
 
+    /// A fetch waits while the daemon downloads the file, and an upload waits while it stages the bytes,
+    /// so transfers get far longer than the 30 s the small requests use.
+    private static let transferTimeout: TimeInterval = 1800
+
+    private func client(ioTimeout: TimeInterval = 30) throws -> DaemonClient {
+        try DaemonClient.fromAppGroup(domain: domain.identifier.rawValue, ioTimeout: ioTimeout)
+    }
+
     private func scratchURL() throws -> URL {
         let directory = (try? manager?.temporaryDirectoryURL()) ?? FileManager.default.temporaryDirectory
         return directory.appendingPathComponent(UUID().uuidString)
@@ -61,7 +69,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         run("item", progress, fail: { completionHandler(nil, $0) }) {
             var wire = DaemonClient.makeRequest(.stat)
             wire.item = DriveItem.wireID(for: identifier)
-            let reply = try DaemonClient.fromAppGroup().send(wire)
+            let reply = try self.client().send(wire)
             guard let item = reply.item else { throw DaemonClientError.mismatchedReply }
             completionHandler(DriveItem(item), nil)
         }
@@ -73,7 +81,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         if containerItemIdentifier == .trashContainer {
             throw NSFileProviderError(.noSuchItem)
         }
-        return DriveEnumerator(container: containerItemIdentifier)
+        return DriveEnumerator(container: containerItemIdentifier, domain: domain.identifier.rawValue)
     }
 
     // MARK: Content
@@ -91,7 +99,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 wire.baseContentVersion = Self.string(requestedVersion.contentVersion)
             }
             do {
-                let reply = try DaemonClient.fromAppGroup().send(wire, download: destination)
+                let reply = try self.client(ioTimeout: Self.transferTimeout).send(wire, download: destination)
                 guard let item = reply.item else { throw DaemonClientError.mismatchedReply }
                 completionHandler(destination, DriveItem(item), nil)
             } catch {
@@ -126,7 +134,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             } else {
                 wire.kind = .file
             }
-            let reply = try DaemonClient.fromAppGroup().send(wire, upload: wire.kind == .file ? url : nil)
+            let reply = try self.client(ioTimeout: Self.transferTimeout).send(wire, upload: wire.kind == .file ? url : nil)
             guard let item = reply.item else { throw DaemonClientError.mismatchedReply }
             completionHandler(DriveItem(item), [], false, nil)
         }
@@ -162,7 +170,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             }
             wire.fields = names
             let upload = changedFields.contains(.contents) ? newContents : nil
-            let reply = try DaemonClient.fromAppGroup().send(wire, upload: upload)
+            let reply = try self.client(ioTimeout: Self.transferTimeout).send(wire, upload: upload)
             guard let updated = reply.item else { throw DaemonClientError.mismatchedReply }
             completionHandler(DriveItem(updated), [], false, nil)
         }
@@ -181,7 +189,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             wire.baseContentVersion = Self.string(version.contentVersion)
             wire.baseMetaVersion = Self.string(version.metadataVersion)
             do {
-                _ = try DaemonClient.fromAppGroup().send(wire)
+                _ = try self.client().send(wire)
             } catch DaemonClientError.remote(let remote) where remote.code == .notFound {
                 // Deleting something already gone is success; the system may replay a delete.
             }

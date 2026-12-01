@@ -12,11 +12,11 @@ final class DriveItem: NSObject, NSFileProviderItem {
     }
 
     static func identifier(forWire id: String) -> NSFileProviderItemIdentifier {
-        id == wireRootIdentifier ? .rootContainer : NSFileProviderItemIdentifier(id)
+        fileProviderIdentifier(forWire: id)
     }
 
     static func wireID(for identifier: NSFileProviderItemIdentifier) -> String {
-        identifier == .rootContainer ? wireRootIdentifier : identifier.rawValue
+        wireIdentifier(for: identifier)
     }
 
     var itemIdentifier: NSFileProviderItemIdentifier { Self.identifier(forWire: wire.id) }
