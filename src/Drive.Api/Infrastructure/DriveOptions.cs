@@ -46,15 +46,44 @@ public sealed class AuthOptions
     public int AccessTokenMinutes { get; set; } = 15;
 
     public int RefreshTokenDays { get; set; } = 60;
+
+    /// <summary>
+    /// After a refresh token is rotated, presenting it again within this many seconds is taken as a lost response (a
+    /// device that slept mid-refresh, or two processes racing) and gets a fresh token instead of revoking the family.
+    /// Later reuse revokes the family.
+    /// </summary>
+    public int RefreshReuseGraceSeconds { get; set; } = 60;
 }
 
 public sealed class RateLimitOptions
 {
-    /// <summary>Requests per minute for one user and device.</summary>
-    public int PermitPerMinute { get; set; } = 1200;
+    /// <summary>Requests per minute for one signed-in user and device. Sized so a bulk sync over the batch routes is never throttled.</summary>
+    public int PermitPerMinute { get; set; } = 6000;
 
-    /// <summary>Requests per minute for one address on the anonymous token routes.</summary>
+    /// <summary>Requests per minute for one client address on login and logout.</summary>
     public int AnonymousPermitPerMinute { get; set; } = 30;
+
+    /// <summary>
+    /// Refresh requests per minute for one client address. Generous: many devices can share an address, and a
+    /// device whose access token lapsed refreshes once. The real brake is <see cref="RefreshPermitPerToken"/>.
+    /// </summary>
+    public int RefreshPermitPerAddress { get; set; } = 600;
+
+    /// <summary>Refresh requests per minute presenting one token, counted by a hash of it.</summary>
+    public int RefreshPermitPerToken { get; set; } = 10;
+
+    /// <summary>
+    /// Requests per minute for one address on routes that need a token but arrived without a valid one. A device
+    /// with a lapsed token makes one such request before it refreshes, so this is far above the login limit.
+    /// </summary>
+    public int UnauthenticatedPermitPerMinute { get; set; } = 600;
+
+    /// <summary>
+    /// Addresses or CIDR ranges whose <c>CF-Connecting-IP</c> header is believed, such as the subnet the tunnel
+    /// connects from. A request from any other peer is keyed on its own address and the header is ignored, so the
+    /// header cannot be used to dodge the limits.
+    /// </summary>
+    public List<string> TrustedProxies { get; set; } = [];
 }
 
 public sealed class StorageOptions

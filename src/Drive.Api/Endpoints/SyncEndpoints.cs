@@ -80,6 +80,17 @@ public static class SyncEndpoints
                     .Take(take)
                     .ToListAsync(ct)
                     .ConfigureAwait(false);
+
+                // The rows were read after the watermark, so a prune that committed in between is not yet in what
+                // was checked above. Asking again now, after the rows, closes that window: a prune that removed
+                // part of this page has by then moved the watermark past the cursor. The page must also begin at the
+                // next number, which is the same check made on the data itself.
+                var prunedNow = await db.Mounts.Where(m => m.Id == mountId.Value).Select(m => m.PrunedThroughSeq).SingleAsync(ct).ConfigureAwait(false);
+                if (since < prunedNow || (rows.Count > 0 && rows[0].Seq != since + 1))
+                {
+                    throw new ApiException(ErrorCodes.CursorTooOld, "The cursor is outside the range the server still holds. List the tree again.");
+                }
+
                 var next = rows.Count > 0 ? rows[^1].Seq : since;
                 return TypedResults.Ok(new ChangePage(rows.Select(r => r.ToChange()).ToList(), next, mount.HeadSeq, next < mount.HeadSeq));
             }

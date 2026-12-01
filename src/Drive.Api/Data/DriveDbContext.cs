@@ -47,6 +47,8 @@ public sealed class DriveDbContext(DbContextOptions<DriveDbContext> options)
 
     public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
 
+    public DbSet<PendingBlobDelete> PendingBlobDeletes => Set<PendingBlobDelete>();
+
     protected override void OnModelCreating(ModelBuilder b)
     {
         base.OnModelCreating(b);
@@ -107,12 +109,13 @@ public sealed class DriveDbContext(DbContextOptions<DriveDbContext> options)
         {
             e.HasKey(n => n.Id);
             e.Property(n => n.Name).HasMaxLength(Contracts.DriveLimits.NodeNameMaxLength).UseCollation(OrdinalCollation);
+            e.Property(n => n.NameKey).HasMaxLength(510).UseCollation(OrdinalCollation);
             e.Property(n => n.Kind).HasConversion<int>();
             e.Property(n => n.RowVersion).IsRowVersion();
 
             // Unique among live siblings only: a deleted node keeps its row until the sweep purges it
             // and must not block reuse of its name.
-            e.HasIndex(n => new { n.MountId, n.ParentId, n.Name })
+            e.HasIndex(n => new { n.MountId, n.ParentId, n.NameKey })
                 .IsUnique()
                 .HasFilter("[DeletedAt] IS NULL");
             e.HasIndex(n => n.ParentId);
@@ -184,6 +187,12 @@ public sealed class DriveDbContext(DbContextOptions<DriveDbContext> options)
             e.Property(c => c.Name).HasMaxLength(Contracts.DriveLimits.NodeNameMaxLength);
             e.Property(c => c.VersionSha256).HasMaxLength(64).IsFixedLength().IsUnicode(false);
             e.HasOne<Mount>().WithMany().HasForeignKey(c => c.MountId).OnDelete(DeleteBehavior.Restrict);
+        });
+
+        b.Entity<PendingBlobDelete>(e =>
+        {
+            e.HasKey(p => p.Id);
+            e.Property(p => p.Sha256).HasMaxLength(64).IsFixedLength().IsUnicode(false);
         });
 
         b.Entity<RefreshToken>(e =>

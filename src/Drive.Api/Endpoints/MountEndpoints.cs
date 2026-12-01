@@ -74,6 +74,7 @@ public static class MountEndpoints
                     MountId = id,
                     ParentId = null,
                     Name = "/",
+                    NameKey = "/",
                     Kind = NodeKind.Folder,
                     CreatedAt = now,
                     UpdatedAt = now,
@@ -154,7 +155,7 @@ public static class MountEndpoints
         var target = await users.FindByEmailAsync(request.Email ?? string.Empty).ConfigureAwait(false)
             ?? throw ApiException.NotFound();
 
-        var member = await work.RunAsync(mountId.Value, async txn =>
+        var member = await work.RunAsync(mountId.Value, caller, MountRole.Owner, async txn =>
         {
             var row = await txn.Db.MountMembers.AsTracking()
                 .SingleOrDefaultAsync(m => m.MountId == txn.MountId && m.UserId == target.Id, ct)
@@ -171,6 +172,11 @@ public static class MountEndpoints
             }
 
             var old = row?.Role;
+            if (row is not null && row.Role >= MountRole.Writer && request.Role < MountRole.Writer)
+            {
+                await RevokeWriteAccessAsync(txn, row.UserId, caller.Device, ct).ConfigureAwait(false);
+            }
+
             if (row is null)
             {
                 txn.Db.MountMembers.Add(new MountMember
@@ -214,7 +220,7 @@ public static class MountEndpoints
         var caller = Caller.From(principal);
         await access.RequireMountAsync(caller, mountId.Value, MountRole.Owner, ct).ConfigureAwait(false);
 
-        await work.RunAsync(mountId.Value, async txn =>
+        await work.RunAsync(mountId.Value, caller, MountRole.Owner, async txn =>
         {
             var row = await txn.Db.MountMembers.AsTracking()
                 .SingleOrDefaultAsync(m => m.MountId == txn.MountId && m.UserId == userId.Value, ct)
@@ -241,16 +247,34 @@ public static class MountEndpoints
             });
             txn.Append(new ChangeSpec(ChangeKind.MembershipChanged, caller.Device));
 
-            // A removed member's devices must not keep leases that block everyone else.
-            var deviceIds = txn.Db.Devices.Where(d => d.UserId == row.UserId).Select(d => d.Id);
-            await txn.Db.Leases
-                .Where(l => l.MountId == txn.MountId && deviceIds.Contains(l.DeviceId))
-                .ExecuteDeleteAsync(ct)
-                .ConfigureAwait(false);
+            await RevokeWriteAccessAsync(txn, row.UserId, caller.Device, ct).ConfigureAwait(false);
             return true;
         }, ct).ConfigureAwait(false);
 
         return TypedResults.NoContent();
+    }
+
+    /// <summary>
+    /// A member who can no longer write must not keep a lease that blocks everyone else, or an upload that can
+    /// no longer commit. Each lease is revoked through the feed so the device gives its copy up.
+    /// </summary>
+    private static async Task RevokeWriteAccessAsync(MountTxn txn, Guid userId, Guid actingDevice, CancellationToken ct)
+    {
+        var devices = txn.Db.Devices.Where(d => d.UserId == userId).Select(d => d.Id);
+        var leases = await txn.Db.Leases.AsTracking()
+            .Where(l => l.MountId == txn.MountId && devices.Contains(l.DeviceId))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        foreach (var lease in leases)
+        {
+            txn.Append(new ChangeSpec(ChangeKind.LeaseRevoked, actingDevice, lease.NodeId, TargetDeviceId: lease.DeviceId));
+            txn.Db.Leases.Remove(lease);
+        }
+
+        await txn.Db.UploadSessions
+            .Where(s => s.MountId == txn.MountId && s.State == UploadState.Open && devices.Contains(s.DeviceId))
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, UploadState.Aborted), ct)
+            .ConfigureAwait(false);
     }
 
     private static async Task EnsureAnotherOwnerAsync(MountTxn txn, Guid leaving, CancellationToken ct)

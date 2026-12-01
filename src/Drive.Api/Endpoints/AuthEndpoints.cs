@@ -78,8 +78,12 @@ public static class AuthEndpoints
         return TypedResults.Ok(await tokens.IssueAsync(user, device, null, ct).ConfigureAwait(false));
     }
 
-    private static async Task<IResult> RefreshAsync(RefreshRequest request, TokenService tokens, CancellationToken ct) =>
-        TypedResults.Ok(await tokens.RefreshAsync(request.RefreshToken ?? string.Empty, ct).ConfigureAwait(false));
+    private static async Task<IResult> RefreshAsync(RefreshRequest request, TokenService tokens, RefreshThrottle throttle, CancellationToken ct)
+    {
+        var presented = request.RefreshToken ?? string.Empty;
+        throttle.Enforce(presented);
+        return TypedResults.Ok(await tokens.RefreshAsync(presented, ct).ConfigureAwait(false));
+    }
 
     private static async Task<IResult> LogoutAsync(LogoutRequest request, TokenService tokens, CancellationToken ct)
     {

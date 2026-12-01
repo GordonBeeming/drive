@@ -32,6 +32,8 @@ public static class LeaseEndpoints
 
         var outcomes = await work.RunAsync(
             node.MountId,
+            caller,
+            MountRole.Writer,
             txn => leases.GrantAsync(txn, [nodeId.Value], caller.Device, ct),
             ct).ConfigureAwait(false);
 
@@ -67,6 +69,8 @@ public static class LeaseEndpoints
         var guids = ids.Select(i => i.Value).ToList();
         var outcomes = await work.RunAsync(
             mountId.Value,
+            caller,
+            MountRole.Writer,
             txn => leases.GrantAsync(txn, guids, caller.Device, ct),
             ct).ConfigureAwait(false);
 
@@ -85,7 +89,7 @@ public static class LeaseEndpoints
         var (node, _) = await access.RequireNodeAsync(caller, nodeId.Value, MountRole.Reader, ct, allowDeleted: true)
             .ConfigureAwait(false);
 
-        await work.RunAsync(node.MountId, async txn =>
+        await work.RunAsync(node.MountId, caller, MountRole.Reader, async txn =>
         {
             var lease = await txn.Db.Leases.AsTracking()
                 .SingleOrDefaultAsync(l => l.NodeId == nodeId.Value && l.DeviceId == caller.Device, ct)
@@ -117,7 +121,7 @@ public static class LeaseEndpoints
         var caller = Caller.From(principal);
         var (node, _) = await access.RequireNodeAsync(caller, nodeId.Value, MountRole.Owner, ct).ConfigureAwait(false);
 
-        await work.RunAsync(node.MountId, async txn =>
+        await work.RunAsync(node.MountId, caller, MountRole.Owner, async txn =>
         {
             var lease = await txn.Db.Leases.AsTracking()
                 .SingleOrDefaultAsync(l => l.NodeId == nodeId.Value, ct)
