@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Drive.Cli\Drive.Cli.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Client\Drive.Client.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Contracts\Drive.Contracts.csproj" />
+  </ItemGroup>
+
+</Project>
