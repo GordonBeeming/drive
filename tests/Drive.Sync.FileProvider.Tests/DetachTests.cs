@@ -26,7 +26,7 @@ public sealed class DetachTests : IAsyncLifetime
         _system.Extension = new ExtensionClient(_system.SocketPath, "m");
         _mount = _server.CreateMount("m");
         _factory = FileProviderAdapterFactory.ForTesting(
-            new FileProviderOptions { GroupContainer = _system.SocketDirectory, WatchDomainFolder = false, PollInterval = TimeSpan.FromHours(1), CreateSettle = TimeSpan.FromMilliseconds(30) },
+            new FileProviderOptions { DomainIdentifiers = DomainIdentifierSource.MountName, GroupContainer = _system.SocketDirectory, WatchDomainFolder = false, PollInterval = TimeSpan.FromHours(1), CreateSettle = TimeSpan.FromMilliseconds(30) },
             _system, _system);
         _daemon = new SyncDaemon(
             _server.CreateClient(_device), _factory,

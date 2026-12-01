@@ -140,6 +140,44 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
     }
 
     [Fact]
+    public async Task A_save_based_on_a_version_the_file_has_moved_past_is_refused_instead_of_uploaded_over_it()
+    {
+        await mount.SeedAsync("moved-on.txt", 1500, 30);
+        await mount.WaitForPlaceholderAsync("moved-on.txt");
+        var id = mount.ItemId("moved-on.txt");
+        await mount.System.DownloadAsync(id);
+        var based = (await Extension.StatAsync(id)).Item?.ContentVersion ?? throw new InvalidDataException("No item.");
+
+        // The other device's newer version arrives and this device lets go of its copy before the late save does.
+        var remote = TestDevice.Random(1600, 31);
+        await mount.Server.SeedFileAsync(mount.Mount.Id, "moved-on.txt", remote, mount.Other.Id);
+        await TestDevice.EventuallyAsync(async () => (await Extension.StatAsync(id)).Item?.ContentVersion != based, "the catalog to move to the newer version");
+
+        var (reply, _) = await Extension.SendAsync(
+            new WireRequest { Op = WireOps.Modify, Item = id, Fields = [WireFields.Contents], BaseContentVersion = based }, TestDevice.Random(1700, 32));
+
+        Assert.False(reply.Ok);
+        Assert.Equal(WireErrorCodes.VersionConflict, reply.Error?.Code);
+        await Task.Delay(500);
+        Assert.Equal(remote, mount.Server.ReadFile(mount.Mount.Id, "moved-on.txt"));
+    }
+
+    [Fact]
+    public async Task Evicting_a_file_that_was_saved_since_its_last_upload_is_refused_and_keeps_the_save()
+    {
+        var (_, name) = await CleanFileAsync("saved-late.txt", TestDevice.Random(1200, 33));
+        var saved = TestDevice.Random(1250, 34);
+        await File.WriteAllBytesAsync(mount.System.FullPath(name), saved);
+        var evictions = mount.System.Evictions.Count;
+
+        await Assert.ThrowsAsync<IOException>(() => mount.Adapter.EvictAsync(
+            new Drive.Sync.Platform.PlaceholderSpec(name, Drive.Contracts.Nodes.NodeKind.File, 1200, 1), CancellationToken.None));
+
+        Assert.Equal(evictions, mount.System.Evictions.Count);
+        Assert.Equal(saved, await File.ReadAllBytesAsync(mount.System.FullPath(name)));
+    }
+
+    [Fact]
     public async Task Marking_clean_keeps_a_newer_pending_save()
     {
         var (item, name) = await CleanFileAsync("keep-pending.txt", TestDevice.Random(2000, 17));

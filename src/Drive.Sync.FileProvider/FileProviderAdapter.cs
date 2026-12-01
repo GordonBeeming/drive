@@ -64,7 +64,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         _context = context;
         _runtime = runtime;
         _log = runtime.LoggerFactory.CreateLogger($"Drive.Sync.FileProvider.{context.MountName}");
-        _domain = context.MountName;
+        _domain = runtime.Options.DomainIdentifiers == DomainIdentifierSource.MountName ? context.MountName : context.MountId.ToString();
         Directory.CreateDirectory(context.StateDirectory);
         _stagingDirectory = Path.Combine(context.StateDirectory, "staging");
         Directory.CreateDirectory(_stagingDirectory);
@@ -78,6 +78,12 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private IDomainFileSystem _fs => _runtime.FileSystem;
 
     private TimeProvider _time => _runtime.Time;
+
+    /// <summary>
+    /// True when this adapter started with an empty catalog because there was none. Everything the engine has stored for
+    /// the mount is then simply not here yet, which is not the user removing it.
+    /// </summary>
+    public bool StateWasReset => _catalog.WasCreated;
 
     /// <summary>The File Provider domain identifier for this mount.</summary>
     public string Domain => _domain;
@@ -645,6 +651,17 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
 
         var domainPath = await EnsureDomainAsync(cancellationToken).ConfigureAwait(false);
         var onDisk = _fs.Stat(LocalFile(domainPath, placeholder.Path));
+
+        // The engine checked the file was clean a moment ago. A save in the time since would be removed with the
+        // content, so the bytes are compared once more, as close to the removal as this side can get.
+        if (onDisk is { IsDirectory: false, IsDataless: false }
+            && !string.Equals(
+                await ContentHash.OfFileAsync(LocalFile(domainPath, placeholder.Path), cancellationToken).ConfigureAwait(false),
+                row.CleanHash, StringComparison.Ordinal))
+        {
+            throw new IOException($"'{placeholder.Path}' was changed after it was last uploaded; it is not removed.");
+        }
+
         var announce = IsUnconfirmed(row);
         if (announce)
         {

@@ -22,6 +22,14 @@ func fileProviderError(from error: Error) -> Error {
                 // are, so opening the file again after the upload commits works with nothing more to do. Whatever
                 // the code, the opener sees the system's own "Operation timed out" (ETIMEDOUT) on this macOS.
                 return NSFileProviderError(.unsyncedEdits, userInfo: [NSLocalizedDescriptionKey: remote.message])
+            case .versionConflict:
+                // The file changed under an edit based on an older version. The system keeps the edit and treats
+                // the item as conflicting instead of the daemon uploading it over the newer version.
+                let info = [NSLocalizedDescriptionKey: remote.message]
+                if #available(macOS 26.0, *) {
+                    return NSFileProviderError(.localVersionConflictingWithServer, userInfo: info)
+                }
+                return NSFileProviderError(.unsyncedEdits, userInfo: info)
             case .invalid: return NSFileProviderError(.cannotSynchronize)
             case .unavailable: return NSFileProviderError(.serverUnreachable)
             case .internalError: return NSFileProviderError(.cannotSynchronize)

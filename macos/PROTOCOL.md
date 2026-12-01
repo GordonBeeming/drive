@@ -48,7 +48,7 @@ Request header:
 | `v` | int | `2`. Anything else is refused with `invalid`. |
 | `id` | uint64 | chosen by the extension, echoed in the reply |
 | `op` | string | `hello`, `stat`, `list`, `fetch`, `create`, `modify`, `delete`, `changes` |
-| `domain` | string | the File Provider domain identifier, which is the mount's name. One daemon serves every attached mount and routes on this. A domain with no attached mount gets `unavailable`. |
+| `domain` | string | the File Provider domain identifier, which is the mount's id (two mounts can share a name, and a name as identifier would make them one domain). The name is only the domain's display name, with the first 8 characters of the id appended when another domain already has that display name, so the folders under `~/Library/CloudStorage` stay distinguishable. `DRIVE_FILEPROVIDER_DOMAIN_IDS=name` identifies domains by mount name instead, for development machines where macOS already holds consent for that name. One daemon serves every attached mount and routes on this. A domain with no attached mount gets `unavailable`. |
 | `payload` | uint64 | bytes following the header, default 0 |
 
 Reply header: `v`, `id`, `ok`, `error` (`{code, message}`), `payload`, plus the fields each operation lists.
@@ -65,8 +65,8 @@ Item (`WireItem`):
 | `contentVersion` | `s<server version number>` while the content is the server's, `h<16 hex of the content hash>` for content made on this Mac. The system compares it to tell whether content changed. |
 | `metaVersion` | `m<sequence>`; changes on rename or move |
 
-Error codes: `not_found`, `exists`, `pending_upload`, `invalid`, `unavailable`, `internal`. The extension maps them:
-`not_found` to `.noSuchItem`, `exists` to `.filenameCollision`, `pending_upload` to `.unsyncedEdits` with the message as the
+Error codes: `not_found`, `exists`, `pending_upload`, `version_conflict`, `invalid`, `unavailable`, `internal`. The extension maps them:
+`version_conflict` to `.localVersionConflictingWithServer` (`.unsyncedEdits` before macOS 26), `not_found` to `.noSuchItem`, `exists` to `.filenameCollision`, `pending_upload` to `.unsyncedEdits` with the message as the
 localized description, `unavailable` and any socket failure to `.serverUnreachable`, `internal` and `invalid` to
 `.cannotSynchronize`; `invalid` on `changes` becomes `.syncAnchorExpired`. `.serverUnreachable` and `.cannotSynchronize`
 are the kind the system parks until told they are resolved, which is why the daemon asks the helper to resolve them each
@@ -115,14 +115,23 @@ Request: `item`, `fields` (any of `contents`, `name`, `parent`, `mtime`) and the
 means `payload` = size and the new content. Reply: `item`. Errors: `not_found`, `exists` (rename onto an existing name),
 `invalid` (a folder into itself).
 
-The daemon never refuses a modify for a stale base version: whether the edit conflicts with a remote change is the
-engine's decision, made with its own lease and version state. Content equal to what the daemon already has (the folder
+A modify whose `baseContentVersion` is not the item's current `contentVersion` is based on content the file has moved past. While
+newer content of this device's own is waiting for upload it is a replay of an earlier save and is ignored (the reply carries the
+current item). Otherwise a remote version arrived under the edit, and the reply is `version_conflict`: uploading it as the next
+version would silently replace that version, so the system keeps the edit itself. `contentMtime` (the delivered content's
+modification time) lets the daemon tell a delivery older than a save already in the folder from a newer one. Content equal to what the daemon already has (the folder
 poll saw the edit first, or the system replays a modify) changes nothing, so it is not uploaded twice. Backs `modifyItem`.
 
 ### `delete`
 
 Request: `item`. Deleting a folder deletes everything below it. `not_found` is an error, which the extension treats as
 success because the system may replay a delete. Backs `deleteItem`.
+
+### Working set
+
+`list` with `parent` `working-set` returns every item, in id order, paged with `cursor`, for `enumerateItems(for: .workingSet)`.
+Apple's documentation says a replicated provider's working set must include the materialised items, or every item when they are
+not tracked; every item is a superset that needs no bookkeeping.
 
 ### `changes`
 
@@ -149,6 +158,13 @@ of this file). So the daemon, which is not sandboxed, looks at the domain folder
   same for a second is registered and reported to the engine as created. An editor's temporary file is gone before then.
   The system's later `create` adopts the item. If the file vanishes before the system ever reports it, it is forgotten.
 - Deletes and renames are taken from the extension only.
+
+## Detach and attach
+
+Detach stops the engine, removes the link and the domain, deletes the attachment row, and only then discards the adapter's
+catalog, so a kill in between leaves state nobody owns (removed at the next start and before the next attach) and never an
+attachment whose local side is empty. A catalog created at open sets `StateWasReset` on the adapter, which the engine can use to
+tell "this adapter has nothing yet" from "the user deleted everything".
 
 ## Helper protocol (`h.sock`), version 1
 

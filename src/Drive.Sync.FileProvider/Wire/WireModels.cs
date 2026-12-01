@@ -23,6 +23,7 @@ public static class WireErrorCodes
     public const string Invalid = "invalid";
     public const string Unavailable = "unavailable";
     public const string PendingUpload = "pending_upload";
+    public const string VersionConflict = "version_conflict";
     public const string Internal = "internal";
 }
 

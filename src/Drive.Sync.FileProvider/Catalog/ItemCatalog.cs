@@ -92,6 +92,9 @@ internal sealed class ItemCatalog : IDisposable
 
     private ItemCatalog(SqliteConnection db) => _db = db;
 
+    /// <summary>True when this open created the catalog, so it knows nothing the system was ever told.</summary>
+    public bool WasCreated { get; private set; }
+
     /// <summary>Identifies this catalog's lifetime: an anchor from another epoch is not understood.</summary>
     public string Epoch { get; private set; } = string.Empty;
 
@@ -159,6 +162,7 @@ internal sealed class ItemCatalog : IDisposable
 
             if (version == 0)
             {
+                WasCreated = true;
                 Execute(
                     """
                     CREATE TABLE meta (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);

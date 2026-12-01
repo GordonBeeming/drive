@@ -83,6 +83,7 @@ public struct WireError: Codable, Sendable, Error {
         case notFound = "not_found"
         case exists
         case pendingUpload = "pending_upload"
+        case versionConflict = "version_conflict"
         case invalid
         case unavailable
         case internalError = "internal"

@@ -52,6 +52,7 @@ public sealed class MountFixture : IAsyncLifetime
     {
         var options = new FileProviderOptions
         {
+            DomainIdentifiers = DomainIdentifierSource.MountName,
             GroupContainer = System.SocketDirectory,
             WatchDomainFolder = false,
             PollInterval = TimeSpan.FromMilliseconds(100),

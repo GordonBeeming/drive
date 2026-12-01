@@ -37,7 +37,7 @@ public sealed class ConflictTests : IAsyncLifetime
         _factory = FileProviderAdapterFactory.ForTesting(
             new FileProviderOptions
             {
-                GroupContainer = _system.SocketDirectory, WatchDomainFolder = false, PollInterval = TimeSpan.FromMilliseconds(100),
+                DomainIdentifiers = DomainIdentifierSource.MountName, GroupContainer = _system.SocketDirectory, WatchDomainFolder = false, PollInterval = TimeSpan.FromMilliseconds(100),
                 SignalDelay = TimeSpan.FromMilliseconds(20), CreateSettle = TimeSpan.FromMilliseconds(30), ChangesPageSize = 50,
             },
             _system, _system);

@@ -327,6 +327,23 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
     }
 
     [Fact]
+    public async Task A_rename_the_system_reports_after_the_poll_found_the_new_name_still_succeeds()
+    {
+        var item = await UserCreatesAsync(WireIds.Root, string.Empty, "old-name.txt", [1, 2, 3]);
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion("old-name.txt") == 1, "old-name.txt on the server");
+        File.Move(mount.System.FullPath("old-name.txt"), mount.System.FullPath("new-name.txt"));
+        await PollUntilAsync(() => mount.Server.Find(mount.Mount.Id, "new-name.txt")?.Version is not null, "the poll to find new-name.txt");
+
+        var reply = await Extension.OkAsync(new WireRequest { Op = WireOps.Modify, Item = item.Id, Fields = [WireFields.Name], Name = "new-name.txt" });
+
+        Assert.Equal(item.Id, reply.Item?.Id);
+        Assert.Equal("new-name.txt", reply.Item?.Name);
+        Assert.Single(await Extension.ListAsync(WireIds.Root), i => i.Name == "new-name.txt");
+        await TestDevice.EventuallyAsync(() => mount.Server.Find(mount.Mount.Id, "old-name.txt") is null, "old-name.txt gone from the server");
+        Assert.Equal([1, 2, 3], mount.Server.ReadFile(mount.Mount.Id, "new-name.txt"));
+    }
+
+    [Fact]
     public async Task The_changes_feed_reports_remote_creates_renames_and_deletes_after_an_anchor()
     {
         var anchor = await Extension.AnchorAsync();
