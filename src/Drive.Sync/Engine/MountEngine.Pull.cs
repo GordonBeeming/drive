@@ -3,6 +3,7 @@ using Drive.Contracts.Errors;
 using Drive.Contracts.Nodes;
 using Drive.Contracts.Sync;
 using Drive.Sync.Control;
+using Drive.Sync.Platform;
 using Drive.Sync.State;
 using Microsoft.Extensions.Logging;
 
@@ -35,6 +36,28 @@ internal sealed partial class MountEngine
     /// adapter. Chunks the file's previous local content already has are copied from disk instead of fetched.
     /// </summary>
     private async Task HydrateAsync(NodeRow node, string path, LeaseInfo lease, CancellationToken ct)
+    {
+        // One hydration of a file at a time: a pull and a queued download of the same file would otherwise both
+        // write it, the second after the user had already started editing the first one's result.
+        var gate = _hydrationGates.GetOrAdd(node.NodeId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var current = Store.GetNode(MountId, node.NodeId);
+            if (current is null || (node.State == NodeState.Placeholder && current.State != NodeState.Placeholder))
+            {
+                return;
+            }
+
+            await HydrateGuardedAsync(current, path, lease, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task HydrateGuardedAsync(NodeRow node, string path, LeaseInfo lease, CancellationToken ct)
     {
         var wasPlaceholder = node.State == NodeState.Placeholder;
         var version = lease.Version;
@@ -119,9 +142,21 @@ internal sealed partial class MountEngine
                     return;
                 }
 
-                await using (var content = File.OpenRead(temp))
+                try
                 {
+                    await using var content = File.OpenRead(temp);
                     await _adapter.HydrateAsync(currentPath, content, version?.Number ?? 0, ct).ConfigureAwait(false);
+                }
+                catch (ConcurrentEditException)
+                {
+                    // The same protection one step later: an edit landed while the file was being swapped in.
+                    if (wasPlaceholder)
+                    {
+                        Store.SetState(MountId, node.NodeId, NodeState.Placeholder);
+                    }
+
+                    QueuePath(currentPath, TimeSpan.Zero);
+                    return;
                 }
 
                 Store.InTransaction(() =>
@@ -182,6 +217,7 @@ internal sealed partial class MountEngine
         Store.Touch(MountId, node.NodeId, _ctx.NowMs);
         var hydrated = false;
         string scope;
+        var recursive = true;
 
         if (node.Kind == NodeKind.File)
         {
@@ -211,14 +247,14 @@ internal sealed partial class MountEngine
                 hydrated = node.State is NodeState.Dirty or NodeState.Uploading;
             }
 
-            scope = FindProjectRoot(path);
+            (scope, recursive) = FindProjectRoot(path);
         }
         else
         {
             scope = path;
         }
 
-        var (queued, already) = QueueSubtree(scope, node.NodeId);
+        var (queued, already) = QueueSubtree(scope, node.NodeId, recursive);
         return new PullResult(path, hydrated, queued, already);
     }
 
@@ -267,8 +303,12 @@ internal sealed partial class MountEngine
         }
     }
 
-    /// <summary>The folder that holds a root marker, searching from the file's folder up; the file's own folder if none does.</summary>
-    private string FindProjectRoot(string filePath)
+    /// <summary>
+    /// What to pull along with a file. The nearest folder up the tree that holds a root marker, with everything under
+    /// it. A file with no project around it (for instance one at the top of a mount that holds many) pulls only the
+    /// files beside it, never the folders below.
+    /// </summary>
+    private (string Scope, bool Recursive) FindProjectRoot(string filePath)
     {
         var fallback = RelPath.Parent(filePath);
         var folder = fallback;
@@ -277,19 +317,19 @@ internal sealed partial class MountEngine
             if (FindByPath(folder) is { Kind: NodeKind.Folder } row
                 && Store.ListChildren(MountId, row.NodeId).Any(c => _rules.IsRootMarker(c.Name)))
             {
-                return folder;
+                return (folder, true);
             }
 
             if (folder.Length == 0)
             {
-                return fallback;
+                return (fallback, false);
             }
 
             folder = RelPath.Parent(folder);
         }
     }
 
-    private (int Queued, int AlreadyLocal) QueueSubtree(string rootPath, NodeId exclude)
+    private (int Queued, int AlreadyLocal) QueueSubtree(string rootPath, NodeId exclude, bool recursive)
     {
         var root = FindByPath(rootPath);
         if (root is null)
@@ -316,7 +356,10 @@ internal sealed partial class MountEngine
 
                     if (child.Kind == NodeKind.Folder)
                     {
-                        folders.Push((child, childPath));
+                        if (recursive)
+                        {
+                            folders.Push((child, childPath));
+                        }
                     }
                     else if (child.NodeId == exclude)
                     {

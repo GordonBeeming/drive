@@ -346,6 +346,8 @@ public sealed class FolderAdapter : IPlatformAdapter
                 output.Flush(flushToDisk: true);
             }
 
+            // Checked as late as possible: a write that lands after the engine looked but before this point is kept.
+            RefuseIfEdited(path, full);
             File.Move(staging, full, overwrite: true);
         }
         catch
@@ -358,6 +360,23 @@ public sealed class FolderAdapter : IPlatformAdapter
         _index.RemovePlaceholder(path);
         _index.SetClean(path, info.Length, info.LastWriteTimeUtc.Ticks);
         Remember(path);
+    }
+
+    private void RefuseIfEdited(string path, string full)
+    {
+        var info = new FileInfo(full);
+        if (!info.Exists)
+        {
+            return;
+        }
+
+        var edited = _index.GetPlaceholder(path) is not null
+            ? info.Length != 0
+            : _index.GetClean(path) is not { } clean || clean.Size != info.Length || clean.MTimeTicks != info.LastWriteTimeUtc.Ticks;
+        if (edited)
+        {
+            throw new ConcurrentEditException(path);
+        }
     }
 
     /// <inheritdoc />

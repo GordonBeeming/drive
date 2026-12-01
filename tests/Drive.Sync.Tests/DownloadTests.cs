@@ -279,4 +279,38 @@ public sealed class DownloadTests : IAsyncLifetime
         await TestDevice.EventuallyAsync(() => _server.Find(_mount.Id, "race.txt")?.Version?.Number == 2, "the edit to be uploaded");
         Assert.Equal(edit, _server.ReadFile(_mount.Id, "race.txt"));
     }
+
+    [Fact]
+    public async Task Pulling_the_same_file_twice_at_once_downloads_it_once_and_never_overwrites_an_edit()
+    {
+        await _server.SeedFileAsync(_mount.Id, "twice.txt", TestDevice.Random(200_000));
+        await _b.AttachAsync(_mount);
+
+        var pulls = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => PullAsync("twice.txt")).Select(async t => { await t; return 0; }));
+        var edit = TestDevice.Random(321);
+        File.WriteAllBytes(_b.PathOf("twice.txt"), edit);
+        await Task.Delay(800);
+
+        Assert.Equal(6, pulls.Length);
+        Assert.Equal(edit, _b.Read("twice.txt"));
+        Assert.NotEqual("placeholder", StateOf("twice.txt"));
+    }
+
+    [Fact]
+    public async Task A_file_at_the_top_of_a_mount_with_no_project_pulls_only_the_files_beside_it()
+    {
+        await _server.SeedFileAsync(_mount.Id, "top1.txt", TestDevice.Random(300, seed: 1));
+        await _server.SeedFileAsync(_mount.Id, "top2.txt", TestDevice.Random(300, seed: 2));
+        await _server.SeedFileAsync(_mount.Id, "below/inner.txt", TestDevice.Random(300, seed: 3));
+        await _server.SeedFileAsync(_mount.Id, "below/deeper/more.txt", TestDevice.Random(300, seed: 4));
+        await _b.AttachAsync(_mount);
+
+        var result = await _b.Daemon.PullAsync(null, _b.PathOf("top1.txt"), true, CancellationToken.None);
+
+        Assert.Equal(1, result.Queued);
+        await TestDevice.EventuallyAsync(() => StateOf("top2.txt") == "hot", "the file beside it");
+        await Task.Delay(500);
+        Assert.Equal("placeholder", StateOf("below/inner.txt"));
+        Assert.Equal("placeholder", StateOf("below/deeper/more.txt"));
+    }
 }
