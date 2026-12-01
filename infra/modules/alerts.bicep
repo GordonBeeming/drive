@@ -12,9 +12,10 @@ param migrateJobName string
 param sweepJobName string
 
 // The queries match job names and these log lines because Container Apps does not expose job
-// results as metrics. The migrator image must print the success line when the sweep finishes.
-@description('Console line the sweep prints when a run finishes.')
-param sweepSuccessMarker string = 'sweep completed'
+// results as metrics. The marker is the start of the line Drive.Api.Migrator's SweepCommand logs when
+// a run finishes; change one only together with the other.
+@description('Console text the sweep prints when a run finishes.')
+param sweepSuccessMarker string = 'Sweep done'
 
 @description('Reasons the platform records when a job execution fails or times out.')
 param failureReasons array = ['BackoffLimitExceeded', 'DeadlineExceeded', 'Failed']
@@ -22,7 +23,7 @@ param failureReasons array = ['BackoffLimitExceeded', 'DeadlineExceeded', 'Faile
 // isfuzzy keeps the rule valid in a workspace that has not received a row for these tables yet.
 var sweepQuery = join([
   'union isfuzzy=true'
-  '  (ContainerAppConsoleLogs | where Log has \'${sweepSuccessMarker}\' and (ContainerJobName has \'${sweepJobName}\' or ContainerAppName has \'${sweepJobName}\')),'
+  '  (ContainerAppConsoleLogs | where Log has \'${sweepSuccessMarker}\' and JobName == \'${sweepJobName}\'),'
   '  (datatable(TimeGenerated: datetime, Log: string)[])'
   '| where TimeGenerated > ago(48h)'
   '| summarize SuccessCount = countif(Log has \'${sweepSuccessMarker}\')'
@@ -32,7 +33,7 @@ var quotedReasons = join(map(failureReasons, r => '\'${r}\''), ', ')
 
 var migrateQuery = join([
   'union isfuzzy=true'
-  '  (ContainerAppSystemLogs | where Reason in (${quotedReasons}) and (ContainerJobName has \'${migrateJobName}\' or ContainerAppName has \'${migrateJobName}\')),'
+  '  (ContainerAppSystemLogs | where Reason in (${quotedReasons}) and JobName == \'${migrateJobName}\'),'
   '  (datatable(TimeGenerated: datetime, Reason: string)[])'
   '| where TimeGenerated > ago(15m)'
   '| summarize FailureCount = countif(isnotempty(Reason))'
