@@ -48,6 +48,9 @@ public sealed class DriveSyncOptions
     /// <summary>Whether to listen on the control socket.</summary>
     public bool EnableControlServer { get; set; } = true;
 
+    /// <summary>Where a control socket goes when the state directory's path is too long for one. Tests override it.</summary>
+    internal string? SocketFallbackRoot { get; set; }
+
     /// <summary>Overrides the clock, for tests.</summary>
     public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
