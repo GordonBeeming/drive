@@ -32,9 +32,9 @@ public sealed class UploadTests : IAsyncLifetime
 
         _a.Write("docs/readme.txt", content);
 
-        await TestDevice.EventuallyAsync(() => VersionOf("docs/readme.txt") == 1, "version 1 on the server");
+        await TestDevice.EventuallyAsync(() => VersionOf("docs/readme.txt") == 1, "version 1 on the server", context: () => _a.Dump(_server, _mount.Id));
         Assert.Equal(content, _server.ReadFile(_mount.Id, "docs/readme.txt"));
-        await TestDevice.EventuallyAsync(() => StateOf("docs/readme.txt") == "hot", "the file to be clean");
+        await TestDevice.EventuallyAsync(() => StateOf("docs/readme.txt") == "hot", "the file to be clean", context: () => _a.Dump(_server, _mount.Id));
         Assert.Equal(1, _server.Commits);
     }
 
@@ -45,8 +45,7 @@ public sealed class UploadTests : IAsyncLifetime
         Directory.CreateDirectory(_a.PathOf("lonely"));
 
         await TestDevice.EventuallyAsync(
-            () => VersionOf("empty.txt") == 1 && _server.Find(_mount.Id, "lonely")?.Kind == Drive.Contracts.Nodes.NodeKind.Folder,
-            "the empty file and folder");
+            () => VersionOf("empty.txt") == 1 && _server.Find(_mount.Id, "lonely")?.Kind == Drive.Contracts.Nodes.NodeKind.Folder, "the empty file and folder", context: () => _a.Dump(_server, _mount.Id));
         Assert.Empty(_server.ReadFile(_mount.Id, "empty.txt") ?? [1]);
     }
 
@@ -80,12 +79,12 @@ public sealed class UploadTests : IAsyncLifetime
     {
         var content = TestDevice.Random(3 * 1024 * 1024);
         _a.Write("one.bin", content);
-        await TestDevice.EventuallyAsync(() => VersionOf("one.bin") == 1, "the first file");
+        await TestDevice.EventuallyAsync(() => VersionOf("one.bin") == 1, "the first file", context: () => _a.Dump(_server, _mount.Id));
         var before = _server.ChunkBytesReceived;
 
         _a.Write("copy/two.bin", content);
 
-        await TestDevice.EventuallyAsync(() => VersionOf("copy/two.bin") == 1, "the identical file");
+        await TestDevice.EventuallyAsync(() => VersionOf("copy/two.bin") == 1, "the identical file", context: () => _a.Dump(_server, _mount.Id));
         Assert.Equal(before, _server.ChunkBytesReceived);
         Assert.Equal(content, _server.ReadFile(_mount.Id, "copy/two.bin"));
     }
@@ -106,17 +105,17 @@ public sealed class UploadTests : IAsyncLifetime
     public async Task Saving_by_writing_a_temp_file_and_renaming_over_the_original_uploads_a_new_version()
     {
         _a.Write("doc.txt", TestDevice.Random(10_000));
-        await TestDevice.EventuallyAsync(() => VersionOf("doc.txt") == 1, "version 1");
+        await TestDevice.EventuallyAsync(() => VersionOf("doc.txt") == 1, "version 1", context: () => _a.Dump(_server, _mount.Id));
         var nodeId = _server.Find(_mount.Id, "doc.txt")?.Id;
         var edited = TestDevice.Random(12_000);
 
         _a.Write("doc.txt.tmp", edited);
         File.Move(_a.PathOf("doc.txt.tmp"), _a.PathOf("doc.txt"), overwrite: true);
 
-        await TestDevice.EventuallyAsync(() => VersionOf("doc.txt") == 2, "version 2");
+        await TestDevice.EventuallyAsync(() => VersionOf("doc.txt") == 2, "version 2", context: () => _a.Dump(_server, _mount.Id));
         Assert.Equal(edited, _server.ReadFile(_mount.Id, "doc.txt"));
         Assert.Equal(nodeId, _server.Find(_mount.Id, "doc.txt")?.Id);
-        await TestDevice.EventuallyAsync(() => _server.Find(_mount.Id, "doc.txt.tmp") is null, "the temp file to be gone");
+        await TestDevice.EventuallyAsync(() => _server.Find(_mount.Id, "doc.txt.tmp") is null, "the temp file to be gone", context: () => _a.Dump(_server, _mount.Id));
     }
 
     [Fact]
@@ -124,7 +123,10 @@ public sealed class UploadTests : IAsyncLifetime
     {
         _a.Write("gone.txt", TestDevice.Random(1000));
         _a.Write("sub/old.txt", TestDevice.Random(1000));
-        await TestDevice.EventuallyAsync(() => VersionOf("gone.txt") == 1 && VersionOf("sub/old.txt") == 1, "both uploaded");
+        await TestDevice.EventuallyAsync(
+            () => VersionOf("gone.txt") == 1 && VersionOf("sub/old.txt") == 1 && StateOf("gone.txt") == "hot" && StateOf("sub/old.txt") == "hot",
+            "both uploaded and recorded as clean",
+            context: () => _a.Dump(_server, _mount.Id));
         var commits = _server.Commits;
         var id = _server.Find(_mount.Id, "sub/old.txt")?.Id;
 
@@ -133,8 +135,7 @@ public sealed class UploadTests : IAsyncLifetime
 
         await TestDevice.EventuallyAsync(
             () => _server.Find(_mount.Id, "gone.txt") is null && _server.Find(_mount.Id, "sub/new.txt") is not null
-                && _server.Find(_mount.Id, "sub/old.txt") is null,
-            "the delete and the rename on the server");
+                && _server.Find(_mount.Id, "sub/old.txt") is null, "the delete and the rename on the server", context: () => _a.Dump(_server, _mount.Id));
         Assert.Equal(id, _server.Find(_mount.Id, "sub/new.txt")?.Id);
         Assert.Equal(commits, _server.Commits);
     }
@@ -148,7 +149,7 @@ public sealed class UploadTests : IAsyncLifetime
         _a.Write(".DS_Store", TestDevice.Random(10));
         _a.Write("proj/keep.cs", TestDevice.Random(100));
 
-        await TestDevice.EventuallyAsync(() => VersionOf("proj/keep.cs") == 1, "the normal file");
+        await TestDevice.EventuallyAsync(() => VersionOf("proj/keep.cs") == 1, "the normal file", context: () => _a.Dump(_server, _mount.Id));
         await Task.Delay(1500);
 
         Assert.DoesNotContain(_server.AllPaths(_mount.Id), p => p.Contains("node_modules") || p.Contains("/bin") || p.Contains("/obj") || p.EndsWith(".DS_Store"));
@@ -165,7 +166,7 @@ public sealed class UploadTests : IAsyncLifetime
 
         _server.Offline = false;
 
-        await TestDevice.EventuallyAsync(() => VersionOf("later.txt") == 1, "the queued upload");
+        await TestDevice.EventuallyAsync(() => VersionOf("later.txt") == 1, "the queued upload", context: () => _a.Dump(_server, _mount.Id));
     }
 
     [Fact]
@@ -178,7 +179,7 @@ public sealed class UploadTests : IAsyncLifetime
         _a.Write("heavy.bin", TestDevice.Random(5000));
 
         await TestDevice.EventuallyAsync(
-            () => _a.Daemon.GetStatus(null, null).Mounts[0].Failed.Count == 1, "the failed item to be listed");
+            () => _a.Daemon.GetStatus(null, null).Mounts[0].Failed.Count == 1, "the failed item to be listed", context: () => _a.Dump(_server, _mount.Id));
         var failed = _a.Daemon.GetStatus(null, null).Mounts[0].Failed[0];
         Assert.Equal("heavy.bin", failed.Path);
         Assert.Contains(ErrorCodes.LimitExceeded, failed.Reason, StringComparison.Ordinal);
@@ -187,7 +188,7 @@ public sealed class UploadTests : IAsyncLifetime
         _server.Hook = null;
         _a.Daemon.RetryFailed(_mount.Id.ToString());
 
-        await TestDevice.EventuallyAsync(() => VersionOf("heavy.bin") == 1, "the retried upload");
+        await TestDevice.EventuallyAsync(() => VersionOf("heavy.bin") == 1, "the retried upload", context: () => _a.Dump(_server, _mount.Id));
         Assert.Empty(_a.Daemon.GetStatus(null, null).Mounts[0].Failed);
     }
 

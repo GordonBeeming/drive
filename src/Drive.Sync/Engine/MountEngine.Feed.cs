@@ -171,7 +171,18 @@ internal sealed partial class MountEngine
         WithTreeLockAsync(async () =>
         {
             var cursor = Cursor;
-            foreach (var change in page.Changes.OrderBy(c => c.Seq))
+            var ordered = page.Changes.OrderBy(c => c.Seq).ToList();
+
+            // Sequences have no gaps, so a page that does not pick up where the cursor left off, or skips inside
+            // itself, is missing changes. Applying it would lose them for good; listing the tree again recovers.
+            if (ordered.Count > 0 && (ordered[0].Seq != cursor + 1
+                || ordered.Zip(ordered.Skip(1), (a, b) => b.Seq != a.Seq + 1).Any(gap => gap)))
+            {
+                throw new FeedGapException(
+                    $"The change feed jumped from {cursor} to {ordered[0].Seq}, or skipped inside a page; listing the tree again.");
+            }
+
+            foreach (var change in ordered)
             {
                 if (change.Seq <= cursor)
                 {
@@ -398,9 +409,11 @@ internal sealed partial class MountEngine
         {
             Store.SetServerVersion(MountId, row.NodeId, version.Id, version.Number, version.Hash, version.Size);
             var path = PathOf(row);
+            // Only an update of a placeholder that is still there. If the user moved or deleted it, a new placeholder
+            // here would be a second file, and the one they moved would lose the mark that says it holds no content.
             if (!_rules.IsIgnored(path))
             {
-                await _adapter.MaterializePlaceholderAsync(
+                await _adapter.UpdatePlaceholderAsync(
                     new PlaceholderSpec(path, NodeKind.File, version.Size, version.Number, row.NodeId), ct).ConfigureAwait(false);
             }
 

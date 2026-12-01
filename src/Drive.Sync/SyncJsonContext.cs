@@ -12,7 +12,8 @@ internal sealed record UploadPlan(
     ContentHash Hash,
     long Size,
     IReadOnlyList<ChunkRef> Chunks,
-    bool Declared);
+    bool Declared,
+    bool LeaseLost = false);
 
 internal sealed record RenamePayload(NodeId ParentId, string Name);
 

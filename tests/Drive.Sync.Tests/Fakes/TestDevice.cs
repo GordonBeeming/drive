@@ -186,7 +186,7 @@ public sealed class TestDevice : IAsyncDisposable
             + $"states {string.Join(',', status.FileStates.Where(kv => kv.Value > 0).Select(kv => kv.Key + "=" + kv.Value))})");
     }
 
-    public static async Task EventuallyAsync(Func<bool> condition, string what, int seconds = 30)
+    public static async Task EventuallyAsync(Func<bool> condition, string what, int seconds = 30, Func<string>? context = null)
     {
         var deadline = DateTime.UtcNow.AddSeconds(seconds);
         while (DateTime.UtcNow < deadline)
@@ -199,7 +199,20 @@ public sealed class TestDevice : IAsyncDisposable
             await Task.Delay(50);
         }
 
-        Assert.Fail($"Timed out after {seconds}s waiting for: {what}");
+        Assert.Fail($"Timed out after {seconds}s waiting for: {what}{(context is null ? string.Empty : Environment.NewLine + context())}");
+    }
+
+    /// <summary>What the daemon, the folder and the server hold, for a failure message.</summary>
+    public string Dump(FakeDriveServer server, MountId mount)
+    {
+        var status = Daemon.GetStatus(null, null).Mounts.FirstOrDefault();
+        var local = Directory.Exists(Root)
+            ? Directory.GetFileSystemEntries(Root, "*", SearchOption.AllDirectories)
+                .Select(e => Path.GetRelativePath(Root, e) + (File.Exists(e) ? $"({new FileInfo(e).Length} {StateOf(Path.GetRelativePath(Root, e).Replace('\\', '/'))})" : "/"))
+            : [];
+        return $"[{Name}] server: {string.Join(", ", server.AllPaths(mount))} | local: {string.Join(", ", local)} | "
+            + $"queue {status?.QueueDepth} failed {string.Join(";", status?.Failed.Select(f => f.Path + ":" + f.Reason) ?? [])} "
+            + $"states {string.Join(",", status?.FileStates.Where(kv => kv.Value > 0).Select(kv => kv.Key + "=" + kv.Value) ?? [])}";
     }
 
     public static async Task EventuallyAsync(Func<Task<bool>> condition, string what, int seconds = 30)

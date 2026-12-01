@@ -86,6 +86,11 @@ A rule belongs to a mount attachment. Opening a cold file walks up to the neares
 tree for download with batch lease requests. Files not opened within the cold-after age (default 30 days) and
 fully uploaded go back to placeholders.
 
+## Known behaviours
+
+- **Safe save by rename.** An editor that saves by renaming the old file away (`doc` to `doc.bak`) and then renaming a new file into place (`doc.tmp` to `doc`) leaves the original node under the name `doc` with the new content as its next version, and a new node named `doc.bak` holding the old content. No data is lost, but the history of the old content is attached to `doc.bak`, not to `doc`.
+- **A lease taken during an edit.** If another device takes a file's lease while this device has an edit that was not yet declared, the edit is kept as a conflict copy and the original returns to a placeholder, the same as when the revocation arrives on the feed first.
+
 ## Local development
 
 `aspire run` from the repository root starts SQL Server and Azurite (both persistent containers), runs the

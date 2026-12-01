@@ -60,14 +60,6 @@ public sealed class FolderAdapter : IPlatformAdapter
         new UnboundedChannelOptions { SingleReader = true });
     private readonly CancellationTokenSource _cts = new();
 
-    // Moves the adapter has seen (by watcher or by identity) and carried its own records across. The engine may ask
-    // about either path after that, and must still be told it was a move, not a delete and a new file. Bounded; an
-    // entry only counts while the old path is still empty and the new one still there.
-    private const int RecentMoveLimit = 4096;
-    private readonly object _movesLock = new();
-    private readonly Dictionary<string, string> _movedTo = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string> _movedFrom = new(StringComparer.Ordinal);
-    private readonly Queue<string> _moveOrder = new();
 
     private Dictionary<string, Entry> _snapshot = new(StringComparer.Ordinal);
     private ILocalEventSink? _sink;
@@ -255,12 +247,16 @@ public sealed class FolderAdapter : IPlatformAdapter
             return;
         }
 
-        // Watcher events arrive after the fact, and a rename the adapter made itself can be reported after it has
-        // put a placeholder back at the old name. Moving the old name's bookkeeping then would carry that new
-        // placeholder's mark onto the moved file, so the marks only follow a rename that still stands.
-        if (!File.Exists(oldFullPath) && !Directory.Exists(oldFullPath))
+        // The marks (placeholder stamps, clean records) are not touched here: they move when the engine has renamed the
+        // node and tells the adapter so with MoveAsync. Until then they stay where they were, which is what lets the
+        // engine recognise the move by identity after a restart as well, and a late report of a move the adapter made
+        // itself cannot carry a mark onto the wrong file.
+        lock (_snapshotLock)
         {
-            RecordMove(oldRel, newRel);
+            if (!File.Exists(oldFullPath) && !Directory.Exists(oldFullPath))
+            {
+                RenameInSnapshot(oldRel, newRel);
+            }
         }
 
         _events.Writer.TryWrite(new LocalEvent(LocalEventKind.Renamed, newRel, oldRel));
@@ -313,7 +309,29 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
         else
         {
-            using var create = new FileStream(full, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            // The file appears already carrying its stamp: it is made beside its place, stamped, recorded, and then
+            // moved in, so no one can move or copy a placeholder that does not yet say what it is.
+            var staging = Path.Combine(Path.GetDirectoryName(full) ?? _root, TempPrefix + Guid.NewGuid().ToString("N"));
+            using (new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+            }
+
+            try
+            {
+                var fresh = StampPlaceholder(staging);
+                _index.SetPlaceholder(spec.Path, spec.Size, spec.Version, fresh);
+                _index.RemoveClean(spec.Path);
+                File.Move(staging, full);
+            }
+            catch
+            {
+                _index.RemovePath(spec.Path);
+                TryDelete(staging);
+                throw;
+            }
+
+            Remember(spec.Path);
+            return Task.CompletedTask;
         }
 
         var current = new FileInfo(full).LastWriteTimeUtc.Ticks;
@@ -321,6 +339,21 @@ public sealed class FolderAdapter : IPlatformAdapter
         _index.SetPlaceholder(spec.Path, spec.Size, spec.Version, stamp);
         _index.RemoveClean(spec.Path);
         Remember(spec.Path);
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task UpdatePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        // Only the index changes, and only while the zero-byte file is still there; a file that was moved or deleted
+        // is not put back.
+        var info = new FileInfo(Resolve(spec.Path));
+        if (info.Exists && info.Length == 0 && _index.GetPlaceholder(spec.Path) is not null)
+        {
+            _index.SetPlaceholder(spec.Path, spec.Size, spec.Version, _index.GetPlaceholderStamp(spec.Path));
+        }
+
         return Task.CompletedTask;
     }
 
@@ -428,7 +461,17 @@ public sealed class FolderAdapter : IPlatformAdapter
         var sourceIsFolder = Directory.Exists(from);
         if (!sourceIsFile && !sourceIsFolder)
         {
-            // Already moved, or never there: replaying a move after a crash is not an error.
+            // Already moved, or never there: replaying a move after a crash is not an error. When the file is at the
+            // destination, the move was the user's and the adapter's marks still name the old path: they follow now.
+            if (File.Exists(to) || Directory.Exists(to))
+            {
+                _index.MoveTree(fromPath, toPath);
+                lock (_snapshotLock)
+                {
+                    RenameInSnapshot(fromPath, toPath);
+                }
+            }
+
             return Task.CompletedTask;
         }
 
@@ -512,7 +555,7 @@ public sealed class FolderAdapter : IPlatformAdapter
 
         var modified = new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
         var ticks = info.LastWriteTimeUtc.Ticks;
-        var movedFrom = RecentMoveFrom(path);
+        string? movedFrom = null;
         var placeholder = _index.GetPlaceholder(path);
 
         // A placeholder that was renamed carries its stamp with it, so a zero-byte file whose stamp belongs to a
@@ -520,9 +563,8 @@ public sealed class FolderAdapter : IPlatformAdapter
         if (placeholder is null && info.Length == 0
             && _index.FindPlaceholderByStamp(ticks) is { } from && from != path && !PathExists(from))
         {
-            RecordMove(from, path);
             movedFrom = from;
-            placeholder = _index.GetPlaceholder(path);
+            placeholder = _index.GetPlaceholder(from);
         }
 
         if (placeholder is { } cold)
@@ -533,7 +575,10 @@ public sealed class FolderAdapter : IPlatformAdapter
             }
 
             // Someone wrote into the placeholder: it is a real file now, with edits nothing has uploaded.
-            _index.RemovePlaceholder(path);
+            if (movedFrom is null)
+            {
+                _index.RemovePlaceholder(path);
+            }
         }
 
         var clean = _index.GetClean(path);
@@ -543,9 +588,8 @@ public sealed class FolderAdapter : IPlatformAdapter
             var moved = _index.FindCleanPaths(info.Length, ticks).Where(p => p != path && !PathExists(p)).ToList();
             if (moved.Count == 1)
             {
-                RecordMove(moved[0], path);
                 movedFrom = moved[0];
-                clean = _index.GetClean(path);
+                clean = _index.GetClean(moved[0]);
             }
         }
 
@@ -560,18 +604,12 @@ public sealed class FolderAdapter : IPlatformAdapter
     /// </summary>
     private LocalState StateOfMissing(string path)
     {
-        if (RecentMoveTo(path) is { } already)
-        {
-            return LocalState.Missing with { MovedTo = already };
-        }
-
         if (_index.GetPlaceholder(path) is not null)
         {
             var stamp = _index.GetPlaceholderStamp(path);
             var found = stamp > 0 ? FindFile(info => info.Length == 0 && info.LastWriteTimeUtc.Ticks == stamp) : null;
             if (found is not null)
             {
-                RecordMove(path, found);
                 return LocalState.Missing with { MovedTo = found };
             }
 
@@ -584,7 +622,6 @@ public sealed class FolderAdapter : IPlatformAdapter
             var found = FindFile(info => info.Length == clean.Size && info.LastWriteTimeUtc.Ticks == clean.MTimeTicks);
             if (found is not null)
             {
-                RecordMove(path, found);
                 return LocalState.Missing with { MovedTo = found };
             }
 
@@ -598,46 +635,6 @@ public sealed class FolderAdapter : IPlatformAdapter
     {
         var full = Resolve(path);
         return File.Exists(full) || Directory.Exists(full);
-    }
-
-    private void RecordMove(string from, string to)
-    {
-        _index.MoveTree(from, to);
-        lock (_snapshotLock)
-        {
-            RenameInSnapshot(from, to);
-        }
-
-        lock (_movesLock)
-        {
-            _movedTo[from] = to;
-            _movedFrom[to] = from;
-            _moveOrder.Enqueue(from);
-            while (_moveOrder.Count > RecentMoveLimit)
-            {
-                var oldest = _moveOrder.Dequeue();
-                if (_movedTo.Remove(oldest, out var target))
-                {
-                    _movedFrom.Remove(target);
-                }
-            }
-        }
-    }
-
-    private string? RecentMoveFrom(string path)
-    {
-        lock (_movesLock)
-        {
-            return _movedFrom.TryGetValue(path, out var from) && !PathExists(from) ? from : null;
-        }
-    }
-
-    private string? RecentMoveTo(string path)
-    {
-        lock (_movesLock)
-        {
-            return _movedTo.TryGetValue(path, out var to) && PathExists(to) ? to : null;
-        }
     }
 
     /// <summary>The first file with no index entry of its own that satisfies <paramref name="match"/>.</summary>

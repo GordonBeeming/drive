@@ -132,6 +132,21 @@ public interface IPlatformAdapter : IAsyncDisposable
     Task MaterializePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Updates what an existing placeholder shows (its size and version) and does nothing when there is none: it never
+    /// creates one. The engine uses it for a new version of a file that may have been moved or deleted since it last
+    /// looked, where creating a placeholder would bring the file back or leave a second one behind. Adapters that can
+    /// do this atomically should override it; the default checks first and then materialises.
+    /// </summary>
+    async Task UpdatePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        if ((await GetStateAsync(spec.Path, cancellationToken).ConfigureAwait(false)).Exists)
+        {
+            await MaterializePlaceholderAsync(spec, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
     /// Turns the placeholder at <paramref name="path"/> into a file with the bytes of <paramref name="content"/>,
     /// atomically: a reader sees the placeholder or the whole file, never part of it. Afterwards the file counts
     /// as clean. Fails with <see cref="ConcurrentEditException"/>, replacing nothing, when the file at the path holds
