@@ -102,7 +102,7 @@ public sealed class DetachTests : IAsyncLifetime
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _server.Hook = async (device, call, ct) =>
         {
-            if (device == _device && call == "UploadChunksAsync")
+            if (device == _device && call == "UploadMountChunksAsync")
             {
                 await gate.Task.WaitAsync(ct);
             }

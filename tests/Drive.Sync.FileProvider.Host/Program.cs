@@ -75,7 +75,7 @@ var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchro
 var blocking = false;
 server.Hook = async (device, call, ct) =>
 {
-    if (blocking && device == otherDevice && call == "UploadChunksAsync")
+    if (blocking && device == otherDevice && call == "UploadMountChunksAsync")
     {
         await gate.Task.WaitAsync(ct);
     }

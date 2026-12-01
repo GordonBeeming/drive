@@ -38,9 +38,23 @@ internal static class Failure
         FileTooLargeException => true,
         DriveApiException api => api.Status is >= 400 and < 500
             && api.Code is not (ErrorCodes.PendingUpload or ErrorCodes.RateLimited or ErrorCodes.Unauthorized
-                or ErrorCodes.LeaseNotHeld or ErrorCodes.UploadExpired),
+                or ErrorCodes.LeaseNotHeld or ErrorCodes.UploadExpired or ErrorCodes.ChunksMissing),
         _ => false,
     };
+
+    /// <summary>The server asked for the caller to slow down.</summary>
+    public static bool IsRateLimited(Exception ex) => ex is DriveApiException { Code: ErrorCodes.RateLimited };
+
+    /// <summary>The session is no longer signed in. Nothing queued can succeed until it is again.</summary>
+    public static bool IsUnauthorized(Exception ex) => ex is DriveApiException { Code: ErrorCodes.Unauthorized };
+
+    /// <summary>The wait the server asked for, if it said.</summary>
+    public static TimeSpan? RetryAfter(Exception ex) =>
+        ex is DriveApiException { Problem.RetryAfterSeconds: { } seconds and > 0 } ? TimeSpan.FromSeconds(seconds) : null;
+
+    /// <summary>Answers that mean "not now" rather than "no": the same request is sent again later without counting a failure.</summary>
+    public static bool IsTransientCode(string code) =>
+        code is ErrorCodes.RateLimited or ErrorCodes.Unauthorized or ErrorCodes.StorageUnavailable or ErrorCodes.InternalError;
 
     /// <summary>A short reason for the failed-items list. Never includes file content.</summary>
     public static string Describe(Exception ex) => ex is DriveApiException api ? $"{api.Code}: {api.Message}" : $"{ex.GetType().Name}: {ex.Message}";

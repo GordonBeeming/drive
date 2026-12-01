@@ -46,6 +46,46 @@ public sealed class FakeDriveServer
         }
     }
 
+    private readonly Dictionary<string, int> _calls = [];
+
+    /// <summary>When set, the next commit finds the session's chunks gone, as if the store had lost them.</summary>
+    public bool DropChunksBeforeNextCommit { get; set; }
+
+    internal bool TakeDropChunks()
+    {
+        lock (_gate)
+        {
+            var drop = DropChunksBeforeNextCommit;
+            DropChunksBeforeNextCommit = false;
+            return drop;
+        }
+    }
+
+    /// <summary>How many requests of each kind reached the server. A batch counts once, however many items it carries.</summary>
+    public IReadOnlyDictionary<string, int> Calls
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return new Dictionary<string, int>(_calls);
+            }
+        }
+    }
+
+    public int CallCount(string name) => Calls.GetValueOrDefault(name);
+
+    /// <summary>Every request except the change feed's long polls.</summary>
+    public int TotalRequests => Calls.Where(kv => kv.Key != nameof(IDriveApi.GetChangesAsync)).Sum(kv => kv.Value);
+
+    internal void CountCall(string name)
+    {
+        lock (_gate)
+        {
+            _calls[name] = _calls.GetValueOrDefault(name) + 1;
+        }
+    }
+
     public long ChunkBytesReceived { get; private set; }
 
     public int ChunkUploadRequests { get; private set; }
@@ -444,8 +484,23 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
 
     public DeviceId Device { get; } = device;
 
+    // The batch routes are composed from the single-item logic; those inner calls are not requests of their own.
+    private static readonly AsyncLocal<bool> InsideBatch = new();
+
+    private sealed class BatchScope : IDisposable
+    {
+        public BatchScope() => InsideBatch.Value = true;
+
+        public void Dispose() => InsideBatch.Value = false;
+    }
+
     private async Task EnterAsync(string call, CancellationToken ct)
     {
+        if (!InsideBatch.Value)
+        {
+            server.CountCall(call);
+        }
+
         ct.ThrowIfCancellationRequested();
         if (server.Offline)
         {
@@ -854,8 +909,17 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     {
         await EnterAsync(nameof(CommitUploadAsync), cancellationToken);
         RequireWriter();
+        var dropChunks = server.TakeDropChunks();
         var committed = server.WithSession(uploadSessionId, (m, s) =>
         {
+            if (dropChunks && s.State == UploadState.Open)
+            {
+                foreach (var chunk in s.Request.Chunks)
+                {
+                    m.Chunks.Remove(chunk.Hash);
+                }
+            }
+
             var node = m.Nodes[s.NodeId];
             if (s.State == UploadState.Committed && s.Committed is { } done)
             {
@@ -975,6 +1039,13 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
 
     public async Task<BatchCreateNodesResponse> CreateNodesAsync(MountId mountId, BatchCreateNodesRequest request, CancellationToken cancellationToken)
     {
+        await EnterAsync(nameof(CreateNodesAsync), cancellationToken);
+        if (request.Items.Count > DriveLimits.BatchNodesMax)
+        {
+            throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
+        }
+
+        using var scope = new BatchScope();
         var items = new List<BatchCreateNodeItem>();
         foreach (var item in request.Items)
         {
@@ -993,12 +1064,26 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
 
     public async Task<BatchDeclareIntentsResponse> DeclareIntentsAsync(MountId mountId, BatchDeclareIntentsRequest request, CancellationToken cancellationToken)
     {
+        await EnterAsync(nameof(DeclareIntentsAsync), cancellationToken);
+        if (request.Items.Count > DriveLimits.BatchIntentsMax || request.Items.Sum(i => i.Chunks.Count) > DriveLimits.BatchChunkRefsMax)
+        {
+            throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
+        }
+
+        using var scope = new BatchScope();
         var results = new List<BatchIntentResult>();
         var missing = new List<ContentHash>();
+        var seenMissing = new HashSet<ContentHash>();
+        var seenNodes = new HashSet<NodeId>();
         foreach (var item in request.Items)
         {
             try
             {
+                if (!seenNodes.Add(item.NodeId))
+                {
+                    throw FakeDriveServer.Problem(ErrorCodes.InvalidRequest, "The same file twice in one batch.");
+                }
+
                 if (item.Create is { } create)
                 {
                     try
@@ -1016,7 +1101,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
                     item.NodeId,
                     new DeclareIntentRequest(item.UploadSessionId, item.BaseVersion, item.Hash, item.Size, item.Chunks),
                     cancellationToken);
-                missing.AddRange(intent.MissingChunks.Where(h => !missing.Contains(h)));
+                missing.AddRange(intent.MissingChunks.Where(seenMissing.Add));
                 results.Add(new BatchIntentResult(item.UploadSessionId, item.NodeId, intent.ExpiresAt, lease with { State = LeaseState.Declared }, null));
             }
             catch (DriveApiException ex)
@@ -1030,6 +1115,13 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
 
     public async Task<BatchCommitResponse> CommitUploadsAsync(MountId mountId, BatchCommitRequest request, CancellationToken cancellationToken)
     {
+        await EnterAsync(nameof(CommitUploadsAsync), cancellationToken);
+        if (request.UploadSessionIds.Count > DriveLimits.BatchCommitMax)
+        {
+            throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
+        }
+
+        using var scope = new BatchScope();
         var items = new List<BatchCommitItem>();
         foreach (var id in request.UploadSessionIds)
         {
@@ -1078,17 +1170,22 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
 
         return server.WithMount(mountId, m =>
         {
+            // The real API refuses the whole pack when any chunk is not listed, at that exact size, by an open
+            // upload of this device in this mount; nothing from a refused pack is kept.
+            var listed = m.Sessions.Values
+                .Where(s => s.Device == Device && s.State == UploadState.Open)
+                .SelectMany(s => s.Request.Chunks)
+                .Select(c => (c.Hash, c.Size))
+                .ToHashSet();
+            if (entries.Any(e => !listed.Contains((e.Hash, e.Payload.Length))))
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.InvalidRequest, "A chunk is not listed by an open upload of this device.");
+            }
+
             var stored = new List<ContentHash>();
             var present = new List<ContentHash>();
             foreach (var entry in entries)
             {
-                var listed = m.Sessions.Values.Any(s =>
-                    s.Device == Device && s.State == UploadState.Open && s.Request.Chunks.Any(c => c.Hash == entry.Hash));
-                if (!listed)
-                {
-                    throw FakeDriveServer.Problem(ErrorCodes.InvalidRequest, "No open upload of this device lists a chunk.");
-                }
-
                 if (m.Chunks.ContainsKey(entry.Hash))
                 {
                     present.Add(entry.Hash);

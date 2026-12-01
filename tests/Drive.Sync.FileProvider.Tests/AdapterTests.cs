@@ -105,7 +105,7 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         mount.Server.Hook = async (device, call, ct) =>
         {
-            if (device == mount.Other.Id && call == "UploadChunksAsync")
+            if (device == mount.Other.Id && call == "UploadMountChunksAsync")
             {
                 await gate.Task.WaitAsync(ct);
             }
