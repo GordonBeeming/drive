@@ -1,0 +1,18 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Drive.Api.Migrator/Drive.Api.Migrator.csproj" />
+    <Project Path="src/Drive.Api/Drive.Api.csproj" />
+    <Project Path="src/Drive.AppHost/Drive.AppHost.csproj" />
+    <Project Path="src/Drive.Cli/Drive.Cli.csproj" />
+    <Project Path="src/Drive.Contracts/Drive.Contracts.csproj" />
+    <Project Path="src/Drive.ServiceDefaults/Drive.ServiceDefaults.csproj" />
+    <Project Path="src/Drive.Sync.FileProvider/Drive.Sync.FileProvider.csproj" />
+    <Project Path="src/Drive.Sync.Folder/Drive.Sync.Folder.csproj" />
+    <Project Path="src/Drive.Sync/Drive.Sync.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Drive.Api.Tests/Drive.Api.Tests.csproj" />
+    <Project Path="tests/Drive.EndToEnd.Tests/Drive.EndToEnd.Tests.csproj" />
+    <Project Path="tests/Drive.Sync.Tests/Drive.Sync.Tests.csproj" />
+  </Folder>
+</Solution>

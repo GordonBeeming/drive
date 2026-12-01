@@ -1,0 +1,94 @@
+# Architecture
+
+`drive` keeps a large folder tree in Azure Blob Storage and only the hot part on disk. Files are
+placeholders until something opens them; opening one pulls its whole project down; new and changed
+files upload on their own.
+
+## Components
+
+```
+ Mac                                             Azure (one VNet, nothing public)
+ ┌────────────────────────────┐                 ┌──────────────────────────────────────┐
+ │ Finder / any app           │                 │ Container Apps (internal)            │
+ │   │ open, save             │                 │   cloudflared ──► api  (+ migrate job)│
+ │ Drive.app                  │   Cloudflare    │ Azure SQL        (private endpoint)  │
+ │  └ File Provider extension │◄── Tunnel ─────►│ Blob Storage     (private endpoint)  │
+ │   │ unix socket            │   HTTPS + JWT   │ Key Vault        (private endpoint)  │
+ │ drive service (.NET, AOT)  │                 └──────────────────────────────────────┘
+ │ drive (CLI)                │
+ └────────────────────────────┘
+```
+
+| Project | Role |
+| --- | --- |
+| `Drive.Contracts` | Every DTO, error code, route and limit of the `/v1` API, the chunk pack wire format, the typed client interface `IDriveApi`, and the JSON source-generation context. Shared by the API, the CLI and the daemon. Trim and AOT compatible. |
+| `Drive.Api` | ASP.NET Core API: Identity and JWT, EF Core on Azure SQL, Blob Storage. |
+| `Drive.Api.Migrator` | Applies EF migrations; shipped as the Container Apps job that runs before the API rolls. |
+| `Drive.Sync` | The sync engine: state store (SQLite), change feed consumer, leases, transfers, rules. |
+| `Drive.Sync.Folder` | Plain-folder adapter (stub files and a file watcher) for tests, Aspire and headless use. |
+| `Drive.Sync.FileProvider` | Socket server the macOS File Provider extension talks to. |
+| `Drive.Cli` | The `drive` binary, published with Native AOT. It is the CLI and, through `drive service run`, the daemon. |
+| `Drive.AppHost`, `Drive.ServiceDefaults` | Local orchestration with Aspire: SQL Server, Azurite, the API, the migrator and two daemons. |
+
+All sync logic lives in the .NET daemon so Windows and Linux adapters are later additions, not
+rewrites. The Swift extension only translates File Provider callbacks into requests on a Unix socket.
+
+## Vocabulary
+
+These words mean one thing each, in code, docs and the API.
+
+- **mount**: a named tree of nodes that can be shared with other users. A new mount is visible to its creator only.
+- **node**: a file or a folder in a mount. Its id is minted by the client that creates it.
+- **version**: one committed content state of a file node, numbered 1, 2, 3 and so on. It is an ordered list of chunks.
+- **chunk**: a piece of a file, 256 KB to 4 MB, named by its SHA-256 and stored once per mount.
+- **lease**: the right of one device to write a file. Everyone else holds a placeholder.
+- **intent**: a device's declaration that it is about to upload a change, made against a base version.
+- **device**: one registered machine acting for a user. Tokens carry the user and the device.
+- **rule**: client-side pull scope: root markers, ignore globs and a cold-after age. The server never sees rules.
+
+## The `/v1` API
+
+Routes live in `Drive.Contracts/Routes.cs`. Every route except login and refresh needs a JWT. Errors are
+RFC 9457 problem details with a stable `code` (`Drive.Contracts/Errors/ErrorCodes.cs`). A mount or node the
+caller cannot see is `404`, never `403`. Clients send `Drive-Client-Version`; the API answers `426
+client_too_old` below its minimum.
+
+Limits (`DriveLimits`): pages of 500, chunks 256 KB minimum, 1 MB average, 4 MB maximum, requests at most
+8 MB, at most 100,000 chunks per version, at most 1,000 nodes per batch lease, long-poll 25 seconds. A breach
+is `400 limit_exceeded`.
+
+## Leases
+
+- A file is materialised and writable only on the device holding its lease.
+- Opening a cold file requests the lease. If it is free, or held by a device with no declared intent, it is granted, and the previous holder receives a `LeaseRevoked` change on its feed and evicts its copy.
+- Before uploading, the holder declares an intent with its base version. From then until the upload commits or the intent expires, other devices asking for the lease get `409 pending_upload` and their placeholder stays cold.
+- An intent expires after 24 hours without upload progress. An owner can also unlock the file.
+- A device that edited without the lease keeps its copy beside the file as `<name> (conflict <device> <date>)` and uploads it as a new file. The only copy of an edit is never destroyed.
+- A lease is never trusted from local state: a write always asks the server first.
+
+## Delta sync
+
+- The daemon splits each file into content-defined chunks (FastCDC, 256 KB / 1 MB / 4 MB), so an insert near the start moves one or two boundaries instead of all of them. Files under the minimum are one chunk.
+- **Upload.** `POST /nodes/{id}/intent` carries the file hash and chunk list. The server answers with the chunks it lacks for that mount. The daemon sends only those with `PUT /uploads/{id}/chunks`, packed together up to 8 MB a request (see the chunk pack format in `ChunkPack.cs`). `POST /uploads/{id}/commit` verifies every chunk, then writes the version, its chunk list and the change in one transaction. It is safe to repeat.
+- **Download.** `GET /versions/{id}/chunks` returns the chunk list; the daemon fetches chunks by hash, verifies each, reuses any it can copy from a version still on disk, and assembles the file.
+- Chunks are deduplicated per mount, not across mounts, so membership checks stay simple.
+
+## Change feed
+
+Each device keeps a cursor per mount and long-polls `GET /mounts/{id}/changes?since={seq}`. Tree changes and
+lease revocations both arrive this way. To start, read the mount (`headSeq`), list the tree, then follow the
+feed from `headSeq`; every change is safe to apply twice. A cursor older than the pruned range gets `410
+cursor_too_old`: list the tree again and restart from the new `headSeq`.
+
+## Pull scope
+
+A rule belongs to a mount attachment. Opening a cold file walks up to the nearest root marker and queues that
+tree for download with batch lease requests. Files not opened within the cold-after age (default 30 days) and
+fully uploaded go back to placeholders.
+
+## Local development
+
+`aspire run` from the repository root starts SQL Server and Azurite (both persistent containers), runs the
+migrator, starts the API, then starts two daemons named `device-a` and `device-b`, each with its own state
+directory and sync folder under the git-ignored `.dev/` folder. Ports and environment variable names are in
+`src/Drive.AppHost/AppHost.cs` and `src/Drive.Contracts/DriveEnvironment.cs`.
