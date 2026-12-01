@@ -13,6 +13,7 @@ const string DevAdminEmail = "admin@drive.local";
 const string DevAdminPassword = "DevAdmin123!";
 
 // Device state lives under the repo's git-ignored .dev folder, one subtree per device.
+var srcRoot = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, ".."));
 var devRoot = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "..", "..", ".dev"));
 
 var sqlPassword = builder.AddParameter("sql-password", secret: true, value: "DevPass123!");
@@ -29,13 +30,13 @@ var blobs = builder.AddAzureStorage("storage")
         .WithBlobPort(AzuriteBlobPort))
     .AddBlobs("blobs");
 
-var migrator = builder.AddProject<Projects.Drive_Api_Migrator>("migrator")
+var migrator = builder.AddDotnetProject("migrator", Path.Combine(srcRoot, "Drive.Api.Migrator", "Drive.Api.Migrator.csproj"))
     .WithReference(database)
     .WaitFor(database)
     .WithEnvironment(DriveEnvironment.BootstrapAdminEmail, DevAdminEmail)
     .WithEnvironment(DriveEnvironment.BootstrapAdminPassword, DevAdminPassword);
 
-var api = builder.AddProject<Projects.Drive_Api>("api")
+var api = builder.AddDotnetProject("api", Path.Combine(srcRoot, "Drive.Api", "Drive.Api.csproj"))
     .WithReference(database)
     .WithReference(blobs)
     .WaitFor(database)
@@ -52,7 +53,7 @@ foreach (var device in new[] { "device-a", "device-b" })
     Directory.CreateDirectory(stateDirectory);
     Directory.CreateDirectory(syncFolder);
 
-    builder.AddProject<Projects.Drive_Cli>(device)
+    builder.AddDotnetProject(device, Path.Combine(srcRoot, "Drive.Cli", "Drive.Cli.csproj"))
         .WithReference(api)
         .WaitFor(api)
         .WithArgs("service", "run")

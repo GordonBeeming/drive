@@ -19,7 +19,7 @@ sync engine and macOS integration are being built on top of them. See [docs/arch
 
 ## Run it locally
 
-You need the .NET 10 SDK, the [Aspire CLI](https://aspire.dev) and Docker.
+You need the .NET 11 SDK, the [Aspire CLI](https://aspire.dev) and Docker.
 
 ```sh
 dotnet build Drive.slnx
@@ -35,5 +35,5 @@ folder under `.dev/`. The API answers `GET /health`.
 
 ```sh
 dotnet publish src/Drive.Cli -c Release -r osx-arm64
-./src/Drive.Cli/bin/Release/net10.0/osx-arm64/publish/drive --version
+./src/Drive.Cli/bin/Release/net11.0/osx-arm64/publish/drive --version
 ```

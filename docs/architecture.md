@@ -1,6 +1,6 @@
 # Architecture
 
-`drive` keeps a large folder tree in Azure Blob Storage and only the hot part on disk. Files are
+`drive` is a .NET 11 solution. It keeps a large folder tree in Azure Blob Storage and only the hot part on disk. Files are
 placeholders until something opens them; opening one pulls its whole project down; new and changed
 files upload on their own.
 
