@@ -1,0 +1,106 @@
+using Drive.Contracts;
+using Drive.EndToEnd.Tests.Harness;
+using Xunit.Abstractions;
+
+namespace Drive.EndToEnd.Tests;
+
+/// <summary>What crosses the wire: only the chunks that changed, and few requests for many small files.</summary>
+[Collection(E2ECollection.Name)]
+[Trait("Category", "Slow")]
+public sealed class DeltaAndBatchTests(E2EHost host, ITestOutputHelper output)
+{
+    private const int Mib = 1024 * 1024;
+
+    [Fact]
+    public async Task Changing_a_few_bytes_of_a_100_MB_file_uploads_a_small_fraction_and_an_identical_file_uploads_nothing()
+    {
+        await using var s = await Scenario.StartAsync(host);
+        var content = Machine.Random(100 * Mib);
+
+        s.A.Write("big.bin", content);
+        await Waiting.UntilAsync(async () => await s.VersionOfAsync("big.bin") == 1, "version 1 on the server", 240, s.A.Context);
+        var first = s.A.Handler.Bytes(r => r.IsChunkUpload);
+        output.WriteLine($"first upload sent {first:N0} bytes in {s.A.Handler.Count(r => r.IsChunkUpload)} requests");
+        Assert.InRange(first, 100L * Mib, 101L * Mib);
+
+        // Sixteen bytes in the middle change. Content-defined chunking confines that to the chunk(s) around it.
+        for (var i = 0; i < 16; i++)
+        {
+            content[50 * Mib + i] ^= 0xFF;
+        }
+
+        s.A.Write("big.bin", content);
+        await Waiting.UntilAsync(async () => await s.VersionOfAsync("big.bin") == 2, "version 2 on the server", 240, s.A.Context);
+        var delta = s.A.Handler.Bytes(r => r.IsChunkUpload) - first;
+        output.WriteLine($"second upload sent {delta:N0} bytes");
+
+        // A chunk is at most 4 MiB, so an edit that straddles a boundary costs two: well under 10% of the file.
+        Assert.InRange(delta, 1, 10 * Mib);
+
+        var before = s.A.Handler.Count(r => r.IsChunkUpload);
+        var bytesBefore = s.A.Handler.Bytes(r => r.IsChunkUpload);
+        s.A.Write("copy.bin", content);
+        await Waiting.UntilAsync(async () => await s.VersionOfAsync("copy.bin") == 1, "the copy on the server", 240, s.A.Context);
+
+        Assert.Equal(before, s.A.Handler.Count(r => r.IsChunkUpload));
+        Assert.Equal(bytesBefore, s.A.Handler.Bytes(r => r.IsChunkUpload));
+        Assert.Equal(await s.ServerContentAsync("big.bin"), await s.ServerContentAsync("copy.bin"));
+    }
+
+    private const int Files = 2000;
+
+    private async Task<(Scenario Scenario, int Leases, int Intents, int ChunkPuts, int Commits, int Total)> CreateManyAsync()
+    {
+        var s = await Scenario.StartAsync(host, tweak: o => o.TransferConcurrency = 16);
+        for (var i = 0; i < Files; i++)
+        {
+            s.A.Write($"small/d{i % 20}/f{i}.txt", Machine.Random(1024));
+        }
+
+        var mount = s.Mount.Id.Value;
+        int OnServer() => host.Api.WithDb(db => db.Nodes.Count(n => n.MountId == mount && n.Kind == Drive.Contracts.Nodes.NodeKind.File && n.CurrentVersionNumber == 1));
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await Waiting.UntilAsync(() => OnServer() == Files, "all files on the server", 300, () => $"{OnServer()} of {Files} committed. {s.A.Context()}");
+        output.WriteLine($"on the server after {clock.Elapsed.TotalSeconds:0}s");
+        await Waiting.UntilAsync(
+            () => s.B.Status().FileStates.GetValueOrDefault("placeholder") == Files,
+            "2000 placeholders on b",
+            300,
+            () => s.B.Context() + " " + string.Join(", ", s.B.Status().FileStates.ToArray()));
+        output.WriteLine($"placeholders on b after {clock.Elapsed.TotalSeconds:0}s");
+
+        var h = s.A.Handler;
+        var counts = (s, h.Count(r => r.IsLease), h.Count(r => r.IsIntent), h.Count(r => r.IsChunkUpload), h.Count(r => r.IsCommit), h.Count(r => !r.IsFeed));
+        output.WriteLine($"{Files} files: {counts.Item2} lease calls, {counts.Item3} intents, {counts.Item4} chunk uploads, {counts.Item5} commits, {counts.Item6} non-feed requests");
+        return counts;
+    }
+
+    [Fact]
+    public async Task Two_thousand_small_files_arrive_as_placeholders_in_a_bounded_number_of_requests()
+    {
+        var (s, leases, intents, chunkPuts, commits, total) = await CreateManyAsync();
+        await using var scenario = s;
+
+        // Each file is its own upload session, so intent, chunks and commit are one request each at minimum;
+        // this guards against the count growing past a few requests per file.
+        Assert.Equal(Files, intents);
+        Assert.Equal(Files, commits);
+        Assert.True(chunkPuts <= Files, $"{chunkPuts} chunk uploads for {Files} files");
+        Assert.True(total <= Files * 6, $"{total} requests for {Files} files (about {total / (double)Files:0.0} each)");
+        Assert.True(leases <= Files * 2, $"{leases} lease calls for {Files} files");
+        Assert.Equal(Files, s.B.Status().FileStates.GetValueOrDefault("placeholder"));
+        Assert.Equal(0, s.B.Handler.Count(r => r.IsChunkDownload));
+    }
+
+    [KnownBugFact("Drive.Sync / contract: uploads take a lease, an intent, a chunk pack and a commit per file (about 5 requests each, 2002 lease calls for 2000 files); the pack format cannot carry chunks of several sessions, so small files are never batched.")]
+    [Trait("Category", "Slow")]
+    public async Task Two_thousand_small_files_upload_in_far_fewer_requests_than_files()
+    {
+        var (s, leases, _, chunkPuts, _, total) = await CreateManyAsync();
+        await using var scenario = s;
+
+        Assert.True(leases <= Files / 10, $"{leases} lease calls for {Files} files");
+        Assert.True(chunkPuts <= Files / 10, $"{chunkPuts} chunk uploads for {Files} files");
+        Assert.True(total <= Files / 2, $"{total} requests for {Files} files");
+    }
+}

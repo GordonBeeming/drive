@@ -22,19 +22,22 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
     public const string PreviousKey = "previous-signing-key-for-tests-0123456789abcdef";
 
     private readonly Dictionary<string, string?> _settings;
+    private readonly bool _systemClock;
 
     public ApiFactory()
         : this(null)
     {
     }
 
-    internal ApiFactory(Dictionary<string, string?>? overrides)
+    internal ApiFactory(Dictionary<string, string?>? overrides, bool systemClock = false)
     {
+        _systemClock = systemClock;
         _settings = new Dictionary<string, string?>
         {
             ["Drive:Auth:SigningKey"] = CurrentKey,
             ["Drive:Auth:PreviousSigningKey"] = PreviousKey,
             ["Logging:LogLevel:Microsoft.AspNetCore.Authentication"] = "Information",
+            ["Logging:LogLevel:Drive.Api.Infrastructure.RequestScopeMiddleware"] = "Warning",
             ["Drive:RateLimit:PermitPerMinute"] = "100000",
             ["Drive:RateLimit:AnonymousPermitPerMinute"] = "100000",
             ["Drive:LongPollSeconds"] = "3",
@@ -49,6 +52,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
     }
 
     public FakeTimeProvider Clock { get; } = new(DateTimeOffset.UtcNow);
+
+    /// <summary>The clock the API and the ops console actually use: the fake one, or real time for end-to-end runs.</summary>
+    public TimeProvider EffectiveClock => _systemClock ? TimeProvider.System : Clock;
 
     public string DatabaseName { get; } = "drive_" + Guid.NewGuid().ToString("N");
 
@@ -95,7 +101,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
     {
         var builder = OpsHost.CreateBuilder([]);
         builder.Configuration.AddInMemoryCollection(_settings);
-        builder.Services.AddSingleton<TimeProvider>(Clock);
+        builder.Services.AddSingleton(EffectiveClock);
         if (sweep is not null)
         {
             builder.Services.Configure(sweep);
@@ -152,7 +158,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<TimeProvider>();
-            services.AddSingleton<TimeProvider>(Clock);
+            services.AddSingleton(EffectiveClock);
         });
     }
 }
