@@ -1,0 +1,478 @@
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Drive.Api.Data;
+using Drive.Api.Infrastructure;
+using Drive.Api.Storage;
+using Drive.Contracts;
+using Drive.Contracts.Errors;
+using Drive.Contracts.Mounts;
+using Drive.Contracts.Nodes;
+using Drive.Contracts.Sync;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+
+namespace Drive.Api.Endpoints;
+
+public static class UploadEndpoints
+{
+    /// <summary>
+    /// A chunk list of the maximum length is about 9.5 MB of JSON, more than the general request cap,
+    /// so the intent route gets its own bound. Chunk bodies keep the 8 MB cap Cloudflare needs.
+    /// </summary>
+    public const int IntentMaxBytes = 16 * 1024 * 1024;
+
+    private static readonly string EmptyFileHash = Convert.ToHexStringLower(SHA256.HashData([]));
+
+    public static void MapUploads(this IEndpointRouteBuilder app)
+    {
+        app.MapPost(Routes.NodeIntentTemplate, DeclareIntentAsync).WithMetadata(new RequestSizeLimitAttribute(IntentMaxBytes));
+        app.MapGet(Routes.UploadTemplate, GetAsync);
+        app.MapPut(Routes.UploadChunksTemplate, UploadChunksAsync).WithMetadata(new RequestSizeLimitAttribute(DriveLimits.RequestMaxBytes));
+        app.MapPost(Routes.UploadCommitTemplate, CommitAsync);
+        app.MapDelete(Routes.UploadTemplate, AbortAsync);
+    }
+
+    private static async Task<IResult> DeclareIntentAsync(
+        NodeId nodeId,
+        DeclareIntentRequest request,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        var (visible, _) = await access.RequireNodeAsync(caller, nodeId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+        var device = caller.Device;
+        var chunks = ValidateIntent(request);
+
+        var response = await work.RunAsync(visible.MountId, async txn =>
+        {
+            var node = await txn.Db.Nodes
+                .SingleOrDefaultAsync(n => n.Id == nodeId.Value && n.MountId == txn.MountId && n.DeletedAt == null, ct)
+                .ConfigureAwait(false)
+                ?? throw ApiException.NotFound();
+            if (node.Kind != NodeKind.File)
+            {
+                throw ApiException.Invalid("Only files can be uploaded to.");
+            }
+
+            var existing = await txn.Db.UploadSessions.SingleOrDefaultAsync(s => s.Id == request.UploadSessionId.Value, ct).ConfigureAwait(false);
+            if (existing is not null)
+            {
+                return await ReplayAsync(txn, existing, request, device, chunks.Count, ct).ConfigureAwait(false);
+            }
+
+            var lease = await txn.Db.Leases.AsTracking().SingleOrDefaultAsync(l => l.NodeId == node.Id, ct).ConfigureAwait(false);
+            if (lease is null || lease.DeviceId != device || lease.ExpiresAt <= txn.Now)
+            {
+                throw new ApiException(ErrorCodes.LeaseNotHeld, "This device does not hold the lease.");
+            }
+
+            if (node.CurrentVersionNumber != request.BaseVersion)
+            {
+                throw new ApiException(ErrorCodes.VersionConflict, "The file changed since its base version.");
+            }
+
+            // A new intent from the holder replaces any earlier one it never finished.
+            await txn.Db.UploadSessions
+                .Where(s => s.NodeId == node.Id && s.State == UploadState.Open)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, UploadState.Aborted), ct)
+                .ConfigureAwait(false);
+
+            var expires = txn.Now.AddHours(DriveLimits.IntentExpiryHours);
+            var session = new UploadSession
+            {
+                Id = request.UploadSessionId.Value,
+                NodeId = node.Id,
+                MountId = txn.MountId,
+                DeviceId = device,
+                BaseVersion = request.BaseVersion,
+                Sha256 = request.Hash.Hex,
+                Size = request.Size,
+                State = UploadState.Open,
+                CreatedAt = txn.Now,
+                ExpiresAt = expires,
+            };
+            txn.Db.UploadSessions.Add(session);
+            await txn.Db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+            if (chunks.Count > 0)
+            {
+                var json = JsonSerializer.Serialize(chunks.Select((c, i) => new { o = i, h = c.Hash.Hex, s = c.Size }));
+                await txn.Db.Database.ExecuteSqlAsync($"""
+                    INSERT INTO UploadSessionChunks (SessionId, Ordinal, Sha256, Size)
+                    SELECT {session.Id}, j.Ordinal, j.Sha256, j.Size
+                    FROM OPENJSON({json}) WITH (Ordinal int '$.o', Sha256 char(64) '$.h', Size int '$.s') AS j
+                    """, ct).ConfigureAwait(false);
+            }
+
+            lease.State = LeaseState.Declared;
+            lease.UploadSessionId = session.Id;
+            lease.ExpiresAt = expires;
+
+            var missing = await MissingAsync(txn.Db, session.Id, txn.MountId, ct).ConfigureAwait(false);
+            return new DeclareIntentResponse(UploadSessionId.From(session.Id), expires, missing);
+        }, ct).ConfigureAwait(false);
+
+        return TypedResults.Ok(response);
+    }
+
+    /// <summary>Repeating an intent returns the session it created; the same id with other values is a conflict.</summary>
+    private static async Task<DeclareIntentResponse> ReplayAsync(
+        MountTxn txn,
+        UploadSession existing,
+        DeclareIntentRequest request,
+        Guid device,
+        int chunkCount,
+        CancellationToken ct)
+    {
+        var storedCount = await txn.Db.UploadSessionChunks.CountAsync(c => c.SessionId == existing.Id, ct).ConfigureAwait(false);
+        var same = existing.NodeId != Guid.Empty
+            && existing.MountId == txn.MountId
+            && existing.DeviceId == device
+            && existing.Sha256 == request.Hash.Hex
+            && existing.Size == request.Size
+            && existing.BaseVersion == request.BaseVersion
+            && storedCount == chunkCount;
+        if (!same)
+        {
+            throw new ApiException(ErrorCodes.AlreadyExists, "An upload with this id already exists.");
+        }
+
+        var id = UploadSessionId.From(existing.Id);
+        switch (existing.State)
+        {
+            case UploadState.Open when existing.ExpiresAt > txn.Now:
+                return new DeclareIntentResponse(
+                    id,
+                    existing.ExpiresAt,
+                    await MissingAsync(txn.Db, existing.Id, txn.MountId, ct).ConfigureAwait(false));
+            case UploadState.Committed:
+                return new DeclareIntentResponse(id, existing.ExpiresAt, []);
+            default:
+                throw new ApiException(ErrorCodes.UploadExpired, "The upload session is no longer open.");
+        }
+    }
+
+    private static IReadOnlyList<ChunkRef> ValidateIntent(DeclareIntentRequest request)
+    {
+        var chunks = request.Chunks ?? throw ApiException.Invalid("Chunks is required.");
+        if (chunks.Count > DriveLimits.ChunkListMax)
+        {
+            throw ApiException.TooMany("The chunk list is too long.", DriveLimits.ChunkListMax);
+        }
+
+        if (request.Size < 0 || !request.Hash.HasValue)
+        {
+            throw ApiException.Invalid("The size and hash are required.");
+        }
+
+        long total = 0;
+        var sizes = new Dictionary<ContentHash, int>();
+        foreach (var chunk in chunks)
+        {
+            if (!chunk.Hash.HasValue || chunk.Size < 1)
+            {
+                throw ApiException.Invalid("Every chunk needs a hash and a positive size.");
+            }
+
+            if (chunk.Size > DriveLimits.ChunkMaxBytes)
+            {
+                throw ApiException.TooMany("A chunk is larger than the chunk limit.", DriveLimits.ChunkMaxBytes);
+            }
+
+            if (!sizes.TryAdd(chunk.Hash, chunk.Size) && sizes[chunk.Hash] != chunk.Size)
+            {
+                throw ApiException.Invalid("A chunk appears with two different sizes.");
+            }
+
+            total += chunk.Size;
+        }
+
+        if (total != request.Size)
+        {
+            throw ApiException.Invalid("The chunk sizes do not add up to the file size.");
+        }
+
+        if (request.Size == 0 && request.Hash.Hex != EmptyFileHash)
+        {
+            throw ApiException.Invalid("The hash is not the hash of an empty file.");
+        }
+
+        return chunks;
+    }
+
+    private static async Task<IResult> GetAsync(
+        UploadSessionId uploadSessionId,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        DriveDbContext db,
+        TimeProvider clock,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        var (session, _) = await access.RequireUploadAsync(caller, uploadSessionId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+
+        var state = EffectiveState(session, clock.GetUtcNow());
+        var missing = state == UploadState.Open
+            ? await MissingAsync(db, session.Id, session.MountId, ct).ConfigureAwait(false)
+            : [];
+        var committed = session.CommittedVersionId is { } vid
+            ? await db.FileVersions.SingleOrDefaultAsync(v => v.Id == vid, ct).ConfigureAwait(false)
+            : null;
+
+        return TypedResults.Ok(new UploadStatus(
+            uploadSessionId,
+            NodeId.From(session.NodeId),
+            state,
+            session.ExpiresAt,
+            missing,
+            committed?.ToInfo()));
+    }
+
+    private static async Task<IResult> UploadChunksAsync(
+        UploadSessionId uploadSessionId,
+        HttpRequest http,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        DriveDbContext db,
+        IChunkStore store,
+        TimeProvider clock,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        var (session, _) = await access.RequireUploadAsync(caller, uploadSessionId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+
+        var now = clock.GetUtcNow();
+        if (EffectiveState(session, now) != UploadState.Open)
+        {
+            throw new ApiException(ErrorCodes.UploadExpired, "The upload session is no longer open.");
+        }
+
+        if (http.ContentLength > DriveLimits.RequestMaxBytes)
+        {
+            throw ApiException.TooMany("The request body is larger than the request limit.", DriveLimits.RequestMaxBytes);
+        }
+
+        if (http.ContentType is null || !http.ContentType.StartsWith(DriveMediaTypes.ChunkPack, StringComparison.OrdinalIgnoreCase))
+        {
+            throw ApiException.Invalid("The body must be a chunk pack.");
+        }
+
+        // The whole pack is read and checked before anything is stored, so a bad pack leaves no trace.
+        var entries = new List<ChunkPackEntry>();
+        await foreach (var entry in ChunkPackReader.ReadAsync(new LimitedStream(http.Body, DriveLimits.RequestMaxBytes), ct).ConfigureAwait(false))
+        {
+            entries.Add(entry);
+        }
+
+        var hashes = entries.Select(e => e.Hash.Hex).ToList();
+        var listed = await db.UploadSessionChunks
+            .Where(c => c.SessionId == session.Id && hashes.Contains(c.Sha256))
+            .Select(c => new { c.Sha256, c.Size })
+            .Distinct()
+            .ToDictionaryAsync(c => c.Sha256, c => c.Size, ct)
+            .ConfigureAwait(false);
+
+        foreach (var entry in entries)
+        {
+            if (!listed.TryGetValue(entry.Hash.Hex, out var size) || size != entry.Payload.Length)
+            {
+                throw ApiException.Invalid("The pack carries a chunk this upload did not list.");
+            }
+        }
+
+        var present = (await db.Chunks
+            .Where(c => c.MountId == session.MountId && hashes.Contains(c.Sha256))
+            .Select(c => c.Sha256)
+            .ToListAsync(ct)
+            .ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
+
+        var stored = new List<ContentHash>();
+        var already = new List<ContentHash>();
+        foreach (var entry in entries)
+        {
+            if (present.Contains(entry.Hash.Hex))
+            {
+                already.Add(entry.Hash);
+                continue;
+            }
+
+            await store.PutAsync(session.MountId, entry.Hash, entry.Payload, ct).ConfigureAwait(false);
+            var inserted = await db.Database.ExecuteSqlAsync($"""
+                INSERT INTO Chunks (MountId, Sha256, Size, CreatedAt)
+                SELECT {session.MountId}, {entry.Hash.Hex}, {entry.Payload.Length}, {now}
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM Chunks WITH (UPDLOCK, HOLDLOCK) WHERE MountId = {session.MountId} AND Sha256 = {entry.Hash.Hex})
+                """, ct).ConfigureAwait(false);
+            (inserted == 1 ? stored : already).Add(entry.Hash);
+        }
+
+        // Progress keeps the intent, and the lease it holds, alive.
+        var expires = now.AddHours(DriveLimits.IntentExpiryHours);
+        await db.UploadSessions
+            .Where(s => s.Id == session.Id && s.State == UploadState.Open)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.ExpiresAt, expires), ct)
+            .ConfigureAwait(false);
+        await db.Leases
+            .Where(l => l.UploadSessionId == session.Id)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.ExpiresAt, expires), ct)
+            .ConfigureAwait(false);
+
+        var missing = await MissingAsync(db, session.Id, session.MountId, ct).ConfigureAwait(false);
+        return TypedResults.Ok(new ChunkUploadResponse(stored, already, missing));
+    }
+
+    private static async Task<IResult> CommitAsync(
+        UploadSessionId uploadSessionId,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        IOptions<DriveOptions> options,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        var (visible, _) = await access.RequireUploadAsync(caller, uploadSessionId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+
+        // Chunk hashes were verified when each chunk arrived, so the commit does not read content back:
+        // doing that for a multi-GB file on every small edit would undo what delta sync saves.
+        var result = await work.RunAsync(visible.MountId, async txn =>
+        {
+            var session = await txn.Db.UploadSessions.AsTracking()
+                .SingleOrDefaultAsync(s => s.Id == uploadSessionId.Value, ct)
+                .ConfigureAwait(false)
+                ?? throw ApiException.NotFound();
+
+            if (session.State == UploadState.Committed)
+            {
+                var done = await txn.Db.FileVersions.SingleOrDefaultAsync(v => v.Id == session.CommittedVersionId, ct).ConfigureAwait(false);
+                var doneNode = await txn.Db.Nodes.SingleOrDefaultAsync(n => n.Id == session.NodeId, ct).ConfigureAwait(false);
+                return done is null || doneNode is null
+                    ? throw new ApiException(ErrorCodes.UploadExpired, "The upload session is no longer open.")
+                    : new CommitUploadResponse(doneNode.ToInfo(done), done.ToInfo());
+            }
+
+            if (session.State != UploadState.Open || session.ExpiresAt <= txn.Now)
+            {
+                throw new ApiException(ErrorCodes.UploadExpired, "The upload session is no longer open.");
+            }
+
+            var node = await txn.Db.Nodes.AsTracking()
+                .SingleOrDefaultAsync(n => n.Id == session.NodeId && n.DeletedAt == null, ct)
+                .ConfigureAwait(false)
+                ?? throw ApiException.NotFound();
+            var lease = await txn.Db.Leases.AsTracking().SingleOrDefaultAsync(l => l.NodeId == node.Id, ct).ConfigureAwait(false);
+            if (lease is null || lease.DeviceId != session.DeviceId || lease.UploadSessionId != session.Id)
+            {
+                throw new ApiException(ErrorCodes.LeaseNotHeld, "This device does not hold the lease.");
+            }
+
+            if (node.CurrentVersionNumber != session.BaseVersion)
+            {
+                throw new ApiException(ErrorCodes.VersionConflict, "The file changed since its base version.");
+            }
+
+            var missing = await MissingAsync(txn.Db, session.Id, txn.MountId, ct).ConfigureAwait(false);
+            if (missing.Count > 0)
+            {
+                throw new ApiException(ErrorCodes.ChunksMissing, "Some chunks have not been uploaded.") { MissingChunks = missing };
+            }
+
+            var version = new FileVersion
+            {
+                Id = Guid.CreateVersion7(),
+                NodeId = node.Id,
+                MountId = txn.MountId,
+                Number = session.BaseVersion + 1,
+                Sha256 = session.Sha256,
+                Size = session.Size,
+                DeviceId = session.DeviceId,
+                CreatedAt = txn.Now,
+            };
+            txn.Db.FileVersions.Add(version);
+            await txn.Db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+            await txn.Db.Database.ExecuteSqlAsync($"""
+                INSERT INTO VersionChunks (VersionId, Ordinal, ChunkId)
+                SELECT {version.Id}, usc.Ordinal, c.Id
+                FROM UploadSessionChunks usc
+                JOIN Chunks c ON c.MountId = {txn.MountId} AND c.Sha256 = usc.Sha256
+                WHERE usc.SessionId = {session.Id}
+                """, ct).ConfigureAwait(false);
+
+            node.CurrentVersionId = version.Id;
+            node.CurrentVersionNumber = version.Number;
+            node.UpdatedAt = txn.Now;
+            session.State = UploadState.Committed;
+            session.CommittedVersionId = version.Id;
+            lease.State = LeaseState.Held;
+            lease.UploadSessionId = null;
+            lease.ExpiresAt = txn.Now.AddHours(options.Value.LeaseHours);
+            txn.Append(new ChangeSpec(ChangeKind.VersionCommitted, session.DeviceId, node.Id, Version: version));
+
+            return new CommitUploadResponse(node.ToInfo(version), version.ToInfo());
+        }, ct).ConfigureAwait(false);
+
+        return TypedResults.Ok(result);
+    }
+
+    private static async Task<IResult> AbortAsync(
+        UploadSessionId uploadSessionId,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        IOptions<DriveOptions> options,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        var (visible, _) = await access.RequireUploadAsync(caller, uploadSessionId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+
+        await work.RunAsync(visible.MountId, async txn =>
+        {
+            var session = await txn.Db.UploadSessions.AsTracking()
+                .SingleOrDefaultAsync(s => s.Id == uploadSessionId.Value, ct)
+                .ConfigureAwait(false);
+            if (session is not { State: UploadState.Open })
+            {
+                return false;
+            }
+
+            session.State = UploadState.Aborted;
+            var lease = await txn.Db.Leases.AsTracking()
+                .SingleOrDefaultAsync(l => l.UploadSessionId == session.Id, ct)
+                .ConfigureAwait(false);
+            if (lease is not null)
+            {
+                lease.State = LeaseState.Held;
+                lease.UploadSessionId = null;
+                lease.ExpiresAt = txn.Now.AddHours(options.Value.LeaseHours);
+            }
+
+            return true;
+        }, ct).ConfigureAwait(false);
+
+        return TypedResults.NoContent();
+    }
+
+    /// <summary>The distinct chunks of a session that the mount has no row for, in file order.</summary>
+    public static async Task<IReadOnlyList<ContentHash>> MissingAsync(
+        DriveDbContext db,
+        Guid sessionId,
+        Guid mountId,
+        CancellationToken ct)
+    {
+        var rows = await db.UploadSessionChunks
+            .Where(c => c.SessionId == sessionId && !db.Chunks.Any(k => k.MountId == mountId && k.Sha256 == c.Sha256))
+            .GroupBy(c => c.Sha256)
+            .Select(g => new { Hash = g.Key, First = g.Min(x => x.Ordinal) })
+            .OrderBy(x => x.First)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        return rows.Select(r => ContentHash.FromHex(r.Hash)).ToList();
+    }
+
+    private static UploadState EffectiveState(UploadSession session, DateTimeOffset now) =>
+        session.State == UploadState.Open && session.ExpiresAt <= now ? UploadState.Expired : session.State;
+}
