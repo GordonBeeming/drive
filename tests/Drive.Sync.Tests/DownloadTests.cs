@@ -154,6 +154,12 @@ public sealed class DownloadTests : IAsyncLifetime
         Assert.Equal(251, _b.Daemon.GetStatus(null, null).Mounts[0].FileStates["hot"]);
         Assert.True(_server.LargestBatchLease > 4, $"largest batch was {_server.LargestBatchLease}");
         Assert.True(_server.BatchLeaseCalls < 50);
+
+        // What a project pull of small files costs today: leases are batched, but each file still needs its chunk
+        // list and its chunk, two requests a file. A batch download route would remove those.
+        Assert.Equal(0, _server.CallCount("RequestLeaseAsync") - 1);
+        Assert.Equal(251, _server.CallCount("GetVersionChunksAsync"));
+        Assert.Equal(251, _server.CallCount("OpenChunkAsync"));
     }
 
     [Fact]

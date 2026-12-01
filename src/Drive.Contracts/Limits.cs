@@ -24,8 +24,12 @@ public static class DriveLimits
     /// <summary>Largest request body the API accepts on any route, and the size of a full chunk pack. 8 MiB.</summary>
     public const int RequestMaxBytes = 8 * Mib;
 
-    /// <summary>Most chunks in one version, about 100 GB at the average chunk size.</summary>
-    public const int ChunkListMax = 100_000;
+    /// <summary>
+    /// Most chunks in one version. A declared manifest is about 100 bytes of JSON per chunk, so this keeps it near
+    /// 5 MB, inside <see cref="RequestMaxBytes"/> with room to spare. That is about 50 GB at the average chunk
+    /// size and 200 GB at the largest.
+    /// </summary>
+    public const int ChunkListMax = 50_000;
 
     /// <summary>Most nodes in one batch lease request.</summary>
     public const int LeaseBatchMax = 1_000;
@@ -37,7 +41,7 @@ public static class DriveLimits
     public const int BatchIntentsMax = 500;
 
     /// <summary>Most chunk entries across all items of one batch of declared uploads.</summary>
-    public const int BatchChunkRefsMax = 100_000;
+    public const int BatchChunkRefsMax = 50_000;
 
     /// <summary>Most sessions committed in one batch.</summary>
     public const int BatchCommitMax = 500;

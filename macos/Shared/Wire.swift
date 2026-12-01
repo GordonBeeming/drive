@@ -61,6 +61,8 @@ public struct WireRequest: Codable, Sendable {
     public var baseContentVersion: String?
     public var baseMetaVersion: String?
     public var mtime: Double?
+    /// On modify: the modification time of the content being delivered, so an older delivery can be told from a newer save.
+    public var contentMtime: Double?
     /// On create: the system may be replaying a create for something the daemon already has
     /// (domain reset, interrupted upload). When set, an existing item with the same parent and
     /// name is returned instead of failing with `exists`.
@@ -81,6 +83,7 @@ public struct WireError: Codable, Sendable, Error {
         case notFound = "not_found"
         case exists
         case pendingUpload = "pending_upload"
+        case versionConflict = "version_conflict"
         case invalid
         case unavailable
         case internalError = "internal"
@@ -125,4 +128,6 @@ public struct WireReply: Codable, Sendable {
 
 public let wireProtocolVersion = 2
 public let wireRootIdentifier = "root"
+/// The parent a list request names to ask for the working set: every item, paged.
+public let wireWorkingSetIdentifier = "working-set"
 public let wireMaxHeaderBytes: UInt32 = 1 << 20

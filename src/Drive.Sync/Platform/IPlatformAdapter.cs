@@ -248,6 +248,12 @@ public interface IDetachableAdapter
     /// discards its own state when it is disposed.
     /// </summary>
     Task DetachAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Paths of files with changes that were never uploaded, found by looking at the platform now. A detach is refused
+    /// while any exist, so this must see what the adapter's own watching has not reported yet.
+    /// </summary>
+    Task<IReadOnlyList<string>> FindUnsyncedAsync(CancellationToken cancellationToken);
 }
 
 /// <summary>

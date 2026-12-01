@@ -71,6 +71,7 @@ builder.Services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationSc
 builder.Services.AddAuthorizationBuilder()
     .AddPolicy(AuthEndpoints.AdminPolicy, policy => policy.RequireRole(Caller.AdminRole));
 builder.Services.AddSingleton<IAuthorizationMiddlewareResultHandler, ProblemAuthorizationHandler>();
+builder.Services.AddSingleton<RefreshThrottle>();
 builder.Services.AddDriveRateLimiting();
 
 var app = builder.Build();

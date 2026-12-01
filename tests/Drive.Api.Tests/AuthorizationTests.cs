@@ -204,7 +204,7 @@ public sealed class AuthorizationTests(ApiFactory factory) : IClassFixture<ApiFa
         }
 
         // Reader: no write works.
-        const int Role = 409;
+        const int Role = 403;
         var hash = ContentHash.Compute([1]);
         await reader.Client.ExpectAsync(HttpMethod.Post, Routes.MountNodes(mount.Id), Role, ErrorCodes.InsufficientRole, new CreateNodeRequest(NodeId.New(), mount.RootNodeId, "x", NodeKind.File));
         await reader.Client.ExpectAsync(HttpMethod.Patch, Routes.Node(file.Id), Role, ErrorCodes.InsufficientRole, new UpdateNodeRequest("x", null));

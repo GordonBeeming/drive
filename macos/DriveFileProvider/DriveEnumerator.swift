@@ -24,18 +24,14 @@ final class DriveEnumerator: NSObject, NSFileProviderEnumerator {
     private var isWorkingSet: Bool { container == .workingSet }
 
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
-        if isWorkingSet {
-            // Nothing is pre-populated into the working set; changes arrive via enumerateChanges.
-            observer.finishEnumerating(upTo: nil)
-            return
-        }
         let container = container
+        let workingSet = isWorkingSet
         let pageSize = pageSize
         let domain = domain
         Self.queue.async {
             do {
                 var request = DaemonClient.makeRequest(.list)
-                request.parent = DriveItem.wireID(for: container)
+                request.parent = workingSet ? wireWorkingSetIdentifier : DriveItem.wireID(for: container)
                 request.limit = pageSize
                 // The two sentinel initial pages are opaque constants; anything else is our cursor.
                 let rawPage = page.rawValue

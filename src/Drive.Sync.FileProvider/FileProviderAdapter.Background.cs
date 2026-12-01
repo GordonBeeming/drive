@@ -195,7 +195,8 @@ public sealed partial class FileProviderAdapter
             while (!ct.IsCancellationRequested)
             {
                 // A big tree is polled less often so the pass stays a small, steady cost.
-                var seconds = Math.Clamp(_tracked.Count / 5000.0, _options.PollInterval.TotalSeconds, 10);
+                var floor = _options.PollInterval.TotalSeconds;
+                var seconds = Math.Min(Math.Max(_tracked.Count / 5000.0, floor), Math.Max(10, floor));
                 await Task.Delay(TimeSpan.FromSeconds(seconds), _time, ct).ConfigureAwait(false);
                 await PollOnceAsync(sink, ct).ConfigureAwait(false);
             }
@@ -470,8 +471,98 @@ public sealed partial class FileProviderAdapter
         }
     }
 
-    /// <summary>Runs one polling pass; tests call it instead of waiting for the loop.</summary>
-    internal async Task PollOnceAsyncForTest() => await PollOnceAsync(await _sinkReady.Task.ConfigureAwait(false), CancellationToken.None).ConfigureAwait(false);
+    /// <summary>
+    /// The folder holds a file for an item whose newest bytes were handed over by the system and are waiting for upload.
+    /// Equal bytes mean the folder caught up. Different bytes saved after the delivered ones are a newer save and replace
+    /// them; different bytes older than the delivery are what the delivery already superseded and are ignored.
+    /// </summary>
+    private async Task CheckAgainstPendingAsync(ItemRow row, string full, DomainFileInfo info, string path, CancellationToken ct)
+    {
+        var diskHash = await ContentHash.OfFileAsync(full, ct).ConfigureAwait(false);
+        if (string.Equals(diskHash, row.CurrentHash, StringComparison.Ordinal))
+        {
+            _catalog.Update(row.Id, r => r with { HashedSize = info.Size, HashedTicks = info.ModifiedTicks });
+            return;
+        }
+
+        if ((info.ModifiedTicks / (double)TimeSpan.TicksPerSecond) <= row.Mtime + 0.002)
+        {
+            return;
+        }
+
+        string? old = null;
+        _catalog.Update(row.Id, r =>
+        {
+            old = r.StagedPath;
+            return r with
+            {
+                CurrentHash = diskHash,
+                Size = info.Size,
+                HashedSize = info.Size,
+                HashedTicks = info.ModifiedTicks,
+                StagedPath = null,
+                StagedKind = StagedKind.None,
+            };
+        });
+        if (old is not null)
+        {
+            TryDelete(old);
+        }
+
+        var sink = await _sinkReady.Task.ConfigureAwait(false);
+        _log.LogDebug("A newer save of {Path} is in the folder.", path);
+        await sink.ReportAsync(new LocalEvent(LocalEventKind.Modified, path), ct).ConfigureAwait(false);
+        if (_options.RequestModificationAfterWatch)
+        {
+            _requestModification.Writer.TryWrite(row.Id);
+        }
+    }
+
+    /// <summary>
+    /// Files with changes that were never uploaded, found by looking at the folder now instead of waiting for the poll:
+    /// files the daemon has not registered yet, and files whose content differs from what the server has.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> FindUnsyncedAsync(CancellationToken cancellationToken)
+    {
+        if (_domainPath is null || !_sinkReady.Task.IsCompletedSuccessfully)
+        {
+            return [];
+        }
+
+        await PollNowAsync().ConfigureAwait(false);
+        var unsynced = new List<string>();
+        string? after = null;
+        while (true)
+        {
+            var page = _catalog.AllItems(after, 500);
+            foreach (var row in page.Where(r => !r.IsDirectory))
+            {
+                if (_catalog.PathOf(row.Id) is not { } path || SourceOf(row, path) is not { } source)
+                {
+                    continue;
+                }
+
+                var hash = await CurrentHashAsync(row, source, cancellationToken).ConfigureAwait(false);
+                if (row.CleanHash is null || !string.Equals(hash, row.CleanHash, StringComparison.Ordinal))
+                {
+                    unsynced.Add(path);
+                }
+            }
+
+            if (page.Count < 500)
+            {
+                break;
+            }
+
+            after = page[^1].Id;
+        }
+
+        unsynced.Sort(StringComparer.Ordinal);
+        return unsynced;
+    }
+
+    /// <summary>Runs one polling pass now instead of waiting for the loop.</summary>
+    internal async Task PollNowAsync() => await PollOnceAsync(await _sinkReady.Task.ConfigureAwait(false), CancellationToken.None).ConfigureAwait(false);
 
     /// <summary>Drops staged copies nobody came for, and leftovers of an earlier run.</summary>
     private async Task SweepLoopAsync(CancellationToken ct)
@@ -543,6 +634,12 @@ public sealed partial class FileProviderAdapter
         var full = LocalFile(_domainPath, path);
         if (_fs.Stat(full) is not { IsDirectory: false, IsDataless: false } info)
         {
+            return;
+        }
+
+        if (row.StagedKind == StagedKind.Pending)
+        {
+            await CheckAgainstPendingAsync(row, full, info, path, ct).ConfigureAwait(false);
             return;
         }
 

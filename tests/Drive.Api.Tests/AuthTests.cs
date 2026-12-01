@@ -167,7 +167,9 @@ public sealed class AuthTests(ApiFactory factory) : IClassFixture<ApiFactory>
 
         var third = await client.PostAsync<TokenResponse>(Routes.Refresh, new RefreshRequest(second.RefreshToken));
 
-        // Presenting the already-rotated token again means it leaked: everything descended from it dies.
+        // Presenting the already-rotated token again, once the short grace for a lost response is over, means it
+        // leaked: everything descended from it dies.
+        factory.Clock.Advance(TimeSpan.FromSeconds(61));
         await client.ExpectAsync(HttpMethod.Post, Routes.Refresh, 401, ErrorCodes.Unauthorized, new RefreshRequest(first.RefreshToken));
         await client.ExpectAsync(HttpMethod.Post, Routes.Refresh, 401, ErrorCodes.Unauthorized, new RefreshRequest(third.RefreshToken));
     }

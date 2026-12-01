@@ -20,7 +20,7 @@ If a job fails part way, fix the cause and re-run the failed jobs. The tap push 
 
 ## Deploy
 
-Run the Deploy workflow, pick the environment and give a released version. Leave `set_secrets` off for a routine deploy: no secret parameters are sent and Key Vault is untouched. Tick it to write or rotate the Key Vault secrets: the five secrets above that have a value are passed to Bicep (each becomes the parameter named in camelCase, for example `JWT_SIGNING_KEY_CURRENT` to `jwtSigningKeyCurrent`), the others are left alone, and the run fails if none is set. The what-if summary lists only the change type and resource id of each resource, never parameter values. The job:
+Run the Deploy workflow from `main` (any other branch is skipped), pick the environment and give a released version. Leave `set_secrets` off for a routine deploy: no secret parameters are sent and Key Vault is untouched. Tick it to write or rotate the Key Vault secrets: the five secrets above that have a value are passed to Bicep (each becomes the parameter named in camelCase, for example `JWT_SIGNING_KEY_CURRENT` to `jwtSigningKeyCurrent`), the others are left alone, and the run fails if none is set. The what-if summary lists only the change type and resource id of each resource, never parameter values. The job:
 
 1. Resolves the version tag of each image to a digest once, verifies the digest's provenance attestation was signed by `release.yml` of this repository, and writes both digests to the job summary. Everything after this step uses digests (`name@sha256:...`), never tags.
 2. Logs in to Azure with OIDC. The federated credential's subject is `repo:<owner>/drive:environment:<environment>`.
@@ -65,6 +65,39 @@ The resource group, API app, migrate job and Log Analytics workspace id are read
 
 CI uses no secrets and runs safely on fork pull requests.
 
+## Protect the repository
+
+The workflows check these things themselves, but only repository settings stop a branch from editing the workflow. Set them once, with `OWNER` replaced by the repository owner.
+
+Deployment branches and tags for each environment (run once per environment; `release` allows `main` for dispatched releases and `v*` tags for pushed ones, the deploy environments allow `main` only):
+
+```sh
+gh api -X PUT repos/OWNER/drive/environments/prod \
+  -F 'deployment_branch_policy[protected_branches]=false' \
+  -F 'deployment_branch_policy[custom_branch_policies]=true'
+gh api -X POST repos/OWNER/drive/environments/prod/deployment-branches -f name=main -f type=branch
+# release environment only:
+gh api -X POST repos/OWNER/drive/environments/release/deployment-branches -f name='v*' -f type=tag
+```
+
+Add required reviewers to an environment in Settings, Environments, if you want a human to approve. Approval is per job, so `release` asks once for each image, once for the macOS job and once for the cask.
+
+Tag protection, so a version tag can't be created by anyone else, moved or deleted (a repository ruleset; add yourself or the release bot to `bypass_actors` if you cut tags by hand):
+
+```sh
+gh api -X POST repos/OWNER/drive/rulesets --input - <<'JSON'
+{
+  "name": "version tags",
+  "target": "tag",
+  "enforcement": "active",
+  "conditions": { "ref_name": { "include": ["refs/tags/v*"], "exclude": [] } },
+  "rules": [{ "type": "update" }, { "type": "deletion" }, { "type": "non_fast_forward" }]
+}
+JSON
+```
+
+The ruleset deliberately leaves tag creation open: the dispatched release creates its tag with `GITHUB_TOKEN`. A pushed tag is still refused by the `version` job unless its commit is on `main`.
+
 ## The tap deploy key
 
 The cask is pushed to `GordonBeeming/homebrew-tap` with a key that can write to that one repository and nothing else.
@@ -82,6 +115,8 @@ The cask is pushed to `GordonBeeming/homebrew-tap` with a key that can write to 
 - **CLI location.** `Drive.app/Contents/Helpers/drive`. `Contents/MacOS` is for the bundle's main executable; Helpers is where extra executables belong. The script signs it first with its own identifier, then the extension, then the app, so the app's seal covers it. The cask links it onto the PATH with `binary`.
 - **DMG.** It matches the other casks in the tap and gives non-Homebrew installs a drag target. The app is notarized and stapled before it goes in the DMG, and the DMG is notarized and stapled too.
 - **Unsigned Xcode build, signed afterwards.** `xcodebuild` runs with signing off so the app is signed once, after the CLI is in. Entitlements come from each target's `CODE_SIGN_ENTITLEMENTS`; set `APP_ENTITLEMENTS` or `EXTENSION_ENTITLEMENTS` to override.
+- **Tools in the signing job are pinned.** xcodegen is downloaded from its GitHub release and checked against a SHA-256 kept in `scripts/install-xcodegen.sh`, not installed with Homebrew.
+- **Key Vault access.** Each identity gets Key Vault Secrets User on the vault, limited by a condition to its own secrets: the API reads the two JWT signing keys, the migrator job the bootstrap admin email and password, cloudflared the tunnel token. The condition matches names, so it holds even when a deployment writes no secrets.
 - **Provenance.** Images carry a GitHub build provenance attestation (`gh attestation verify oci://ghcr.io/<owner>/drive-api:1.2.3 --owner <owner>`). Buildx's own provenance is off so the tags stay plain single-platform manifests.
 
 ## Verify an installed build

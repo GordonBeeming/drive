@@ -176,7 +176,12 @@ enum Helper {
     /// Adds the domain when it is not there and waits until the system has made its folder.
     private static func addDomain(_ identifier: String, displayName: String?) async throws -> String {
         if try await domain(for: identifier) == nil {
-            let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(identifier), displayName: displayName ?? identifier)
+            // The folder under ~/Library/CloudStorage is named after the display name, so a second domain with the
+            // same display name would be indistinguishable from the first.
+            let wanted = displayName ?? identifier
+            let taken = try await NSFileProviderManager.domains().contains { $0.displayName == wanted }
+            let shown = taken ? "\(wanted) (\(identifier.prefix(8)))" : wanted
+            let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(identifier), displayName: shown)
             try await NSFileProviderManager.add(domain)
         }
         let manager = try await manager(for: identifier)

@@ -28,7 +28,7 @@ public sealed class RecoveryTests : IAsyncLifetime
         var reached = 0;
         _server.Hook = async (_, name, ct) =>
         {
-            if (name == "UploadChunksAsync")
+            if (name == "UploadMountChunksAsync")
             {
                 Interlocked.Increment(ref reached);
                 await Task.Delay(Timeout.Infinite, ct);
@@ -60,7 +60,7 @@ public sealed class RecoveryTests : IAsyncLifetime
         var reached = 0;
         _server.Hook = async (_, name, ct) =>
         {
-            if (name == "CommitUploadAsync")
+            if (name == "CommitUploadsAsync")
             {
                 Interlocked.Increment(ref reached);
                 await Task.Delay(Timeout.Infinite, ct);

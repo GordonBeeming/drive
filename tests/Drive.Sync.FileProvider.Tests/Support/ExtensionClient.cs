@@ -63,10 +63,14 @@ internal sealed class ExtensionClient(string socketPath, string domain)
         return reply.Item ?? throw new InvalidDataException("No item.");
     }
 
-    public async Task<WireItem> ModifyContentsAsync(string item, byte[] content)
+    public async Task<WireItem> ModifyContentsAsync(string item, byte[] content, string? baseVersion = null, double? contentMtime = null)
     {
         var reply = await OkAsync(
-            new WireRequest { Op = WireOps.Modify, Item = item, Fields = [WireFields.Contents] }, content);
+            new WireRequest
+            {
+                Op = WireOps.Modify, Item = item, Fields = [WireFields.Contents], BaseContentVersion = baseVersion, ContentMtime = contentMtime,
+            },
+            content);
         return reply.Item ?? throw new InvalidDataException("No item.");
     }
 

@@ -92,6 +92,9 @@ internal sealed class ItemCatalog : IDisposable
 
     private ItemCatalog(SqliteConnection db) => _db = db;
 
+    /// <summary>True when this open created the catalog, so it knows nothing the system was ever told.</summary>
+    public bool WasCreated { get; private set; }
+
     /// <summary>Identifies this catalog's lifetime: an anchor from another epoch is not understood.</summary>
     public string Epoch { get; private set; } = string.Empty;
 
@@ -159,6 +162,7 @@ internal sealed class ItemCatalog : IDisposable
 
             if (version == 0)
             {
+                WasCreated = true;
                 Execute(
                     """
                     CREATE TABLE meta (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
@@ -358,6 +362,19 @@ internal sealed class ItemCatalog : IDisposable
         }
 
         return result;
+    }
+
+    /// <summary>Every item except the root, in id order starting after <paramref name="afterId"/>.</summary>
+    public IReadOnlyList<ItemRow> AllItems(string? afterId, int limit)
+    {
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = $"SELECT {Columns} FROM items WHERE id <> 'root' AND ($after IS NULL OR id > $after) ORDER BY id LIMIT $limit";
+            cmd.Parameters.AddWithValue("$after", (object?)afterId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$limit", limit);
+            return ReadRows(cmd);
+        }
     }
 
     /// <summary>Rows that hold a staged file, for the sweep of expired ones.</summary>

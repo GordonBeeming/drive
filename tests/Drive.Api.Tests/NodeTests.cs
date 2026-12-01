@@ -37,11 +37,14 @@ public sealed class NodeTests(ApiFactory factory) : IClassFixture<ApiFactory>
     }
 
     [Fact]
-    public async Task Names_are_case_sensitive_and_validated()
+    public async Task Names_are_compared_without_regard_to_case_and_are_validated()
     {
         var (user, mount) = await StartAsync();
+        // macOS treats these as one file, so the server does too (see NodeNames.Key).
         await user.CreateNodeAsync(mount, mount.RootNodeId, "Readme");
-        await user.CreateNodeAsync(mount, mount.RootNodeId, "README");
+        await user.Client.ExpectAsync(
+            HttpMethod.Post, Routes.MountNodes(mount.Id), 409, ErrorCodes.NameConflict,
+            new CreateNodeRequest(NodeId.New(), mount.RootNodeId, "README", NodeKind.File));
 
         foreach (var bad in new[] { "", " ", ".", "..", "a/b", "a\0b", "tab\there" })
         {

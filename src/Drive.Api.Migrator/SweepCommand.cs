@@ -122,13 +122,61 @@ public sealed class SweepCommand(
         }
         while (n > 0);
 
-        do
+        await RevokeLapsedLeasesAsync(report, now, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A lease that lapsed is not just deleted: its holder may still have the file open and edited, and it would
+    /// otherwise never learn the file was given away while the next device is granted the lease. Each one is
+    /// announced as a <c>LeaseRevoked</c> to its holder, written like any other change under the mount's lock so the
+    /// sequence stays gapless, and removed in the same transaction. The origin is the empty device id: the server.
+    /// </summary>
+    private async Task RevokeLapsedLeasesAsync(SweepReport report, DateTimeOffset now, CancellationToken ct)
+    {
+        while (true)
         {
-            n = await db.Database.ExecuteSqlAsync(
-                $"DELETE TOP ({_o.BatchSize}) FROM Leases WHERE ExpiresAt < {now}", ct).ConfigureAwait(false);
-            report.LeasesRemoved += n;
+            var mounts = await db.Leases
+                .Where(l => l.ExpiresAt < now)
+                .Select(l => l.MountId)
+                .Distinct()
+                .Take(_o.BatchSize)
+                .ToListAsync(ct)
+                .ConfigureAwait(false);
+            if (mounts.Count == 0)
+            {
+                return;
+            }
+
+            foreach (var mountId in mounts)
+            {
+                await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+                var head = (await db.Database
+                    .SqlQuery<long>($"SELECT HeadSeq AS Value FROM Mounts WITH (UPDLOCK, ROWLOCK) WHERE Id = {mountId}")
+                    .ToListAsync(ct)
+                    .ConfigureAwait(false)).Single();
+
+                // Read again under the lock: a device may have renewed its lease since the list above.
+                var lapsed = await db.Leases.AsTracking()
+                    .Where(l => l.MountId == mountId && l.ExpiresAt < now)
+                    .OrderBy(l => l.NodeId)
+                    .Take(_o.BatchSize)
+                    .ToListAsync(ct)
+                    .ConfigureAwait(false);
+                if (lapsed.Count > 0)
+                {
+                    var specs = lapsed
+                        .Select(l => new ChangeSpec(ChangeKind.LeaseRevoked, Guid.Empty, l.NodeId, TargetDeviceId: l.DeviceId))
+                        .ToList();
+                    await ChangeWriter.AppendAsync(db, mountId, head, now, specs, ct).ConfigureAwait(false);
+                    db.Leases.RemoveRange(lapsed);
+                    await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                }
+
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                report.LeasesRemoved += lapsed.Count;
+                logger.LogDebug("Revoked {Count} lapsed lease(s) in mount {MountId}", lapsed.Count, mountId);
+            }
         }
-        while (n > 0);
     }
 
     /// <summary>
@@ -268,13 +316,16 @@ public sealed class SweepCommand(
 
     /// <summary>
     /// Deletes chunk rows no version lists and no open upload expects, then their blobs. The row goes
-    /// first: a blob without a row is only waste, a row without a blob would lose data. The blob delete is
-    /// conditional on the blob not having been rewritten since the cutoff, which covers a client that
-    /// re-uploads the chunk between the two steps.
+    /// first: a blob without a row is only waste, a row without a blob would lose data. The blob is queued in
+    /// <c>PendingBlobDeletes</c> by the same transaction that deletes the row, so a stop or a storage failure between
+    /// the two cannot lose track of it; the queue is drained here, and again at the start of every sweep. A blob is
+    /// deleted only if it has not been rewritten since it was queued, which covers a client that re-uploads the chunk
+    /// in between.
     /// </summary>
     private async Task CollectChunksAsync(SweepReport report, CancellationToken ct)
     {
         var cutoff = clock.GetUtcNow().AddHours(-_o.MinChunkAgeHours);
+        await DrainBlobDeletesAsync(report, ct).ConfigureAwait(false);
         while (true)
         {
             var candidates = await db.Chunks
@@ -293,6 +344,7 @@ public sealed class SweepCommand(
             }
 
             var ids = candidates.Select(c => c.Id).ToList();
+            int gone;
             await using (var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false))
             {
                 // The same test as the query above, evaluated again at delete time.
@@ -304,24 +356,52 @@ public sealed class SweepCommand(
                             && db.UploadSessions.Any(s => s.Id == u.SessionId && s.MountId == c.MountId && s.State == UploadState.Open)))
                     .ExecuteDeleteAsync(ct)
                     .ConfigureAwait(false);
-                await tx.CommitAsync(ct).ConfigureAwait(false);
-            }
 
-            var kept = (await db.Chunks.Where(c => ids.Contains(c.Id)).Select(c => c.Id).ToListAsync(ct).ConfigureAwait(false)).ToHashSet();
-            foreach (var gone in candidates.Where(c => !kept.Contains(c.Id)))
-            {
-                report.ChunksRemoved++;
-                logger.LogDebug("Removed chunk row {Hash} of mount {MountId}", gone.Sha256, gone.MountId);
-                if (await chunks.DeleteIfOlderThanAsync(gone.MountId, ContentHash.FromHex(gone.Sha256), cutoff, ct).ConfigureAwait(false))
+                var kept = (await db.Chunks.Where(c => ids.Contains(c.Id)).Select(c => c.Id).ToListAsync(ct).ConfigureAwait(false)).ToHashSet();
+                var removed = candidates.Where(c => !kept.Contains(c.Id)).ToList();
+                db.PendingBlobDeletes.AddRange(removed.Select(c => new PendingBlobDelete
                 {
-                    report.BlobsRemoved++;
-                }
+                    MountId = c.MountId,
+                    Sha256 = c.Sha256,
+                    QueuedAt = clock.GetUtcNow(),
+                }));
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                gone = removed.Count;
             }
 
-            if (kept.Count == candidates.Count)
+            report.ChunksRemoved += gone;
+            await DrainBlobDeletesAsync(report, ct).ConfigureAwait(false);
+            if (gone == 0)
             {
                 // Every candidate was claimed again before the delete; nothing more to do this run.
                 return;
+            }
+        }
+    }
+
+    /// <summary>Deletes the blobs of removed chunk rows, oldest first, and forgets each only once its blob is gone or was rewritten.</summary>
+    private async Task DrainBlobDeletesAsync(SweepReport report, CancellationToken ct)
+    {
+        while (true)
+        {
+            var batch = await db.PendingBlobDeletes.OrderBy(p => p.Id).Take(_o.BatchSize).ToListAsync(ct).ConfigureAwait(false);
+            if (batch.Count == 0)
+            {
+                return;
+            }
+
+            foreach (var pending in batch)
+            {
+                // Blob timestamps have one-second resolution; the margin keeps a rewrite in the queueing second visible.
+                var unmodifiedSince = pending.QueuedAt.AddSeconds(-5);
+                logger.LogDebug("Deleting the blob of chunk {Hash} of mount {MountId}", pending.Sha256, pending.MountId);
+                if (await chunks.DeleteIfOlderThanAsync(pending.MountId, ContentHash.FromHex(pending.Sha256), unmodifiedSince, ct).ConfigureAwait(false))
+                {
+                    report.BlobsRemoved++;
+                }
+
+                await db.PendingBlobDeletes.Where(p => p.Id == pending.Id).ExecuteDeleteAsync(ct).ConfigureAwait(false);
             }
         }
     }

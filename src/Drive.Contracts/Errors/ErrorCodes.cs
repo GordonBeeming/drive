@@ -31,7 +31,7 @@ public static class ErrorCodes
     /// </summary>
     public const string NotFound = "not_found";
 
-    /// <summary>409. The caller sees the mount but its role does not allow this action.</summary>
+    /// <summary>403. The caller is a member of the mount, so it already knows the mount exists, but its role does not allow this action.</summary>
     public const string InsufficientRole = "insufficient_role";
 
     /// <summary>
@@ -73,6 +73,12 @@ public static class ErrorCodes
     /// <summary>500. Something went wrong inside the API. The detail never says what.</summary>
     public const string InternalError = "internal_error";
 
+    /// <summary>
+    /// 503. Two requests touched the same record at once and this one lost. Nothing was applied; retry it. This is
+    /// not <c>version_conflict</c>, which means the file really changed since its base version.
+    /// </summary>
+    public const string ConcurrentUpdate = "concurrent_update";
+
     /// <summary>503. Blob storage or the database is unavailable; retry with backoff.</summary>
     public const string StorageUnavailable = "storage_unavailable";
 }
@@ -89,7 +95,7 @@ public static class ErrorCatalog
         [ErrorCodes.InvalidCredentials] = (401, "The credentials are not valid."),
         [ErrorCodes.Forbidden] = (403, "This action is not allowed."),
         [ErrorCodes.NotFound] = (404, "The resource was not found."),
-        [ErrorCodes.InsufficientRole] = (409, "Your role in this mount does not allow this."),
+        [ErrorCodes.InsufficientRole] = (403, "Your role in this mount does not allow this."),
         [ErrorCodes.PendingUpload] = (409, "Another device has an upload pending for this file."),
         [ErrorCodes.LeaseNotHeld] = (409, "This device does not hold the lease."),
         [ErrorCodes.VersionConflict] = (409, "The file changed since its base version."),
@@ -101,6 +107,7 @@ public static class ErrorCatalog
         [ErrorCodes.ClientTooOld] = (426, "This client version is no longer supported."),
         [ErrorCodes.RateLimited] = (429, "Too many requests."),
         [ErrorCodes.InternalError] = (500, "An internal error occurred."),
+        [ErrorCodes.ConcurrentUpdate] = (503, "The record was changed by another request. Retry."),
         [ErrorCodes.StorageUnavailable] = (503, "A backing service is unavailable."),
     };
 

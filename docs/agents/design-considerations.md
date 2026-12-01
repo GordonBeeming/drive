@@ -17,7 +17,7 @@ Answer these on top of the shared lists whenever a plan, spec or change touches 
 
 ## Limits and failure shape
 
-- Request bodies stay under 8 MB, chunks under 4 MB, chunk lists under 100,000 entries, lease batches under 1,000 nodes. New routes state their bound and answer a breach with `400 limit_exceeded`.
+- Request bodies stay under 8 MB, chunks under 4 MB, chunk lists under 50,000 entries, lease batches under 1,000 nodes. New routes state their bound and answer a breach with `400 limit_exceeded`.
 - Errors are problem details with a stable `code` from `ErrorCodes`. New codes are added; existing ones never change meaning. Nothing internal appears in a message.
 - Listings and feeds page at 500 with a cursor.
 

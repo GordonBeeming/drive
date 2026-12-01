@@ -154,6 +154,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             wire.item = DriveItem.wireID(for: item.itemIdentifier)
             wire.baseContentVersion = Self.string(version.contentVersion)
             wire.baseMetaVersion = Self.string(version.metadataVersion)
+            wire.contentMtime = (item.contentModificationDate ?? nil)?.timeIntervalSince1970
             var names: [String] = []
             if changedFields.contains(.contents) { names.append("contents") }
             if changedFields.contains(.filename) {

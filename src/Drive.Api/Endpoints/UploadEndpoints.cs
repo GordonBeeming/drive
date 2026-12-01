@@ -9,7 +9,6 @@ using Drive.Contracts.Errors;
 using Drive.Contracts.Mounts;
 using Drive.Contracts.Nodes;
 using Drive.Contracts.Sync;
-using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -17,19 +16,13 @@ namespace Drive.Api.Endpoints;
 
 public static class UploadEndpoints
 {
-    /// <summary>
-    /// A chunk list of the maximum length is about 9.5 MB of JSON, more than the general request cap,
-    /// so the intent route gets its own bound. Chunk bodies keep the 8 MB cap Cloudflare needs.
-    /// </summary>
-    public const int IntentMaxBytes = 16 * 1024 * 1024;
-
     private static readonly string EmptyFileHash = Convert.ToHexStringLower(SHA256.HashData([]));
 
     public static void MapUploads(this IEndpointRouteBuilder app)
     {
-        app.MapPost(Routes.NodeIntentTemplate, DeclareIntentAsync).WithMetadata(new RequestSizeLimitAttribute(IntentMaxBytes));
+        app.MapPost(Routes.NodeIntentTemplate, DeclareIntentAsync);
         app.MapGet(Routes.UploadTemplate, GetAsync);
-        app.MapPut(Routes.UploadChunksTemplate, UploadChunksAsync).WithMetadata(new RequestSizeLimitAttribute(DriveLimits.RequestMaxBytes));
+        app.MapPut(Routes.UploadChunksTemplate, UploadChunksAsync);
         app.MapPost(Routes.UploadCommitTemplate, CommitAsync);
         app.MapDelete(Routes.UploadTemplate, AbortAsync);
     }
@@ -47,7 +40,7 @@ public static class UploadEndpoints
         var device = caller.Device;
         var chunks = ValidateIntent(request);
 
-        var response = await work.RunAsync(visible.MountId, async txn =>
+        var response = await work.RunAsync(visible.MountId, caller, MountRole.Writer, async txn =>
         {
             var node = await txn.Db.Nodes
                 .SingleOrDefaultAsync(n => n.Id == nodeId.Value && n.MountId == txn.MountId && n.DeletedAt == null, ct)
@@ -61,7 +54,7 @@ public static class UploadEndpoints
             var existing = await txn.Db.UploadSessions.SingleOrDefaultAsync(s => s.Id == request.UploadSessionId.Value, ct).ConfigureAwait(false);
             if (existing is not null)
             {
-                return await ReplayAsync(txn, existing, request, device, chunks.Count, ct).ConfigureAwait(false);
+                return await ReplayAsync(txn, existing, nodeId.Value, request, device, chunks, ct).ConfigureAwait(false);
             }
 
             var lease = await txn.Db.Leases.AsTracking().SingleOrDefaultAsync(l => l.NodeId == node.Id, ct).ConfigureAwait(false);
@@ -73,6 +66,11 @@ public static class UploadEndpoints
             if (node.CurrentVersionNumber != request.BaseVersion)
             {
                 throw new ApiException(ErrorCodes.VersionConflict, "The file changed since its base version.");
+            }
+
+            if ((await MisSizedChunksAsync(txn.Db, txn.MountId, chunks, ct).ConfigureAwait(false)).Count > 0)
+            {
+                throw ApiException.Invalid("A chunk is listed at a size that differs from the one the mount stores.");
             }
 
             // A new intent from the holder replaces any earlier one it never finished.
@@ -119,26 +117,36 @@ public static class UploadEndpoints
         return TypedResults.Ok(response);
     }
 
-    /// <summary>Repeating an intent returns the session it created; the same id with other values is a conflict.</summary>
+    /// <summary>
+    /// Repeating an intent returns the session it created. The repeat must be the same request: same file, base
+    /// version, hash, size and the same ordered chunk manifest. Anything else with this id is a conflict, worded the
+    /// same whether the id is in use here or in a mount the caller cannot see.
+    /// </summary>
     private static async Task<DeclareIntentResponse> ReplayAsync(
         MountTxn txn,
         UploadSession existing,
+        Guid nodeId,
         DeclareIntentRequest request,
         Guid device,
-        int chunkCount,
+        IReadOnlyList<ChunkRef> chunks,
         CancellationToken ct)
     {
-        var storedCount = await txn.Db.UploadSessionChunks.CountAsync(c => c.SessionId == existing.Id, ct).ConfigureAwait(false);
-        var same = existing.NodeId != Guid.Empty
+        var stored = await txn.Db.UploadSessionChunks
+            .Where(c => c.SessionId == existing.Id)
+            .OrderBy(c => c.Ordinal)
+            .Select(c => new { c.Sha256, c.Size })
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        var same = existing.NodeId == nodeId
             && existing.MountId == txn.MountId
             && existing.DeviceId == device
             && existing.Sha256 == request.Hash.Hex
             && existing.Size == request.Size
             && existing.BaseVersion == request.BaseVersion
-            && storedCount == chunkCount;
+            && ManifestEquals(stored.Select(c => (c.Sha256, c.Size)).ToList(), chunks);
         if (!same)
         {
-            throw new ApiException(ErrorCodes.AlreadyExists, "An upload with this id already exists.");
+            throw new ApiException(ErrorCodes.AlreadyExists, IdInUse);
         }
 
         var id = UploadSessionId.From(existing.Id);
@@ -154,6 +162,47 @@ public static class UploadEndpoints
             default:
                 throw new ApiException(ErrorCodes.UploadExpired, "The upload session is no longer open.");
         }
+    }
+
+    /// <summary>The answer for a client-minted id that is already taken by something else.</summary>
+    internal const string IdInUse = "An upload with this id already exists.";
+
+    internal static bool ManifestEquals(IReadOnlyList<(string Hash, int Size)> stored, IReadOnlyList<ChunkRef> requested)
+    {
+        if (stored.Count != requested.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < stored.Count; i++)
+        {
+            if (stored[i].Size != requested[i].Size || !string.Equals(stored[i].Hash, requested[i].Hash.Hex, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Hashes the mount already stores at a different size than a manifest gives them.</summary>
+    internal static async Task<HashSet<string>> MisSizedChunksAsync(
+        DriveDbContext db, Guid mountId, IEnumerable<ChunkRef> chunks, CancellationToken ct)
+    {
+        var distinct = chunks.DistinctBy(c => (c.Hash, c.Size)).ToList();
+        if (distinct.Count == 0)
+        {
+            return [];
+        }
+
+        var json = JsonSerializer.Serialize(distinct.Select(c => new { h = c.Hash.Hex, z = c.Size }));
+        var rows = await db.Database.SqlQuery<string>($"""
+            SELECT DISTINCT c.Sha256 AS Value
+            FROM Chunks c
+            JOIN OPENJSON({json}) WITH (h char(64) '$.h', z int '$.z') j ON c.Sha256 = j.h
+            WHERE c.MountId = {mountId} AND c.Size <> j.z
+            """).ToListAsync(ct).ConfigureAwait(false);
+        return rows.ToHashSet(StringComparer.Ordinal);
     }
 
     internal static IReadOnlyList<ChunkRef> ValidateIntent(DeclareIntentRequest request)
@@ -194,6 +243,12 @@ public static class UploadEndpoints
         if (total != request.Size)
         {
             throw ApiException.Invalid("The chunk sizes do not add up to the file size.");
+        }
+
+        // The one case the server can check without reading content: a file of one chunk is that chunk.
+        if (chunks.Count == 1 && chunks[0].Hash != request.Hash)
+        {
+            throw ApiException.Invalid("The hash of a single-chunk file is its chunk's hash.");
         }
 
         if (request.Size == 0 && request.Hash.Hex != EmptyFileHash)
@@ -364,7 +419,7 @@ public static class UploadEndpoints
 
         // Chunk hashes were verified when each chunk arrived, so the commit does not read content back:
         // doing that for a multi-GB file on every small edit would undo what delta sync saves.
-        var result = await work.RunAsync(visible.MountId, async txn =>
+        var result = await work.RunAsync(visible.MountId, caller, MountRole.Writer, async txn =>
         {
             var session = await txn.Db.UploadSessions.AsTracking()
                 .SingleOrDefaultAsync(s => s.Id == uploadSessionId.Value, ct)
@@ -404,6 +459,16 @@ public static class UploadEndpoints
             if (missing.Count > 0)
             {
                 throw new ApiException(ErrorCodes.ChunksMissing, "Some chunks have not been uploaded.") { MissingChunks = missing };
+            }
+
+            // A chunk stored earlier may have been listed here at a size it does not have; such a version could
+            // never be assembled, so it is refused before it can become current.
+            if (await txn.Db.UploadSessionChunks
+                .AnyAsync(u => u.SessionId == session.Id
+                    && txn.Db.Chunks.Any(c => c.MountId == txn.MountId && c.Sha256 == u.Sha256 && c.Size != u.Size), ct)
+                .ConfigureAwait(false))
+            {
+                throw ApiException.Invalid("A chunk is listed at a size that differs from the one the mount stores.");
             }
 
             var version = new FileVersion
@@ -455,7 +520,7 @@ public static class UploadEndpoints
         var caller = Caller.From(principal);
         var (visible, _) = await access.RequireUploadAsync(caller, uploadSessionId.Value, MountRole.Writer, ct).ConfigureAwait(false);
 
-        await work.RunAsync(visible.MountId, async txn =>
+        await work.RunAsync(visible.MountId, caller, MountRole.Writer, async txn =>
         {
             var session = await txn.Db.UploadSessions.AsTracking()
                 .SingleOrDefaultAsync(s => s.Id == uploadSessionId.Value, ct)

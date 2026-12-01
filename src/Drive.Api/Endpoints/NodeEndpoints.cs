@@ -42,7 +42,7 @@ public static class NodeEndpoints
             throw ApiException.Invalid("The kind is not valid.");
         }
 
-        var (node, created) = await work.RunAsync(mountId.Value, async txn =>
+        var (node, created) = await work.RunAsync(mountId.Value, caller, MountRole.Writer, async txn =>
         {
             var parent = await txn.Db.Nodes
                 .SingleOrDefaultAsync(n => n.Id == request.ParentId.Value && n.MountId == txn.MountId && n.DeletedAt == null, ct)
@@ -66,7 +66,7 @@ public static class NodeEndpoints
                     : throw new ApiException(ErrorCodes.AlreadyExists, "A node with this id already exists.");
             }
 
-            await EnsureNameFreeAsync(txn, parent.Id, name, null, ct).ConfigureAwait(false);
+            await EnsureNameFreeAsync(txn, parent.Id, NodeNames.Key(name), null, ct).ConfigureAwait(false);
 
             var node = new Node
             {
@@ -74,6 +74,7 @@ public static class NodeEndpoints
                 MountId = txn.MountId,
                 ParentId = parent.Id,
                 Name = name,
+                NameKey = NodeNames.Key(name),
                 Kind = request.Kind,
                 CreatedAt = txn.Now,
                 UpdatedAt = txn.Now,
@@ -162,7 +163,7 @@ public static class NodeEndpoints
 
         var wantedName = request.Name is null ? null : NodeNames.Validate(request.Name);
 
-        var node = await work.RunAsync(visible.MountId, async txn =>
+        var node = await work.RunAsync(visible.MountId, caller, MountRole.Writer, async txn =>
         {
             var current = await txn.Db.Nodes.AsTracking()
                 .SingleOrDefaultAsync(n => n.Id == nodeId.Value && n.MountId == txn.MountId && n.DeletedAt == null, ct)
@@ -197,9 +198,10 @@ public static class NodeEndpoints
                 }
             }
 
-            await EnsureNameFreeAsync(txn, newParentId, newName, current.Id, ct).ConfigureAwait(false);
+            await EnsureNameFreeAsync(txn, newParentId, NodeNames.Key(newName), current.Id, ct).ConfigureAwait(false);
 
             current.Name = newName;
+            current.NameKey = NodeNames.Key(newName);
             current.ParentId = newParentId;
             current.UpdatedAt = txn.Now;
             txn.Append(new ChangeSpec(ChangeKind.NodeUpdated, caller.Device, current.Id, newParentId, newName, current.Kind));
@@ -229,7 +231,7 @@ public static class NodeEndpoints
             return TypedResults.NoContent();
         }
 
-        await work.RunAsync(visible.MountId, async txn =>
+        await work.RunAsync(visible.MountId, caller, MountRole.Writer, async txn =>
         {
             var live = await txn.Db.Nodes
                 .AnyAsync(n => n.Id == nodeId.Value && n.MountId == txn.MountId && n.DeletedAt == null, ct)
@@ -288,10 +290,10 @@ public static class NodeEndpoints
         return current is not null;
     }
 
-    private static async Task EnsureNameFreeAsync(MountTxn txn, Guid parentId, string name, Guid? except, CancellationToken ct)
+    private static async Task EnsureNameFreeAsync(MountTxn txn, Guid parentId, string nameKey, Guid? except, CancellationToken ct)
     {
         var taken = await txn.Db.Nodes
-            .AnyAsync(n => n.MountId == txn.MountId && n.ParentId == parentId && n.Name == name && n.DeletedAt == null && n.Id != except, ct)
+            .AnyAsync(n => n.MountId == txn.MountId && n.ParentId == parentId && n.NameKey == nameKey && n.DeletedAt == null && n.Id != except, ct)
             .ConfigureAwait(false);
         if (taken)
         {

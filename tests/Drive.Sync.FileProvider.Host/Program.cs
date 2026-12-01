@@ -75,7 +75,7 @@ var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchro
 var blocking = false;
 server.Hook = async (device, call, ct) =>
 {
-    if (blocking && device == otherDevice && call == "UploadChunksAsync")
+    if (blocking && device == otherDevice && call == "UploadMountChunksAsync")
     {
         await gate.Task.WaitAsync(ct);
     }
@@ -157,15 +157,16 @@ async Task<string> RunAsync(string line)
 
         case "server-file":
             {
-                var node = server.Find(mount.Id, parts[1]);
-                var bytes = server.ReadFile(mount.Id, parts[1]);
+                var serverPath = line["server-file ".Length..];
+                var node = server.Find(mount.Id, serverPath);
+                var bytes = server.ReadFile(mount.Id, serverPath);
                 return node?.Version is { } version
-                    ? $"OK server-file {parts[1]} version={version.Number} size={version.Size} sha={(bytes is null ? "?" : Sha(bytes))} holder={server.LeaseHolder(mount.Id, parts[1])}"
-                    : $"OK server-file {parts[1]} absent";
+                    ? $"OK server-file {serverPath} version={version.Number} size={version.Size} sha={(bytes is null ? "?" : Sha(bytes))} holder={server.LeaseHolder(mount.Id, serverPath)}"
+                    : $"OK server-file {serverPath} absent";
             }
 
         case "server-paths":
-            return "OK " + string.Join(' ', server.AllPaths(mount.Id));
+            return "OK " + string.Join('|', server.AllPaths(mount.Id));
 
         case "a-status":
             {

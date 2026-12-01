@@ -44,6 +44,8 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private volatile string _state = "starting";
     private volatile string? _error;
     private volatile MountRole _role = MountRole.Owner;
+    private volatile bool _signedOut;
+    private Task _treeChain = Task.CompletedTask;
 
     // Set while the adapter's view of the mount was reset: missing paths are put back, never deleted.
     private bool _viewReset;

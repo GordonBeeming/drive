@@ -602,7 +602,7 @@ internal sealed class StateStore : IDisposable
                     attempts = CASE WHEN state = 2 THEN 0 ELSE attempts END,
                     error = CASE WHEN state = 2 THEN NULL ELSE error END,
                     priority = MAX(priority, @p),
-                    not_before = CASE WHEN state = 2 THEN @nb ELSE MIN(not_before, @nb) END,
+                    not_before = CASE WHEN state = 2 THEN @nb WHEN error IS NOT NULL THEN not_before ELSE MIN(not_before, @nb) END,
                     payload = COALESCE(@pl, payload),
                     generation = generation + 1
                 """,
@@ -662,7 +662,7 @@ internal sealed class StateStore : IDisposable
             Execute(
                 """
                 DELETE FROM transfers WHERE id = @i AND generation = @g;
-                UPDATE transfers SET state = 0, attempts = 0 WHERE id = @i AND state = 1;
+                UPDATE transfers SET state = 0, attempts = 0, error = NULL WHERE id = @i AND state = 1;
                 """,
                 ("i", transfer.Id), ("g", transfer.Generation));
         }
@@ -745,6 +745,18 @@ internal sealed class StateStore : IDisposable
             Execute(
                 "DELETE FROM transfers WHERE mount_id = @m AND node_id = @n AND kind = @k AND state <> 1",
                 ("m", mountId), ("n", nodeId), ("k", (long)kind));
+        }
+    }
+
+    /// <summary>Deletes and renames still waiting or running, other than <paramref name="exceptTransferId"/>.</summary>
+    public long CountPendingTreeOps(MountId mountId, long exceptTransferId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                "SELECT COUNT(*) FROM transfers WHERE mount_id = @m AND kind IN (3, 4) AND state IN (0, 1) AND id <> @i",
+                ("m", mountId), ("i", exceptTransferId));
+            return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
         }
     }
 

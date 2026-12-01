@@ -30,6 +30,7 @@ var plainSettings = [
     value: 'Server=tcp:${sqlServerFqdn},1433;Database=${sqlDatabaseName};Authentication=Active Directory Default;User Id=${identityClientId};Encrypt=True;TrustServerCertificate=False'
   }
   { name: 'ConnectionStrings__blobs', value: blobEndpoint }
+  // Trusted-proxy settings for the client address behind cloudflared go here once the API names them.
 ]
 
 var secretEnv = [for s in secretSettings: {
