@@ -1,0 +1,48 @@
+using Drive.Contracts;
+
+namespace Drive.Client;
+
+/// <summary>Tuning for <see cref="DriveApiClient"/>. The defaults suit a person on a normal connection.</summary>
+public sealed class DriveClientOptions
+{
+    /// <summary>Sent as <c>Drive-Client-Version</c> on every request.</summary>
+    public string ClientVersion { get; set; } = DriveVersion.Current;
+
+    /// <summary>Limit for an ordinary call, including reading its response.</summary>
+    public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Limit for a chunk upload, and for each wait on a chunk download. A download may take longer
+    /// than this in total; it fails only if no bytes arrive for this long.
+    /// </summary>
+    public TimeSpan TransferTimeout { get; set; } = TimeSpan.FromMinutes(2);
+
+    /// <summary>How long the server holds a change feed request open. It is a contract constant; tests shrink it.</summary>
+    public TimeSpan LongPollHold { get; set; } = TimeSpan.FromSeconds(DriveLimits.LongPollSeconds);
+
+    /// <summary>Extra time on top of <see cref="LongPollHold"/> before the client gives up on the call.</summary>
+    public TimeSpan LongPollGrace { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>Tries per idempotent call, counting the first.</summary>
+    public int MaxAttempts { get; set; } = 3;
+
+    /// <summary>The first retry waits about this long; each later one doubles it.</summary>
+    public TimeSpan RetryBaseDelay { get; set; } = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>No retry waits longer than this, even when the server asks for more.</summary>
+    public TimeSpan RetryMaxDelay { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>An access token this close to expiry is refreshed before use rather than after a 401.</summary>
+    public TimeSpan RefreshSkew { get; set; } = TimeSpan.FromSeconds(30);
+
+    internal void Validate()
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(ClientVersion);
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxAttempts, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(RequestTimeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(TransferTimeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(LongPollHold, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(RetryBaseDelay, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(RetryMaxDelay, TimeSpan.Zero);
+    }
+}
