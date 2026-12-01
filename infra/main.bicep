@@ -9,8 +9,8 @@ targetScope = 'subscription'
 @maxLength(8)
 param environmentName string
 
-@description('Region for every resource.')
-param location string
+@description('Region for every resource. Defaults to the region the deployment was started in (az deployment sub create --location).')
+param location string = deployment().location
 
 @description('Keeps globally unique names (storage, SQL, Key Vault) distinct per subscription and environment.')
 @minLength(3)
@@ -349,6 +349,7 @@ output sqlServerName string = sql.outputs.name
 output sqlServerFqdn string = sql.outputs.fqdn
 output sqlDatabaseName string = sql.outputs.databaseName
 output logAnalyticsWorkspaceName string = monitoring.outputs.workspaceName
+output logAnalyticsWorkspaceCustomerId string = monitoring.outputs.workspaceCustomerId
 output apiIdentityName string = identities.outputs.api.name
 output apiIdentityClientId string = identities.outputs.api.clientId
 output opsIdentityName string = identities.outputs.ops.name
