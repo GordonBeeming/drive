@@ -32,6 +32,12 @@ internal sealed partial class MountEngine
         {
             while (!ct.IsCancellationRequested)
             {
+                if (_signedOut)
+                {
+                    await WaitForSignInAsync(ct).ConfigureAwait(false);
+                    continue;
+                }
+
                 if (running.Count >= _ctx.Options.TransferConcurrency * 2)
                 {
                     await _doneSignal.WaitAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
@@ -68,7 +74,24 @@ internal sealed partial class MountEngine
                     _ = batchTask.ContinueWith(t => running.TryRemove(t, out _), TaskScheduler.Default);
                 }
 
-                var singles = claimed.Where(t => t.Kind is not (TransferKind.Upload or TransferKind.CreateFolder)).ToList();
+                // Deletes and renames change what names exist, so they run one after another in the order they were
+                // queued; run side by side, a create could reach the server before the delete that frees its name.
+                var treeOps = claimed.Where(t => t.Kind is TransferKind.Delete or TransferKind.Rename)
+                    .OrderByDescending(t => t.Priority).ThenBy(t => t.Id).ToList();
+                foreach (var transfer in treeOps)
+                {
+                    Task chained;
+                    lock (_busyLock)
+                    {
+                        chained = _treeChain = ChainTreeOpAsync(_treeChain, transfer, ct);
+                    }
+
+                    running[chained] = 0;
+                    _ = chained.ContinueWith(t => running.TryRemove(t, out _), TaskScheduler.Default);
+                }
+
+                var singles = claimed.Where(t => t.Kind is not (TransferKind.Upload or TransferKind.CreateFolder
+                    or TransferKind.Delete or TransferKind.Rename)).ToList();
                 var leases = await PrefetchLeasesAsync(singles, ct).ConfigureAwait(false);
                 foreach (var transfer in singles)
                 {
@@ -87,6 +110,37 @@ internal sealed partial class MountEngine
             await Task.WhenAll(running.Keys).ConfigureAwait(false);
         }
     }
+
+    private async Task ChainTreeOpAsync(Task previous, TransferRow transfer, CancellationToken ct)
+    {
+        // RunTransferAsync settles its own failures, so the chain never carries an exception forward.
+        await previous.ConfigureAwait(false);
+        await RunTransferAsync(transfer, new Dictionary<NodeId, PrefetchedLease>(), ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The queue is paused while the session is signed out; it resumes as soon as the API accepts the session again.</summary>
+    private async Task WaitForSignInAsync(CancellationToken ct)
+    {
+        var attempt = 0;
+        while (_signedOut && !ct.IsCancellationRequested)
+        {
+            await Task.Delay(Backoff.Delay(attempt++, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap), _ctx.Options.TimeProvider, ct)
+                .ConfigureAwait(false);
+            try
+            {
+                await Api.WhoAmIAsync(ct).ConfigureAwait(false);
+                _signedOut = false;
+                _log.LogInformation("The session is signed in again; the queue resumes.");
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && (Failure.IsUnauthorized(ex) || Failure.IsOffline(ex)))
+            {
+                _log.LogDebug(ex, "Still not signed in.");
+            }
+        }
+    }
+
+    /// <summary>Whether another delete or rename is still queued or running, so a name that looks taken may be about to be free.</summary>
+    private bool TreeOpsPending(long exceptTransferId) => Store.CountPendingTreeOps(MountId, exceptTransferId) > 0;
 
     /// <summary>
     /// Asks for the leases of a whole claimed batch in as few calls as the limit allows. A node the call refuses is
@@ -235,7 +289,15 @@ internal sealed partial class MountEngine
     private void HandleTransferFailure(TransferRow transfer, Exception ex)
     {
         var reason = Failure.Describe(ex);
-        var retryable = Failure.IsOffline(ex) || ex is PendingUploadException
+        var unauthorized = Failure.IsUnauthorized(ex);
+        if (unauthorized)
+        {
+            _signedOut = true;
+        }
+
+        // Waiting is not failing: being offline, being throttled, being signed out and a file another device is
+        // uploading all end by themselves, so none of them uses up an attempt.
+        var retryable = Failure.IsOffline(ex) || ex is PendingUploadException || unauthorized || Failure.IsRateLimited(ex)
             || ex is DriveApiException { Code: ErrorCodes.PendingUpload };
         var giveUp = Failure.IsPermanent(ex) || (!retryable && transfer.Attempts + 1 >= _ctx.Options.MaxAttempts);
 
@@ -247,6 +309,11 @@ internal sealed partial class MountEngine
         else
         {
             var delay = Backoff.Delay(transfer.Attempts, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap);
+            if (Failure.RetryAfter(ex) is { } asked && asked > delay)
+            {
+                delay = asked;
+            }
+
             _log.LogWarning(ex, "Transfer {Kind} for node {Node} failed; retrying in {Delay}.", transfer.Kind, transfer.NodeId, delay);
             Store.Retry(transfer, _ctx.NowMs + (long)delay.TotalMilliseconds, countAttempt: !retryable, reason);
         }
@@ -333,6 +400,12 @@ internal sealed partial class MountEngine
             }
             catch (DriveApiException ex) when (ex.Code == ErrorCodes.NameConflict)
             {
+                if (TreeOpsPending(transfer.Id))
+                {
+                    // A delete or rename queued before this one may be about to free the name.
+                    throw new RescheduleException(_ctx.NowMs + 200);
+                }
+
                 await WithTreeLockAsync(() => RelocateRowAsConflictAsync(row, ct), ct).ConfigureAwait(false);
             }
         }

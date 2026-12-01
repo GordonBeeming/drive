@@ -41,6 +41,9 @@ internal sealed partial class MountEngine
         public LocalState Snapshot { get; } = snapshot;
 
         public UploadPlan Plan { get; set; } = plan;
+
+        /// <summary>Whether this device held the file's lease: it had synced content for it before the edit.</summary>
+        public bool HeldLease { get; init; }
     }
 
     /// <summary>The transfers of one batch that have reached a final answer, so a batch-wide failure can settle the rest.</summary>
@@ -248,7 +251,7 @@ internal sealed partial class MountEngine
             plan = new UploadPlan(UploadSessionId.New(), node.VersionNumber, chunks.Hash, chunks.Size, ToRefs(chunks), false);
         }
 
-        return new UploadItem(transfer, node, path, chunks, after, plan);
+        return new UploadItem(transfer, node, path, chunks, after, plan) { HeldLease = Store.GetChunks(MountId, node.NodeId).Count > 0 };
     }
 
     // ---- folders ----
@@ -303,6 +306,11 @@ internal sealed partial class MountEngine
                     {
                         Store.SetRemoteCreated(MountId, slice[i].NodeId);
                     }
+                    else if (result.ErrorCode == ErrorCodes.NameConflict && TreeOpsPending(0))
+                    {
+                        // A delete or rename still queued may be about to free the name; try again once it has run.
+                        errors[slice[i].NodeId] = ErrorCodes.NameConflict;
+                    }
                     else if (result.ErrorCode == ErrorCodes.NameConflict)
                     {
                         // Someone else made a node with this name first. Ours moves aside under a conflict name.
@@ -331,7 +339,8 @@ internal sealed partial class MountEngine
             else
             {
                 var reason = errors.TryGetValue(row.NodeId, out var code) ? code : "the folder could not be created";
-                FinishRetry(state, transfer, RetryAt(transfer, true), true, reason);
+                var waiting = code is ErrorCodes.NameConflict || (code is not null && Failure.IsTransientCode(code));
+                FinishRetry(state, transfer, RetryAt(transfer, true), !waiting, reason);
             }
         }
 
@@ -417,6 +426,14 @@ internal sealed partial class MountEngine
             var result = response.Items[i];
             if (result.ErrorCode is null)
             {
+                if (item.HeldLease && result.Lease?.PreviousHolder is { } previous && previous != _ctx.DeviceId)
+                {
+                    // Another device held the file just before this declare took it back: ours was taken while this
+                    // edit waited. It is kept as a conflict copy, as an edit made without the lease always is.
+                    await GiveUpLostLeaseAsync(item, state, ct).ConfigureAwait(false);
+                    continue;
+                }
+
                 item.Plan = item.Plan with { Declared = true };
                 accepted.Add(item);
                 continue;
@@ -439,6 +456,30 @@ internal sealed partial class MountEngine
 
         var unreadable = await SendChunksAsync(accepted, new HashSet<ContentHash>(response.MissingChunks), state, ct).ConfigureAwait(false);
         await CommitAsync(accepted.Where(i => !unreadable.Contains(i)).ToList(), state, ct).ConfigureAwait(false);
+    }
+
+    private async Task GiveUpLostLeaseAsync(UploadItem item, BatchState state, CancellationToken ct)
+    {
+        try
+        {
+            await Api.AbortUploadAsync(item.Plan.SessionId, ct).ConfigureAwait(false);
+        }
+        catch (DriveApiException ex)
+        {
+            _log.LogWarning(ex, "Could not abort the upload of {Path} after losing its lease; it will expire.", item.Path);
+        }
+
+        await ResolveUploadConflictAsync(item.Node.NodeId, ct).ConfigureAwait(false);
+        try
+        {
+            await Api.ReleaseLeaseAsync(item.Node.NodeId, ct).ConfigureAwait(false);
+        }
+        catch (DriveApiException ex)
+        {
+            _log.LogWarning(ex, "Could not release the lease on {Path}; it will expire.", item.Path);
+        }
+
+        FinishDone(state, item.Transfer);
     }
 
     private async Task HandleDeclareErrorAsync(UploadItem item, string code, BatchState state, CancellationToken ct)
@@ -466,6 +507,11 @@ internal sealed partial class MountEngine
                 FinishDone(state, transfer);
                 break;
 
+            case ErrorCodes.NameConflict when TreeOpsPending(0):
+                // A delete or rename still queued may be about to free the name.
+                FinishRetry(state, transfer, _ctx.NowMs + 200, false, code);
+                break;
+
             case ErrorCodes.NameConflict:
                 if (Store.GetNode(MountId, item.Node.NodeId) is { } row)
                 {
@@ -485,7 +531,12 @@ internal sealed partial class MountEngine
                 break;
 
             default:
-                FinishRetry(state, transfer, RetryAt(transfer, true), true, code);
+                if (code is ErrorCodes.Unauthorized)
+                {
+                    _signedOut = true;
+                }
+
+                FinishRetry(state, transfer, RetryAt(transfer, true), !Failure.IsTransientCode(code), code);
                 break;
         }
     }
@@ -654,7 +705,12 @@ internal sealed partial class MountEngine
                 break;
 
             default:
-                FinishRetry(state, transfer, RetryAt(transfer, true), true, code);
+                if (code is ErrorCodes.Unauthorized)
+                {
+                    _signedOut = true;
+                }
+
+                FinishRetry(state, transfer, RetryAt(transfer, true), !Failure.IsTransientCode(code), code);
                 break;
         }
     }

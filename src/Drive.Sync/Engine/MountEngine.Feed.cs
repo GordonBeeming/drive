@@ -153,6 +153,11 @@ internal sealed partial class MountEngine
             catch (Exception ex)
             {
                 var delay = Backoff.Delay(failures++, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap);
+                if (Failure.RetryAfter(ex) is { } asked && asked > delay)
+                {
+                    delay = asked;
+                }
+
                 _log.LogWarning(ex, "The change feed failed; retrying in {Delay}.", delay);
                 await Task.Delay(delay, _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
             }
@@ -404,7 +409,13 @@ internal sealed partial class MountEngine
 
         if (fromThisDevice)
         {
-            // Our own commit; the upload that made it records the version itself.
+            // Our own commit. An upload in flight records the version itself; one whose answer was lost left the file
+            // dirty against the old version, and the next upload must be based on the one the server now has.
+            if (row.State is NodeState.Dirty or NodeState.Uploading)
+            {
+                Store.SetServerVersion(MountId, row.NodeId, version.Id, version.Number, version.Hash, version.Size);
+            }
+
             return;
         }
 
@@ -463,6 +474,20 @@ internal sealed partial class MountEngine
         {
             // Hash the bytes: an adapter can call a file dirty after a touch that changed nothing.
             var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
+            if (newer is not null && chunks.Hash == newer.Hash)
+            {
+                // The local bytes are the newer version itself (for instance our own commit seen again after a
+                // re-list): adopt it instead of making a copy of a file that already is the server's.
+                await _adapter.MarkCleanAsync(path, ct).ConfigureAwait(false);
+                Store.InTransaction(() =>
+                {
+                    Store.SetContent(MountId, row.NodeId, NodeState.Hot, newer.Id, newer.Number, newer.Hash, newer.Size, _ctx.NowMs);
+                    Store.ReplaceChunks(MountId, row.NodeId, ToRefs(chunks));
+                    Store.DeleteQueuedTransfers(MountId, row.NodeId, TransferKind.Upload);
+                });
+                return;
+            }
+
             dirty = row.VersionNumber == 0 || chunks.Hash != row.Hash;
         }
 
