@@ -56,7 +56,7 @@ public sealed class DaemonCommandTests
     public async Task Status_without_a_running_service_still_prints_what_it_knows_and_exits_1()
     {
         using var cli = new CliHarness();
-        cli.DaemonDown = new DaemonNotRunningException("/x/control.sock", new IOException());
+        cli.DaemonDown = new DaemonNotRunningException("/x", new IOException());
 
         var code = await cli.RunAsync("status");
 
@@ -135,7 +135,7 @@ public sealed class DaemonCommandTests
     public async Task Commands_that_need_the_service_exit_1_with_a_clear_message_when_it_is_down(params string[] args)
     {
         using var cli = new CliHarness();
-        cli.DaemonDown = new DaemonNotRunningException("/x/control.sock", new IOException());
+        cli.DaemonDown = new DaemonNotRunningException("/x", new IOException());
 
         Assert.Equal(ExitCodes.Failure, await cli.RunAsync(args));
         Assert.Contains("The sync service is not running", cli.Console.StdErr);

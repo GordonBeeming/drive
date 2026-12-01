@@ -1,6 +1,7 @@
 using Drive.Client.Storage;
 using Drive.Contracts;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Drive.Cli.Tests.Support;
@@ -10,10 +11,10 @@ internal sealed class CliHarnessForHost : IDisposable
 {
     private readonly string _root;
 
-    public CliHarnessForHost(string root, bool signedIn)
+    public CliHarnessForHost(string root, bool signedIn, string? stateDirectory = null)
     {
         _root = root;
-        StateDirectory = Path.Combine(root, "state");
+        StateDirectory = stateDirectory ?? Path.Combine(root, "state");
         Directory.CreateDirectory(StateDirectory);
         Paths = new DrivePaths(HostPlatform.Linux, root, name => name == "DRIVE_STATE_DIR" ? StateDirectory : null);
         Tokens = new InMemoryTokenStore();
@@ -57,6 +58,8 @@ internal sealed class CliHarnessForHost : IDisposable
 
     public SessionStatus? ReadSession() => new SessionStatusFile(Path.Combine(StateDirectory, "session.json")).Read();
 
+    public ILoggerFactory LoggerFactory { get; set; } = NullLoggerFactory.Instance;
+
     public RunningHost Start()
     {
         var context = new CliContext
@@ -85,7 +88,7 @@ internal sealed class CliHarnessForHost : IDisposable
             MachineName = "host-test",
             PlatformName = "linux",
         };
-        var host = new DaemonHost(context, NullLoggerFactory.Instance);
+        var host = new DaemonHost(context, LoggerFactory) { RetryDelay = TimeSpan.FromMilliseconds(100) };
         host.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
         return new RunningHost(host);
     }

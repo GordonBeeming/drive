@@ -4,6 +4,7 @@ using Drive.Contracts;
 using Drive.Contracts.Client;
 using Drive.Contracts.Errors;
 using Drive.Sync;
+using Drive.Sync.Control;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -22,7 +23,9 @@ internal sealed class DaemonHost : BackgroundService
     private static readonly Uri SignedOutAddress = new("https://not-signed-in.invalid");
 
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
-    private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(10);
+
+    /// <summary>How long a failed step waits before the next attempt. Tests shorten it.</summary>
+    internal TimeSpan RetryDelay { get; init; } = TimeSpan.FromSeconds(10);
 
     private readonly CliContext _context;
     private readonly ILoggerFactory _loggerFactory;
@@ -65,9 +68,16 @@ internal sealed class DaemonHost : BackgroundService
                 {
                     throw;
                 }
+                catch (ControlSocketPathException ex)
+                {
+                    // No retry can shorten the path. Say so once and idle, rather than repeat the same
+                    // failure every few seconds or exit and have the service manager restart into it.
+                    _log.LogError("The control socket cannot be created: {Message} Set a shorter DRIVE_STATE_DIR and restart the service.", ex.Message);
+                    await Task.Delay(Timeout.Infinite, stoppingToken).ConfigureAwait(false);
+                }
                 catch (Exception ex) when (ex is DriveApiException or DriveConnectionException or TokenStoreException
                     or UsageException or InvalidDataException or IOException or DaemonNotRunningException
-                    or AdapterUnavailableException or Drive.Sync.Control.ControlException or Drive.Sync.Engine.SyncRequestException
+                    or AdapterUnavailableException or ControlException or Drive.Sync.Engine.SyncRequestException
                     or InvalidOperationException)
                 {
                     // Anything the next attempt could fix: the API not answering yet, a stale device id, a bad

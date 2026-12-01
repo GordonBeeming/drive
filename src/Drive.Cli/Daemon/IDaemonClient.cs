@@ -1,4 +1,3 @@
-using System.Net.Sockets;
 using Drive.Sync.Control;
 using Drive.Sync.Rules;
 
@@ -31,23 +30,28 @@ internal static class DaemonConnection
 {
     public static async Task<IDaemonClient> ConnectAsync(string stateDirectory, CancellationToken cancellationToken)
     {
-        var socketPath = DaemonControlClient.SocketPathFor(stateDirectory);
         try
         {
-            return new SocketDaemonClient(await DaemonControlClient.ConnectAsync(socketPath, cancellationToken).ConfigureAwait(false));
+            return new SocketDaemonClient(await DaemonControlClient.ConnectToStateDirectoryAsync(stateDirectory, cancellationToken).ConfigureAwait(false));
         }
-        catch (Exception ex) when (ex is SocketException or FileNotFoundException or DirectoryNotFoundException)
+        catch (ControlSocketPathException ex)
         {
-            throw new DaemonNotRunningException(socketPath, ex);
+            throw new CommandFailedException(
+                $"The state directory '{stateDirectory}' is too long for the sync service's control socket ({ex.Message}). Use a shorter state directory, for example by setting DRIVE_STATE_DIR.",
+                ex);
+        }
+        catch (ControlException ex) when (ex.Code == ControlErrors.Unreachable)
+        {
+            throw new DaemonNotRunningException(stateDirectory, ex);
         }
     }
 }
 
 /// <summary>Nothing is listening on the control socket. The commands that need the daemon exit 1 with this message.</summary>
-internal sealed class DaemonNotRunningException(string socketPath, Exception inner)
+internal sealed class DaemonNotRunningException(string stateDirectory, Exception inner)
     : Exception("The sync service is not running. Start it with 'drive service start' (or 'drive service run' in a terminal), then try again.", inner)
 {
-    public string SocketPath { get; } = socketPath;
+    public string StateDirectory { get; } = stateDirectory;
 }
 
 internal sealed class SocketDaemonClient(DaemonControlClient inner) : IDaemonClient
