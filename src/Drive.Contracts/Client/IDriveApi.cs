@@ -127,4 +127,24 @@ public interface IDriveApi
     /// disposes; the caller verifies the bytes against <paramref name="hash"/>.
     /// </summary>
     Task<Stream> OpenChunkAsync(MountId mountId, ContentHash hash, CancellationToken cancellationToken);
+
+    // Batches
+
+    /// <summary><c>POST /v1/mounts/{mountId}/nodes/batch</c>: up to <see cref="DriveLimits.BatchNodesMax"/> creates, answered per item.</summary>
+    Task<BatchCreateNodesResponse> CreateNodesAsync(MountId mountId, BatchCreateNodesRequest request, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// <c>POST /v1/mounts/{mountId}/uploads/batch</c>: creates missing file nodes, takes or confirms the lease and
+    /// declares the intent for up to <see cref="DriveLimits.BatchIntentsMax"/> files, answered per item.
+    /// </summary>
+    Task<BatchDeclareIntentsResponse> DeclareIntentsAsync(MountId mountId, BatchDeclareIntentsRequest request, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// <c>PUT /v1/mounts/{mountId}/chunks</c>: a chunk pack not tied to one session. A chunk is accepted only
+    /// when an open upload of the calling device in this mount lists it.
+    /// </summary>
+    Task<MountChunkUploadResponse> UploadMountChunksAsync(MountId mountId, Stream pack, CancellationToken cancellationToken);
+
+    /// <summary><c>POST /v1/mounts/{mountId}/uploads/commit-batch</c>: commits up to <see cref="DriveLimits.BatchCommitMax"/> sessions, answered per item.</summary>
+    Task<BatchCommitResponse> CommitUploadsAsync(MountId mountId, BatchCommitRequest request, CancellationToken cancellationToken);
 }

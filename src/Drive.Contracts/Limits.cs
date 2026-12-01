@@ -30,6 +30,18 @@ public static class DriveLimits
     /// <summary>Most nodes in one batch lease request.</summary>
     public const int LeaseBatchMax = 1_000;
 
+    /// <summary>Most items in one batch node create.</summary>
+    public const int BatchNodesMax = 500;
+
+    /// <summary>Most uploads declared in one batch.</summary>
+    public const int BatchIntentsMax = 500;
+
+    /// <summary>Most chunk entries across all items of one batch of declared uploads.</summary>
+    public const int BatchChunkRefsMax = 100_000;
+
+    /// <summary>Most sessions committed in one batch.</summary>
+    public const int BatchCommitMax = 500;
+
     /// <summary>Longest the API holds a change feed request open before answering with an empty page.</summary>
     public const int LongPollSeconds = 25;
 

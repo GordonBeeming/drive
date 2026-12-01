@@ -951,4 +951,139 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public Task<MemberInfo> ShareMountAsync(MountId mountId, ShareMountRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
 
     public Task RemoveMemberAsync(MountId mountId, UserId userId, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    // Batch routes, composed from the single-item calls above so the two paths cannot drift apart.
+
+    public async Task<BatchCreateNodesResponse> CreateNodesAsync(MountId mountId, BatchCreateNodesRequest request, CancellationToken cancellationToken)
+    {
+        var items = new List<BatchCreateNodeItem>();
+        foreach (var item in request.Items)
+        {
+            try
+            {
+                items.Add(new BatchCreateNodeItem(item.Id, await CreateNodeAsync(mountId, item, cancellationToken), null));
+            }
+            catch (DriveApiException ex)
+            {
+                items.Add(new BatchCreateNodeItem(item.Id, null, ex.Code));
+            }
+        }
+
+        return new BatchCreateNodesResponse(items);
+    }
+
+    public async Task<BatchDeclareIntentsResponse> DeclareIntentsAsync(MountId mountId, BatchDeclareIntentsRequest request, CancellationToken cancellationToken)
+    {
+        var results = new List<BatchIntentResult>();
+        var missing = new List<ContentHash>();
+        foreach (var item in request.Items)
+        {
+            try
+            {
+                if (item.Create is { } create)
+                {
+                    try
+                    {
+                        await CreateNodeAsync(mountId, new CreateNodeRequest(item.NodeId, create.ParentId, create.Name, NodeKind.File), cancellationToken);
+                    }
+                    catch (DriveApiException ex) when (ex.Code == ErrorCodes.AlreadyExists)
+                    {
+                        // The node is already there; the create part of the item has nothing to do.
+                    }
+                }
+
+                var lease = await RequestLeaseAsync(item.NodeId, cancellationToken);
+                var intent = await DeclareIntentAsync(
+                    item.NodeId,
+                    new DeclareIntentRequest(item.UploadSessionId, item.BaseVersion, item.Hash, item.Size, item.Chunks),
+                    cancellationToken);
+                missing.AddRange(intent.MissingChunks.Where(h => !missing.Contains(h)));
+                results.Add(new BatchIntentResult(item.UploadSessionId, item.NodeId, intent.ExpiresAt, lease with { State = LeaseState.Declared }, null));
+            }
+            catch (DriveApiException ex)
+            {
+                results.Add(new BatchIntentResult(item.UploadSessionId, item.NodeId, null, null, ex.Code));
+            }
+        }
+
+        return new BatchDeclareIntentsResponse(results, missing);
+    }
+
+    public async Task<BatchCommitResponse> CommitUploadsAsync(MountId mountId, BatchCommitRequest request, CancellationToken cancellationToken)
+    {
+        var items = new List<BatchCommitItem>();
+        foreach (var id in request.UploadSessionIds)
+        {
+            try
+            {
+                var result = await CommitUploadAsync(id, cancellationToken);
+                if (request.ReleaseLeases)
+                {
+                    await ReleaseLeaseAsync(result.Node.Id, cancellationToken);
+                }
+
+                items.Add(new BatchCommitItem(id, result, null, null));
+            }
+            catch (DriveApiException ex)
+            {
+                items.Add(new BatchCommitItem(id, null, ex.Code, ex.Problem.MissingChunks));
+            }
+        }
+
+        return new BatchCommitResponse(items);
+    }
+
+    public async Task<MountChunkUploadResponse> UploadMountChunksAsync(MountId mountId, Stream pack, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(UploadMountChunksAsync), cancellationToken);
+        using var buffered = new MemoryStream();
+        await pack.CopyToAsync(buffered, cancellationToken);
+        if (buffered.Length > DriveLimits.RequestMaxBytes)
+        {
+            throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
+        }
+
+        buffered.Position = 0;
+        var entries = new List<ChunkPackEntry>();
+        try
+        {
+            await foreach (var entry in ChunkPackReader.ReadAsync(buffered, cancellationToken))
+            {
+                entries.Add(entry);
+            }
+        }
+        catch (ChunkPackException ex)
+        {
+            throw FakeDriveServer.Problem(ex.ErrorCode, ex.Message);
+        }
+
+        return server.WithMount(mountId, m =>
+        {
+            var stored = new List<ContentHash>();
+            var present = new List<ContentHash>();
+            foreach (var entry in entries)
+            {
+                var listed = m.Sessions.Values.Any(s =>
+                    s.Device == Device && s.State == UploadState.Open && s.Request.Chunks.Any(c => c.Hash == entry.Hash));
+                if (!listed)
+                {
+                    throw FakeDriveServer.Problem(ErrorCodes.InvalidRequest, "No open upload of this device lists a chunk.");
+                }
+
+                if (m.Chunks.ContainsKey(entry.Hash))
+                {
+                    present.Add(entry.Hash);
+                }
+                else
+                {
+                    m.Chunks[entry.Hash] = entry.Payload.ToArray();
+                    stored.Add(entry.Hash);
+                }
+            }
+
+            server.Count(x => x.AddChunkBytes(entries.Sum(e => (long)e.Payload.Length), (int)buffered.Length));
+            return new MountChunkUploadResponse(stored, present);
+        });
+    }
+
 }

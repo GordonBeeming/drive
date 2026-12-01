@@ -266,6 +266,66 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             true,
             cancellationToken);
 
+    // Batches
+
+    public Task<BatchCreateNodesResponse> CreateNodesAsync(MountId mountId, BatchCreateNodesRequest request, CancellationToken cancellationToken) =>
+        JsonAsync(
+            HttpMethod.Post,
+            Routes.MountNodesBatch(mountId),
+            Body(request, DriveJsonContext.Default.BatchCreateNodesRequest),
+            DriveJsonContext.Default.BatchCreateNodesResponse,
+            Idempotent(RequestTimeout),
+            true,
+            cancellationToken);
+
+    public Task<BatchDeclareIntentsResponse> DeclareIntentsAsync(MountId mountId, BatchDeclareIntentsRequest request, CancellationToken cancellationToken) =>
+        JsonAsync(
+            HttpMethod.Post,
+            Routes.MountIntentsBatch(mountId),
+            Body(request, DriveJsonContext.Default.BatchDeclareIntentsRequest),
+            DriveJsonContext.Default.BatchDeclareIntentsResponse,
+            Idempotent(RequestTimeout),
+            true,
+            cancellationToken);
+
+    public Task<MountChunkUploadResponse> UploadMountChunksAsync(MountId mountId, Stream pack, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(pack);
+
+        // Re-sending a chunk is a no-op, so a retry is safe when the pack can be read again from where it started.
+        var policy = pack.CanSeek
+            ? new CallPolicy(_options.TransferTimeout, _options.MaxAttempts)
+            : Calls.Once(_options.TransferTimeout);
+        var start = pack.CanSeek ? pack.Position : 0;
+
+        return JsonAsync(
+            HttpMethod.Put,
+            Routes.MountChunks(mountId),
+            () =>
+            {
+                if (pack.CanSeek)
+                {
+                    pack.Position = start;
+                }
+
+                return new PackContent(pack, DriveMediaTypes.ChunkPack);
+            },
+            DriveJsonContext.Default.MountChunkUploadResponse,
+            policy,
+            true,
+            cancellationToken);
+    }
+
+    public Task<BatchCommitResponse> CommitUploadsAsync(MountId mountId, BatchCommitRequest request, CancellationToken cancellationToken) =>
+        JsonAsync(
+            HttpMethod.Post,
+            Routes.MountCommitBatch(mountId),
+            Body(request, DriveJsonContext.Default.BatchCommitRequest),
+            DriveJsonContext.Default.BatchCommitResponse,
+            Idempotent(RequestTimeout),
+            true,
+            cancellationToken);
+
     public Task<UploadStatus> GetUploadAsync(UploadSessionId uploadSessionId, CancellationToken cancellationToken) =>
         JsonAsync(HttpMethod.Get, Routes.Upload(uploadSessionId), null, DriveJsonContext.Default.UploadStatus, Idempotent(RequestTimeout), true, cancellationToken);
 

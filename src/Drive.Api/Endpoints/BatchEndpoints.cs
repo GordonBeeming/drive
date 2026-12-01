@@ -1,0 +1,706 @@
+using System.Security.Claims;
+using System.Text.Json;
+using Drive.Api.Data;
+using Drive.Api.Infrastructure;
+using Drive.Api.Storage;
+using Drive.Contracts;
+using Drive.Contracts.Errors;
+using Drive.Contracts.Mounts;
+using Drive.Contracts.Nodes;
+using Drive.Contracts.Sync;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+
+namespace Drive.Api.Endpoints;
+
+/// <summary>
+/// The batch routes: many nodes, uploads and commits per request, one mount-lock acquisition each. They apply the
+/// rules of the single-item routes item by item, from data loaded once, and report a refused item in its own
+/// result instead of failing the call.
+/// </summary>
+public static class BatchEndpoints
+{
+    private const int BatchBodyMaxBytes = 16 * 1024 * 1024;
+
+    public static void MapBatches(this IEndpointRouteBuilder app)
+    {
+        app.MapPost(Routes.MountNodesBatchTemplate, CreateNodesAsync).WithMetadata(new RequestSizeLimitAttribute(BatchBodyMaxBytes));
+        app.MapPost(Routes.MountIntentsBatchTemplate, DeclareIntentsAsync).WithMetadata(new RequestSizeLimitAttribute(BatchBodyMaxBytes));
+        app.MapPut(Routes.MountChunksTemplate, UploadChunksAsync).WithMetadata(new RequestSizeLimitAttribute(DriveLimits.RequestMaxBytes));
+        app.MapPost(Routes.MountCommitBatchTemplate, CommitAsync);
+    }
+
+    private sealed class NameRow
+    {
+        public Guid ParentId { get; set; }
+
+        public string Name { get; set; } = string.Empty;
+    }
+
+    private static string ErrorOf(ApiException ex) => ex.Code;
+
+    /// <summary>Names that already exist among the live children of the given parents, from one query.</summary>
+    private static async Task<HashSet<(Guid Parent, string Name)>> TakenNamesAsync(
+        DriveDbContext db, Guid mountId, IEnumerable<(Guid Parent, string Name)> pairs, CancellationToken ct)
+    {
+        var distinct = pairs.Distinct().ToList();
+        if (distinct.Count == 0)
+        {
+            return [];
+        }
+
+        var json = JsonSerializer.Serialize(distinct.Select(p => new { p = p.Parent, n = p.Name }));
+        var rows = await db.Database.SqlQuery<NameRow>($"""
+            SELECT n.ParentId AS ParentId, n.Name AS Name
+            FROM Nodes n
+            JOIN OPENJSON({json}) WITH (p uniqueidentifier '$.p', n nvarchar(255) '$.n') j
+              ON n.ParentId = j.p AND n.Name = j.n COLLATE Latin1_General_100_BIN2
+            WHERE n.MountId = {mountId} AND n.DeletedAt IS NULL
+            """).ToListAsync(ct).ConfigureAwait(false);
+        return rows.Select(r => (r.ParentId, r.Name)).ToHashSet();
+    }
+
+    private sealed record KnownNode(Guid Id, Guid MountId, bool Deleted, NodeKind Kind, Guid? ParentId, string Name, Guid? CurrentVersionId);
+
+    private static async Task<Dictionary<Guid, KnownNode>> KnownNodesAsync(DriveDbContext db, IReadOnlyCollection<Guid> ids, CancellationToken ct)
+    {
+        var list = ids.Distinct().ToList();
+        return (await db.Nodes
+            .Where(n => list.Contains(n.Id))
+            .Select(n => new KnownNode(n.Id, n.MountId, n.DeletedAt != null, n.Kind, n.ParentId, n.Name, n.CurrentVersionId))
+            .ToListAsync(ct)
+            .ConfigureAwait(false)).ToDictionary(n => n.Id);
+    }
+
+    // ---- nodes ----
+
+    private static async Task<IResult> CreateNodesAsync(
+        MountId mountId,
+        BatchCreateNodesRequest request,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        await access.RequireMountAsync(caller, mountId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+        var items = request.Items ?? throw ApiException.Invalid("Items is required.");
+        if (items.Count > DriveLimits.BatchNodesMax)
+        {
+            throw ApiException.TooMany("Too many nodes in one batch.", DriveLimits.BatchNodesMax);
+        }
+
+        var device = caller.Device;
+        var results = await work.RunAsync(mountId.Value, async txn =>
+        {
+            var db = txn.Db;
+            var known = await KnownNodesAsync(db, items.Select(i => i.Id.Value).ToList(), ct).ConfigureAwait(false);
+            var batchIds = items.Select(i => i.Id.Value).ToHashSet();
+            var parentIds = items.Select(i => i.ParentId.Value).Where(p => !batchIds.Contains(p)).Distinct().ToList();
+            var parents = await db.Nodes
+                .Where(n => parentIds.Contains(n.Id) && n.MountId == txn.MountId && n.DeletedAt == null)
+                .Select(n => new { n.Id, n.Kind })
+                .ToDictionaryAsync(n => n.Id, n => n.Kind, ct)
+                .ConfigureAwait(false);
+            var taken = await TakenNamesAsync(
+                db, txn.MountId, items.Where(i => !string.IsNullOrEmpty(i.Name)).Select(i => (i.ParentId.Value, i.Name)), ct).ConfigureAwait(false);
+            var versionIds = known.Values.Where(k => k.CurrentVersionId != null).Select(k => k.CurrentVersionId!.Value).ToList();
+            var versions = await db.FileVersions
+                .Where(v => versionIds.Contains(v.Id))
+                .ToDictionaryAsync(v => v.Id, ct)
+                .ConfigureAwait(false);
+
+            var created = new Dictionary<Guid, Node>();
+            var output = new List<BatchCreateNodeItem>(items.Count);
+            foreach (var item in items)
+            {
+                output.Add(Apply(item));
+            }
+
+            return output;
+
+            BatchCreateNodeItem Apply(CreateNodeRequest item)
+            {
+                var id = item.Id.Value;
+                string name;
+                try
+                {
+                    name = NodeNames.Validate(item.Name);
+                    if (!Enum.IsDefined(item.Kind))
+                    {
+                        throw ApiException.Invalid("The kind is not valid.");
+                    }
+                }
+                catch (ApiException ex)
+                {
+                    return new BatchCreateNodeItem(item.Id, null, ErrorOf(ex));
+                }
+
+                NodeKind? parentKind = created.TryGetValue(item.ParentId.Value, out var inBatch)
+                    ? inBatch.Kind
+                    : parents.TryGetValue(item.ParentId.Value, out var loaded) ? loaded : null;
+                if (parentKind is null)
+                {
+                    return new BatchCreateNodeItem(item.Id, null, ErrorCodes.NotFound);
+                }
+
+                if (parentKind != NodeKind.Folder)
+                {
+                    return new BatchCreateNodeItem(item.Id, null, ErrorCodes.InvalidRequest);
+                }
+
+                if (created.TryGetValue(id, out var again))
+                {
+                    return again.ParentId == item.ParentId.Value && again.Name == name && again.Kind == item.Kind
+                        ? new BatchCreateNodeItem(item.Id, again.ToInfo(null), null)
+                        : new BatchCreateNodeItem(item.Id, null, ErrorCodes.AlreadyExists);
+                }
+
+                if (known.TryGetValue(id, out var existing))
+                {
+                    var same = existing.MountId == txn.MountId && !existing.Deleted && existing.ParentId == item.ParentId.Value
+                        && existing.Name == name && existing.Kind == item.Kind;
+                    if (!same)
+                    {
+                        return new BatchCreateNodeItem(item.Id, null, ErrorCodes.AlreadyExists);
+                    }
+
+                    var version = existing.CurrentVersionId is { } vid && versions.TryGetValue(vid, out var v) ? v : null;
+                    return new BatchCreateNodeItem(
+                        item.Id,
+                        new NodeInfo(item.Id, MountId.From(txn.MountId), item.ParentId, name, item.Kind, version?.ToInfo(), txn.Now),
+                        null);
+                }
+
+                if (!taken.Add((item.ParentId.Value, name)))
+                {
+                    return new BatchCreateNodeItem(item.Id, null, ErrorCodes.NameConflict);
+                }
+
+                var node = new Node
+                {
+                    Id = id,
+                    MountId = txn.MountId,
+                    ParentId = item.ParentId.Value,
+                    Name = name,
+                    Kind = item.Kind,
+                    CreatedAt = txn.Now,
+                    UpdatedAt = txn.Now,
+                };
+                db.Nodes.Add(node);
+                created[id] = node;
+                txn.Append(new ChangeSpec(ChangeKind.NodeCreated, device, id, item.ParentId.Value, name, item.Kind));
+                return new BatchCreateNodeItem(item.Id, node.ToInfo(null), null);
+            }
+        }, ct).ConfigureAwait(false);
+
+        return TypedResults.Ok(new BatchCreateNodesResponse(results));
+    }
+
+    // ---- uploads ----
+
+    private sealed record Accepted(BatchIntentItem Item, UploadSession Session, IReadOnlyList<ChunkRef> Chunks);
+
+    private static async Task<IResult> DeclareIntentsAsync(
+        MountId mountId,
+        BatchDeclareIntentsRequest request,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        LeaseService leases,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        await access.RequireMountAsync(caller, mountId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+        var items = request.Items ?? throw ApiException.Invalid("Items is required.");
+        if (items.Count > DriveLimits.BatchIntentsMax)
+        {
+            throw ApiException.TooMany("Too many uploads in one batch.", DriveLimits.BatchIntentsMax);
+        }
+
+        long refs = 0;
+        foreach (var item in items)
+        {
+            refs += item.Chunks?.Count ?? 0;
+            if (refs > DriveLimits.BatchChunkRefsMax)
+            {
+                throw ApiException.TooMany("Too many chunks in one batch.", DriveLimits.BatchChunkRefsMax);
+            }
+        }
+
+        var device = caller.Device;
+        var response = await work.RunAsync(mountId.Value, async txn =>
+        {
+            var db = txn.Db;
+            var nodeIds = items.Select(i => i.NodeId.Value).Distinct().ToList();
+            var sessionIds = items.Select(i => i.UploadSessionId.Value).Distinct().ToList();
+
+            var known = await KnownNodesAsync(db, nodeIds, ct).ConfigureAwait(false);
+            var set = await leases.LoadAsync(txn, nodeIds, ct).ConfigureAwait(false);
+            var existing = (await db.UploadSessions.Where(s => sessionIds.Contains(s.Id)).ToListAsync(ct).ConfigureAwait(false))
+                .ToDictionary(s => s.Id);
+            Dictionary<Guid, int> chunkCounts = existing.Count == 0
+                ? []
+                : await db.UploadSessionChunks
+                    .Where(c => existing.Keys.Contains(c.SessionId))
+                    .GroupBy(c => c.SessionId)
+                    .Select(g => new { g.Key, Count = g.Count() })
+                    .ToDictionaryAsync(g => g.Key, g => g.Count, ct)
+                    .ConfigureAwait(false);
+
+            var creates = items.Where(i => i.Create is not null && !set.Nodes.ContainsKey(i.NodeId.Value)).ToList();
+            var parentIds = creates.Select(i => i.Create!.ParentId.Value).Where(p => !nodeIds.Contains(p)).Distinct().ToList();
+            Dictionary<Guid, NodeKind> parents = parentIds.Count == 0
+                ? []
+                : await db.Nodes
+                    .Where(n => parentIds.Contains(n.Id) && n.MountId == txn.MountId && n.DeletedAt == null)
+                    .Select(n => new { n.Id, n.Kind })
+                    .ToDictionaryAsync(n => n.Id, n => n.Kind, ct)
+                    .ConfigureAwait(false);
+            var taken = await TakenNamesAsync(
+                db, txn.MountId, creates.Where(i => !string.IsNullOrEmpty(i.Create!.Name)).Select(i => (i.Create!.ParentId.Value, i.Create.Name)), ct)
+                .ConfigureAwait(false);
+
+            var created = new Dictionary<Guid, Node>();
+            var usedNodes = new HashSet<Guid>();
+            var accepted = new List<Accepted>();
+            var replayedOpen = new List<Guid>();
+            var results = new List<BatchIntentResult>(items.Count);
+
+            foreach (var item in items)
+            {
+                results.Add(await ApplyAsync(item).ConfigureAwait(false));
+            }
+
+            async Task<BatchIntentResult> ApplyAsync(BatchIntentItem item)
+            {
+                BatchIntentResult Fail(string code) => new(item.UploadSessionId, item.NodeId, null, null, code);
+
+                IReadOnlyList<ChunkRef> chunks;
+                try
+                {
+                    chunks = UploadEndpoints.ValidateIntent(
+                        new DeclareIntentRequest(item.UploadSessionId, item.BaseVersion, item.Hash, item.Size, item.Chunks));
+                }
+                catch (ApiException ex)
+                {
+                    return Fail(ErrorOf(ex));
+                }
+
+                var nodeId = item.NodeId.Value;
+
+                if (existing.TryGetValue(item.UploadSessionId.Value, out var session))
+                {
+                    var same = session.NodeId == nodeId && session.MountId == txn.MountId && session.DeviceId == device
+                        && session.Sha256 == item.Hash.Hex && session.Size == item.Size && session.BaseVersion == item.BaseVersion
+                        && chunkCounts.GetValueOrDefault(session.Id) == chunks.Count;
+                    if (!same)
+                    {
+                        return Fail(ErrorCodes.AlreadyExists);
+                    }
+
+                    if (session.State == UploadState.Open && session.ExpiresAt > txn.Now)
+                    {
+                        replayedOpen.Add(session.Id);
+                        var held = set.Leases.TryGetValue(nodeId, out var l) && set.Nodes.TryGetValue(nodeId, out var n)
+                            ? LeaseService.ToInfo(set, n, l, null)
+                            : null;
+                        return new BatchIntentResult(item.UploadSessionId, item.NodeId, session.ExpiresAt, held, null);
+                    }
+
+                    return session.State == UploadState.Committed
+                        ? new BatchIntentResult(item.UploadSessionId, item.NodeId, session.ExpiresAt, null, null)
+                        : Fail(ErrorCodes.UploadExpired);
+                }
+
+                if (usedNodes.Contains(nodeId))
+                {
+                    return Fail(ErrorCodes.InvalidRequest);
+                }
+
+                if (!set.Nodes.ContainsKey(nodeId))
+                {
+                    if (item.Create is not { } create)
+                    {
+                        return Fail(ErrorCodes.NotFound);
+                    }
+
+                    if (known.ContainsKey(nodeId) || created.ContainsKey(nodeId))
+                    {
+                        return Fail(ErrorCodes.AlreadyExists);
+                    }
+
+                    if (item.BaseVersion != 0)
+                    {
+                        return Fail(ErrorCodes.VersionConflict);
+                    }
+
+                    string name;
+                    try
+                    {
+                        name = NodeNames.Validate(create.Name);
+                    }
+                    catch (ApiException ex)
+                    {
+                        return Fail(ErrorOf(ex));
+                    }
+
+                    NodeKind? parentKind = created.TryGetValue(create.ParentId.Value, out var inBatch)
+                        ? inBatch.Kind
+                        : parents.TryGetValue(create.ParentId.Value, out var loaded) ? loaded : null;
+                    if (parentKind is null)
+                    {
+                        return Fail(ErrorCodes.NotFound);
+                    }
+
+                    if (parentKind != NodeKind.Folder)
+                    {
+                        return Fail(ErrorCodes.InvalidRequest);
+                    }
+
+                    if (!taken.Add((create.ParentId.Value, name)))
+                    {
+                        return Fail(ErrorCodes.NameConflict);
+                    }
+
+                    var node = new Node
+                    {
+                        Id = nodeId,
+                        MountId = txn.MountId,
+                        ParentId = create.ParentId.Value,
+                        Name = name,
+                        Kind = NodeKind.File,
+                        CreatedAt = txn.Now,
+                        UpdatedAt = txn.Now,
+                    };
+                    db.Nodes.Add(node);
+                    created[nodeId] = node;
+                    set.Nodes[nodeId] = new NodeLite(nodeId, NodeKind.File, null, 0);
+                    txn.Append(new ChangeSpec(ChangeKind.NodeCreated, device, nodeId, create.ParentId.Value, name, NodeKind.File));
+                }
+
+                var outcome = await leases.GrantOneAsync(txn, set, nodeId, device, ct).ConfigureAwait(false);
+                if (outcome.ErrorCode is { } leaseError)
+                {
+                    return Fail(leaseError);
+                }
+
+                if (set.Nodes[nodeId].CurrentVersionNumber != item.BaseVersion)
+                {
+                    return Fail(ErrorCodes.VersionConflict);
+                }
+
+                var expires = txn.Now.AddHours(DriveLimits.IntentExpiryHours);
+                var fresh = new UploadSession
+                {
+                    Id = item.UploadSessionId.Value,
+                    NodeId = nodeId,
+                    MountId = txn.MountId,
+                    DeviceId = device,
+                    BaseVersion = item.BaseVersion,
+                    Sha256 = item.Hash.Hex,
+                    Size = item.Size,
+                    State = UploadState.Open,
+                    CreatedAt = txn.Now,
+                    ExpiresAt = expires,
+                };
+                db.UploadSessions.Add(fresh);
+                var lease = set.Leases[nodeId];
+                lease.State = LeaseState.Declared;
+                lease.UploadSessionId = fresh.Id;
+                lease.ExpiresAt = expires;
+                usedNodes.Add(nodeId);
+                accepted.Add(new Accepted(item, fresh, chunks));
+                return new BatchIntentResult(
+                    item.UploadSessionId, item.NodeId, expires, LeaseService.ToInfo(set, set.Nodes[nodeId], lease, null), null);
+            }
+
+            if (accepted.Count > 0)
+            {
+                // A new intent from the holder replaces any earlier one it never finished, for every file at once.
+                var nodesJson = JsonSerializer.Serialize(accepted.Select(a => a.Session.NodeId));
+                await db.Database.ExecuteSqlAsync($"""
+                    UPDATE UploadSessions SET State = {(int)UploadState.Aborted}
+                    WHERE State = {(int)UploadState.Open}
+                      AND NodeId IN (SELECT CONVERT(uniqueidentifier, [value]) FROM OPENJSON({nodesJson}))
+                    """, ct).ConfigureAwait(false);
+            }
+
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+            var rows = accepted.SelectMany(a => a.Chunks.Select((c, i) => new { s = a.Session.Id, o = i, h = c.Hash.Hex, z = c.Size })).ToList();
+            if (rows.Count > 0)
+            {
+                var chunksJson = JsonSerializer.Serialize(rows);
+                await db.Database.ExecuteSqlAsync($"""
+                    INSERT INTO UploadSessionChunks (SessionId, Ordinal, Sha256, Size)
+                    SELECT j.s, j.o, j.h, j.z
+                    FROM OPENJSON({chunksJson}) WITH (s uniqueidentifier '$.s', o int '$.o', h char(64) '$.h', z int '$.z') AS j
+                    """, ct).ConfigureAwait(false);
+            }
+
+            var open = accepted.Select(a => a.Session.Id).Concat(replayedOpen).ToList();
+            var missing = new List<ContentHash>();
+            if (open.Count > 0)
+            {
+                var idsJson = JsonSerializer.Serialize(open);
+                var hashes = await db.Database.SqlQuery<string>($"""
+                    SELECT usc.Sha256 AS Value
+                    FROM UploadSessionChunks usc
+                    WHERE usc.SessionId IN (SELECT CONVERT(uniqueidentifier, [value]) FROM OPENJSON({idsJson}))
+                      AND NOT EXISTS (SELECT 1 FROM Chunks c WHERE c.MountId = {txn.MountId} AND c.Sha256 = usc.Sha256)
+                    GROUP BY usc.Sha256
+                    """).ToListAsync(ct).ConfigureAwait(false);
+                missing = hashes.Select(ContentHash.FromHex).ToList();
+            }
+
+            return new BatchDeclareIntentsResponse(results, missing);
+        }, ct).ConfigureAwait(false);
+
+        return TypedResults.Ok(response);
+    }
+
+    private static async Task<IResult> UploadChunksAsync(
+        MountId mountId,
+        HttpRequest http,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        DriveDbContext db,
+        IChunkStore store,
+        TimeProvider clock,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        await access.RequireMountAsync(caller, mountId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+        var device = caller.Device;
+
+        // Read and verified in full before anything is stored, so a bad pack leaves no trace.
+        var entries = await UploadEndpoints.ReadPackAsync(http, ct).ConfigureAwait(false);
+        var now = clock.GetUtcNow();
+        var hashes = entries.Select(e => e.Hash.Hex).ToList();
+
+        // Only chunks an open upload of this device, in this mount, still expects: the route cannot be used to
+        // put unreferenced data into storage.
+        var listed = await db.UploadSessionChunks
+            .Where(c => hashes.Contains(c.Sha256))
+            .Join(
+                db.UploadSessions.Where(s => s.MountId == mountId.Value && s.DeviceId == device && s.State == UploadState.Open && s.ExpiresAt > now),
+                c => c.SessionId,
+                s => s.Id,
+                (c, _) => new { c.Sha256, c.Size })
+            .Distinct()
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        var sizes = listed.GroupBy(c => c.Sha256).ToDictionary(g => g.Key, g => g.Select(c => c.Size).ToHashSet());
+        foreach (var entry in entries)
+        {
+            if (!sizes.TryGetValue(entry.Hash.Hex, out var allowed) || !allowed.Contains(entry.Payload.Length))
+            {
+                throw ApiException.Invalid("The pack carries a chunk no open upload of this device lists.");
+            }
+        }
+
+        var (stored, already) = await UploadEndpoints.StoreEntriesAsync(db, store, mountId.Value, entries, now, ct).ConfigureAwait(false);
+
+        // Progress keeps the uploads that list these chunks, and the leases they hold, alive.
+        var expires = now.AddHours(DriveLimits.IntentExpiryHours);
+        var hashesJson = JsonSerializer.Serialize(hashes);
+        await db.Database.ExecuteSqlAsync($"""
+            UPDATE l SET ExpiresAt = {expires}
+            FROM Leases l
+            JOIN UploadSessions s ON s.Id = l.UploadSessionId
+            WHERE s.MountId = {mountId.Value} AND s.DeviceId = {device} AND s.State = {(int)UploadState.Open}
+              AND EXISTS (SELECT 1 FROM UploadSessionChunks u WHERE u.SessionId = s.Id
+                          AND u.Sha256 IN (SELECT [value] FROM OPENJSON({hashesJson})))
+            """, ct).ConfigureAwait(false);
+        await db.Database.ExecuteSqlAsync($"""
+            UPDATE s SET ExpiresAt = {expires}
+            FROM UploadSessions s
+            WHERE s.MountId = {mountId.Value} AND s.DeviceId = {device} AND s.State = {(int)UploadState.Open}
+              AND EXISTS (SELECT 1 FROM UploadSessionChunks u WHERE u.SessionId = s.Id
+                          AND u.Sha256 IN (SELECT [value] FROM OPENJSON({hashesJson})))
+            """, ct).ConfigureAwait(false);
+
+        return TypedResults.Ok(new MountChunkUploadResponse(stored, already));
+    }
+
+    // ---- commits ----
+
+    private static async Task<IResult> CommitAsync(
+        MountId mountId,
+        BatchCommitRequest request,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        IOptions<DriveOptions> options,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        await access.RequireMountAsync(caller, mountId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+        var ids = request.UploadSessionIds ?? throw ApiException.Invalid("UploadSessionIds is required.");
+        if (ids.Count > DriveLimits.BatchCommitMax)
+        {
+            throw ApiException.TooMany("Too many sessions in one batch.", DriveLimits.BatchCommitMax);
+        }
+
+        var device = caller.Device;
+        var items = await work.RunAsync(mountId.Value, async txn =>
+        {
+            var db = txn.Db;
+            var sessionIds = ids.Select(i => i.Value).Distinct().ToList();
+            var sessions = (await db.UploadSessions.AsTracking()
+                .Where(s => sessionIds.Contains(s.Id) && s.MountId == txn.MountId && s.DeviceId == device)
+                .ToListAsync(ct).ConfigureAwait(false)).ToDictionary(s => s.Id);
+
+            var nodeIds = sessions.Values.Select(s => s.NodeId).Distinct().ToList();
+            var nodes = (await db.Nodes.AsTracking()
+                .Where(n => nodeIds.Contains(n.Id) && n.MountId == txn.MountId && n.DeletedAt == null)
+                .ToListAsync(ct).ConfigureAwait(false)).ToDictionary(n => n.Id);
+            var leases = (await db.Leases.AsTracking().Where(l => nodeIds.Contains(l.NodeId)).ToListAsync(ct).ConfigureAwait(false))
+                .ToDictionary(l => l.NodeId);
+
+            var committedIds = sessions.Values.Where(s => s.State == UploadState.Committed && s.CommittedVersionId != null)
+                .Select(s => s.CommittedVersionId!.Value).ToList();
+            var committedVersions = (await db.FileVersions.Where(v => committedIds.Contains(v.Id)).ToListAsync(ct).ConfigureAwait(false))
+                .ToDictionary(v => v.Id);
+
+            var openIds = sessions.Values.Where(s => s.State == UploadState.Open).Select(s => s.Id).ToList();
+            var missingBySession = new Dictionary<Guid, List<ContentHash>>();
+            if (openIds.Count > 0)
+            {
+                var openJson = JsonSerializer.Serialize(openIds);
+                var rows = await db.Database.SqlQuery<MissingRow>($"""
+                    SELECT usc.SessionId AS SessionId, usc.Sha256 AS Sha256, MIN(usc.Ordinal) AS First
+                    FROM UploadSessionChunks usc
+                    WHERE usc.SessionId IN (SELECT CONVERT(uniqueidentifier, [value]) FROM OPENJSON({openJson}))
+                      AND NOT EXISTS (SELECT 1 FROM Chunks c WHERE c.MountId = {txn.MountId} AND c.Sha256 = usc.Sha256)
+                    GROUP BY usc.SessionId, usc.Sha256
+                    """).ToListAsync(ct).ConfigureAwait(false);
+                foreach (var g in rows.GroupBy(r => r.SessionId))
+                {
+                    missingBySession[g.Key] = g.OrderBy(r => r.First).Select(r => ContentHash.FromHex(r.Sha256)).ToList();
+                }
+            }
+
+            var committed = new List<(UploadSession Session, Node Node, FileVersion Version, Lease Lease)>();
+            var outcome = new Dictionary<Guid, BatchCommitItem>();
+            foreach (var id in sessionIds)
+            {
+                var uploadId = UploadSessionId.From(id);
+                BatchCommitItem Fail(string code, IReadOnlyList<ContentHash>? missing = null) => new(uploadId, null, code, missing);
+
+                if (!sessions.TryGetValue(id, out var session))
+                {
+                    outcome[id] = Fail(ErrorCodes.NotFound);
+                    continue;
+                }
+
+                if (session.State == UploadState.Committed)
+                {
+                    outcome[id] = session.CommittedVersionId is { } vid && committedVersions.TryGetValue(vid, out var done)
+                        && nodes.TryGetValue(session.NodeId, out var doneNode)
+                            ? new BatchCommitItem(uploadId, new CommitUploadResponse(doneNode.ToInfo(done), done.ToInfo()), null, null)
+                            : Fail(ErrorCodes.UploadExpired);
+                    continue;
+                }
+
+                if (session.State != UploadState.Open || session.ExpiresAt <= txn.Now)
+                {
+                    outcome[id] = Fail(ErrorCodes.UploadExpired);
+                    continue;
+                }
+
+                if (!nodes.TryGetValue(session.NodeId, out var node))
+                {
+                    outcome[id] = Fail(ErrorCodes.NotFound);
+                    continue;
+                }
+
+                if (!leases.TryGetValue(node.Id, out var lease) || lease.DeviceId != session.DeviceId || lease.UploadSessionId != session.Id)
+                {
+                    outcome[id] = Fail(ErrorCodes.LeaseNotHeld);
+                    continue;
+                }
+
+                if (node.CurrentVersionNumber != session.BaseVersion)
+                {
+                    outcome[id] = Fail(ErrorCodes.VersionConflict);
+                    continue;
+                }
+
+                if (missingBySession.TryGetValue(id, out var missing) && missing.Count > 0)
+                {
+                    outcome[id] = Fail(ErrorCodes.ChunksMissing, missing);
+                    continue;
+                }
+
+                var version = new FileVersion
+                {
+                    Id = Guid.CreateVersion7(),
+                    NodeId = node.Id,
+                    MountId = txn.MountId,
+                    Number = session.BaseVersion + 1,
+                    Sha256 = session.Sha256,
+                    Size = session.Size,
+                    DeviceId = session.DeviceId,
+                    CreatedAt = txn.Now,
+                };
+                db.FileVersions.Add(version);
+
+                // In memory now, so a second session for the same file in this batch sees the first one's result.
+                node.CurrentVersionNumber = version.Number;
+                node.CurrentVersionId = version.Id;
+                committed.Add((session, node, version, lease));
+                outcome[id] = new BatchCommitItem(uploadId, new CommitUploadResponse(node.ToInfo(version), version.ToInfo()), null, null);
+            }
+
+            if (committed.Count > 0)
+            {
+                // Versions first: the chunk links and the nodes' current-version keys point at them.
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+                var pairs = JsonSerializer.Serialize(committed.Select(c => new { s = c.Session.Id, v = c.Version.Id }));
+                await db.Database.ExecuteSqlAsync($"""
+                    INSERT INTO VersionChunks (VersionId, Ordinal, ChunkId)
+                    SELECT j.v, usc.Ordinal, c.Id
+                    FROM OPENJSON({pairs}) WITH (s uniqueidentifier '$.s', v uniqueidentifier '$.v') AS j
+                    JOIN UploadSessionChunks usc ON usc.SessionId = j.s
+                    JOIN Chunks c ON c.MountId = {txn.MountId} AND c.Sha256 = usc.Sha256
+                    """, ct).ConfigureAwait(false);
+
+                foreach (var (session, node, version, lease) in committed)
+                {
+                    node.UpdatedAt = txn.Now;
+                    session.State = UploadState.Committed;
+                    session.CommittedVersionId = version.Id;
+                    if (request.ReleaseLeases)
+                    {
+                        db.Leases.Remove(lease);
+                    }
+                    else
+                    {
+                        lease.State = LeaseState.Held;
+                        lease.UploadSessionId = null;
+                        lease.ExpiresAt = txn.Now.AddHours(options.Value.LeaseHours);
+                    }
+
+                    txn.Append(new ChangeSpec(ChangeKind.VersionCommitted, session.DeviceId, node.Id, Version: version));
+                }
+            }
+
+            return ids.Select(i => outcome[i.Value]).ToList();
+        }, ct).ConfigureAwait(false);
+
+        return TypedResults.Ok(new BatchCommitResponse(items));
+    }
+
+    private sealed class MissingRow
+    {
+        public Guid SessionId { get; set; }
+
+        public string Sha256 { get; set; } = string.Empty;
+
+        public int First { get; set; }
+    }
+}
