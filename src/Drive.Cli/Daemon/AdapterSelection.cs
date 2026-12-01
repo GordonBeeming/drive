@@ -1,6 +1,7 @@
 using Drive.Client.Storage;
 using Drive.Contracts;
 using Drive.Sync.Platform;
+using Drive.Sync.FileProvider;
 using Drive.Sync.Folder;
 using Microsoft.Extensions.Logging;
 
@@ -21,8 +22,13 @@ internal sealed class AdapterSelection(
 {
     public const string FileProviderUnavailable = "File Provider adapter not available in this build";
 
-    /// <summary>Whether this build can create a File Provider adapter. Flip this when <see cref="CreateFileProviderAdapter"/> is real.</summary>
-    public static bool FileProviderAvailable => false;
+    // One per process: the factory owns the extension's socket and the helper process, which a restarted daemon
+    // (after sign-in, say) must reuse rather than bind again.
+    private static readonly Lazy<FileProviderAdapterFactory> SharedFileProvider = new(
+        () => new FileProviderAdapterFactory(FileProviderOptions.FromEnvironment()));
+
+    /// <summary>Whether this build can create a File Provider adapter: only on macOS, where the host app provides the extension.</summary>
+    public static bool FileProviderAvailable => OperatingSystem.IsMacOS();
 
     public IPlatformAdapter Create(PlatformAdapterContext context) =>
         Decide(choices.Get(context.MountId), syncFolderOverride, platform) switch
@@ -50,8 +56,9 @@ internal sealed class AdapterSelection(
         return platform == HostPlatform.MacOs ? AdapterKind.FileProvider : AdapterKind.Folder;
     }
 
-    /// <summary>The File Provider adapter factory goes here once <c>Drive.Sync.FileProvider</c> provides one.</summary>
     private static IPlatformAdapter CreateFileProviderAdapter(PlatformAdapterContext context) =>
-        throw new AdapterUnavailableException(
-            $"{FileProviderUnavailable}, so mount '{context.MountName}' cannot be attached with it. Attach it with '--adapter folder'.");
+        FileProviderAvailable
+            ? SharedFileProvider.Value.Create(context)
+            : throw new AdapterUnavailableException(
+                $"{FileProviderUnavailable}, so mount '{context.MountName}' cannot be attached with it. Attach it with '--adapter folder'.");
 }

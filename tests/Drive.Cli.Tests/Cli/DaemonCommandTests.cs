@@ -245,8 +245,13 @@ public sealed class DaemonCommandTests
     }
 
     [Fact]
-    public async Task Mount_attach_with_file_provider_says_it_is_not_available_and_changes_nothing()
+    public async Task Mount_attach_with_file_provider_is_refused_where_the_build_has_no_adapter_and_changes_nothing()
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
         using var cli = new CliHarness();
         var mount = cli.Api.AddMount("work");
 
@@ -255,6 +260,23 @@ public sealed class DaemonCommandTests
         Assert.Contains("File Provider adapter not available in this build", cli.Console.StdErr);
         Assert.Empty(cli.Daemon.Calls);
         Assert.Null(new AdapterChoices(Path.Combine(cli.Paths.StateDirectory, "adapters.json")).Get(mount.Id));
+    }
+
+    [Fact]
+    public async Task Mount_attach_with_file_provider_records_the_choice_where_the_adapter_exists()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        using var cli = new CliHarness();
+        var mount = cli.Api.AddMount("work");
+
+        Assert.Equal(ExitCodes.Success, await cli.RunAsync("mount", "attach", "work", "--at", "/sync/work", "--adapter", "fileprovider"));
+
+        Assert.Equal(AdapterKind.FileProvider, new AdapterChoices(Path.Combine(cli.Paths.StateDirectory, "adapters.json")).Get(mount.Id));
+        Assert.Single(cli.Daemon.Calls);
     }
 
     [Fact]
