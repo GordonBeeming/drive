@@ -34,6 +34,12 @@ internal sealed class CliContext
 
     public required Func<IServiceInstaller> CreateServiceInstaller { get; init; }
 
+    /// <summary>
+    /// How long <c>drive status</c> keeps trying while the service's socket exists but nothing accepts on it,
+    /// which is how a service looks for the first moments after it starts or restarts.
+    /// </summary>
+    public TimeSpan ConnectRetryWindow { get; init; } = TimeSpan.FromSeconds(2);
+
     public required string MachineName { get; init; }
 
     public required string PlatformName { get; init; }

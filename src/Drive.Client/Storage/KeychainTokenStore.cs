@@ -12,9 +12,14 @@ public sealed class KeychainTokenStore : ITokenStore
     public const string Account = "session";
 
     private readonly string _service;
+    private readonly string _lockPath;
 
-    public KeychainTokenStore(string service)
+    /// <param name="service">The Keychain service name of the item.</param>
+    /// <param name="lockPath">A file the CLI and the service both lock around a refresh. The Keychain has no lock of its own.</param>
+    public KeychainTokenStore(string service, string lockPath)
     {
+        ArgumentException.ThrowIfNullOrEmpty(lockPath);
+        _lockPath = lockPath;
         ArgumentException.ThrowIfNullOrEmpty(service);
         if (!OperatingSystem.IsMacOS())
         {
@@ -23,6 +28,9 @@ public sealed class KeychainTokenStore : ITokenStore
 
         _service = service;
     }
+
+    public ValueTask<IAsyncDisposable> LockRefreshAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
+        AtomicFile.LockAsync(_lockPath, timeout, cancellationToken);
 
     public StoredTokens? Load()
     {

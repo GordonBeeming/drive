@@ -88,7 +88,7 @@ internal static class DaemonCommands
         DaemonNotRunningException? notRunning = null;
         try
         {
-            await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+            await using var daemon = await ConnectWithRetryAsync(context, cancellationToken).ConfigureAwait(false);
             status = await daemon.StatusAsync(target?.Path, target?.Mount, cancellationToken).ConfigureAwait(false);
         }
         catch (DaemonNotRunningException ex)
@@ -118,6 +118,26 @@ internal static class DaemonCommands
         }
 
         return ExitCodes.Success;
+    }
+
+    /// <summary>
+    /// Connects, and while the socket file is there but nothing answers (a service starting or restarting)
+    /// tries again every 200 ms up to the context's window. No socket file means not running, which is final.
+    /// </summary>
+    private static async Task<IDaemonClient> ConnectWithRetryAsync(CliContext context, CancellationToken cancellationToken)
+    {
+        var deadline = context.Clock.GetUtcNow() + context.ConnectRetryWindow;
+        while (true)
+        {
+            try
+            {
+                return await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+            }
+            catch (DaemonNotRunningException ex) when (ex.SocketPresent && context.Clock.GetUtcNow() < deadline)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(200), cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     internal static string RenderStatus(StatusReport report)

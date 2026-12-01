@@ -86,4 +86,46 @@ internal static class AtomicFile
             // Same as above.
         }
     }
+
+    /// <summary>
+    /// Holds an exclusive lock on <paramref name="path"/> until the result is disposed. The operating system drops
+    /// the lock when its holder exits, however it exits, so a crashed process never leaves a stale one; the lock
+    /// file itself stays and is never deleted, because deleting it would let two processes lock different files.
+    /// </summary>
+    public static async ValueTask<IAsyncDisposable> LockAsync(string path, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var directory = Path.GetDirectoryName(path)
+            ?? throw new ArgumentException("The path has no directory.", nameof(path));
+        EnsureDirectory(directory);
+
+        var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows())
+        {
+            options.UnixCreateMode = OwnerOnlyFile;
+        }
+
+        var deadline = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return new FileLock(new FileStream(path, options));
+            }
+            catch (IOException) when (DateTime.UtcNow < deadline)
+            {
+                // Held by another process; wait and try again.
+                await Task.Delay(40, cancellationToken).ConfigureAwait(false);
+            }
+            catch (IOException ex)
+            {
+                throw new TimeoutException($"The lock '{path}' is held by another process.", ex);
+            }
+        }
+    }
+
+    private sealed class FileLock(FileStream stream) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync() => stream.DisposeAsync();
+    }
 }
