@@ -114,7 +114,18 @@ public sealed class Scenario : IAsyncDisposable
         while (stack.Count > 0)
         {
             var (path, node) = stack.Pop();
-            foreach (var child in await ChildrenAsync(node.Id))
+            List<NodeInfo> children;
+            try
+            {
+                children = await ChildrenAsync(node.Id);
+            }
+            catch (Drive.Contracts.Errors.DriveApiException ex) when (ex.Code == Drive.Contracts.Errors.ErrorCodes.NotFound)
+            {
+                // The folder was deleted between listing its parent and listing it.
+                continue;
+            }
+
+            foreach (var child in children)
             {
                 var childPath = path.Length == 0 ? child.Name : path + "/" + child.Name;
                 if (child.Kind == NodeKind.Folder)
