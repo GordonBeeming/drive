@@ -170,13 +170,112 @@ public sealed class FolderAdapterTests : IDisposable
     public void Re_keying_onto_a_path_that_already_has_a_row_replaces_it()
     {
         using var index = new FolderIndex(Path.Combine(_home, "idx.db"));
-        index.SetPlaceholder("x", 1, 1);
-        index.SetPlaceholder("y", 2, 2);
+        index.SetPlaceholder("x", 1, 1, 0);
+        index.SetPlaceholder("y", 2, 2, 0);
 
         index.MoveTree("x", "y");
 
         Assert.Null(index.GetPlaceholder("x"));
         Assert.Equal((1L, 1L), index.GetPlaceholder("y"));
+    }
+
+    [Fact]
+    public async Task A_moved_placeholder_is_recognised_by_its_own_mark_from_either_end()
+    {
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("a.txt", NodeKind.File, 77, 3), default);
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("b.txt", NodeKind.File, 88, 3), default);
+        File.Move(Path.Combine(_root, "a.txt"), Path.Combine(_root, "a2.txt"));
+        Directory.CreateDirectory(Path.Combine(_root, "d"));
+        File.Move(Path.Combine(_root, "b.txt"), Path.Combine(_root, "d", "b2.txt"));
+
+        var oldA = await _adapter.GetStateAsync("a.txt", default);
+        var newB = await _adapter.GetStateAsync("d/b2.txt", default);
+
+        Assert.False(oldA.Exists);
+        Assert.Equal("a2.txt", oldA.MovedTo);
+        Assert.True(newB.Exists);
+        Assert.False(newB.IsMaterialized);
+        Assert.Equal("b.txt", newB.MovedFrom);
+        Assert.Equal(88, newB.Size);
+        Assert.False((await _adapter.GetStateAsync("a2.txt", default)).IsMaterialized);
+    }
+
+    [Fact]
+    public async Task A_deleted_placeholder_is_missing_with_no_move_and_is_forgotten()
+    {
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("a.txt", NodeKind.File, 77, 3), default);
+        File.Delete(Path.Combine(_root, "a.txt"));
+
+        var state = await _adapter.GetStateAsync("a.txt", default);
+
+        Assert.False(state.Exists);
+        Assert.Null(state.MovedTo);
+        Assert.Null(state.MovedFrom);
+        File.WriteAllBytes(Path.Combine(_root, "a.txt"), []);
+        Assert.True((await _adapter.GetStateAsync("a.txt", default)).IsMaterialized);
+    }
+
+    [Fact]
+    public async Task A_new_empty_file_is_not_mistaken_for_a_moved_placeholder()
+    {
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("a.txt", NodeKind.File, 77, 3), default);
+        File.WriteAllBytes(Path.Combine(_root, "fresh.txt"), []);
+
+        var state = await _adapter.GetStateAsync("fresh.txt", default);
+
+        Assert.True(state.IsMaterialized);
+        Assert.Null(state.MovedFrom);
+        Assert.False((await _adapter.GetStateAsync("a.txt", default)).MovedTo is not null);
+    }
+
+    [Fact]
+    public async Task A_moved_hydrated_file_is_recognised_by_its_size_and_modification_time()
+    {
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("h.bin", NodeKind.File, 4, 1), default);
+        await _adapter.HydrateAsync("h.bin", new MemoryStream([1, 2, 3, 4]), 1, default);
+        File.Move(Path.Combine(_root, "h.bin"), Path.Combine(_root, "h2.bin"));
+
+        var state = await _adapter.GetStateAsync("h2.bin", default);
+
+        Assert.True(state.IsMaterialized);
+        Assert.False(state.IsDirty);
+        Assert.Equal("h.bin", state.MovedFrom);
+    }
+
+    [Fact]
+    public async Task Every_placeholder_gets_its_own_stamp()
+    {
+        for (var i = 0; i < 300; i++)
+        {
+            await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec($"p{i}.txt", NodeKind.File, i, 1), default);
+        }
+
+        var stamps = Enumerable.Range(0, 300).Select(i => new FileInfo(Path.Combine(_root, $"p{i}.txt")).LastWriteTimeUtc.Ticks).Distinct().Count();
+
+        Assert.Equal(300, stamps);
+    }
+
+    [Fact]
+    public async Task Scanning_while_the_engine_changes_the_folder_never_trips_over_the_snapshot()
+    {
+        var busy = new FolderAdapter(
+            new PlatformAdapterContext(Drive.Contracts.MountId.New(), "m", Path.Combine(_home, "busy"), Path.Combine(_home, "busy-state")),
+            new FolderAdapterOptions { ScanInterval = TimeSpan.FromMilliseconds(2), UseWatcher = false });
+        await busy.StartAsync(new RecordingSink(), default);
+
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(t => Task.Run(async () =>
+        {
+            for (var i = 0; i < 400; i++)
+            {
+                var path = $"t{t}/f{i}.txt";
+                await busy.MaterializePlaceholderAsync(new PlaceholderSpec(path, NodeKind.File, 1, 1), default);
+                await busy.HydrateAsync(path, new MemoryStream([1, 2]), 1, default);
+                await busy.MoveAsync(path, $"t{t}/g{i}.txt", default);
+                await busy.RemoveAsync($"t{t}/g{i}.txt", default);
+            }
+        })));
+
+        await busy.DisposeAsync();
     }
 
     [Fact]
@@ -246,7 +345,8 @@ public sealed class FolderAdapterTests : IDisposable
 
         File.Move(Path.Combine(_root, "new.txt"), Path.Combine(_root, "moved.txt"));
         await TestDevice.EventuallyAsync(
-            () => sink.Events.Any(e => e.Kind == LocalEventKind.Renamed && e.Path == "moved.txt" && e.OldPath == "new.txt"),
+            () => sink.Events.Any(e => e.Kind == LocalEventKind.Renamed && e.Path == "moved.txt" && e.OldPath == "new.txt")
+                || (sink.Events.Any(e => e.Path == "moved.txt") && sink.Events.Any(e => e.Kind == LocalEventKind.Deleted && e.Path == "new.txt")),
             "the move");
 
         File.Delete(Path.Combine(_root, "moved.txt"));

@@ -151,7 +151,20 @@ internal sealed partial class MountEngine
         }
 
         var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+        if (!local.Exists && local.MovedTo is { } movedTo)
+        {
+            // What was here has been found at another path by its own mark: a rename, not a delete.
+            await ReconcileRenameAsync(path, movedTo, ct).ConfigureAwait(false);
+            await ReconcilePathAsync(movedTo, ct).ConfigureAwait(false);
+            return;
+        }
+
         var node = FindByPath(path);
+        if (node is null && local.MovedFrom is { } movedFrom)
+        {
+            await ReconcileRenameAsync(movedFrom, path, ct).ConfigureAwait(false);
+            node = FindByPath(path);
+        }
 
         if (!local.Exists)
         {
@@ -222,7 +235,7 @@ internal sealed partial class MountEngine
             Store.DeleteNodes(MountId, subtree.Select(r => r.NodeId));
             if (reachedServer)
             {
-                Store.Enqueue(MountId, TransferKind.Delete, node.NodeId, 5, _ctx.NowMs);
+                Store.Enqueue(MountId, TransferKind.Delete, node.NodeId, 1, _ctx.NowMs);
             }
         });
         _workSignal.Set();
@@ -233,9 +246,9 @@ internal sealed partial class MountEngine
     {
         if (!local.IsMaterialized && local.Kind == NodeKind.File)
         {
-            // A placeholder nothing knows about must never be taken for an empty file and uploaded.
-            _log.LogWarning("Removing an orphan placeholder at {Path}.", path);
-            await _adapter.RemoveAsync(path, ct).ConfigureAwait(false);
+            // A placeholder nothing knows about must never be taken for an empty file and uploaded. It is left
+            // alone: it holds no content, and a rename that has not been matched to its node yet may still claim it.
+            _log.LogWarning("Ignoring a placeholder at {Path} that no node owns.", path);
             return;
         }
 
