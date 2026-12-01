@@ -224,7 +224,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private NodeRow? FindByPath(string path) => Store.FindByPath(MountId, RootId, path);
 
     private static PlaceholderSpec SpecFor(string path, NodeRow node) =>
-        new(path, node.Kind, node.Size, node.VersionNumber);
+        new(path, node.Kind, node.Size, node.VersionNumber, node.NodeId);
 
     private async Task<FileChunks> HashLocalAsync(string path, CancellationToken ct)
     {
