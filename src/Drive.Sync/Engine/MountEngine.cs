@@ -70,6 +70,16 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     /// <summary>Completes once the mount has caught up with the server and scanned the local tree.</summary>
     public Task Ready => _ready.Task;
 
+    /// <summary>The adapter this mount drives.</summary>
+    public IPlatformAdapter Adapter => _adapter;
+
+    /// <summary>Paths of files whose edits have not been uploaded.</summary>
+    public IReadOnlyList<string> UnsyncedPaths() =>
+        [.. new[] { NodeState.Dirty, NodeState.Uploading, NodeState.Conflict }
+            .SelectMany(state => Store.ListByState(MountId, state))
+            .Select(PathOf)
+            .Order(StringComparer.Ordinal)];
+
     public string State => _state;
 
     public string? Error => _error;

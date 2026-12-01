@@ -270,25 +270,84 @@ public sealed class SyncDaemon : IAsyncDisposable
             var effective = _options.DefaultRules.WithDefaults().Merge(rules ?? new RuleSet());
             var row = new AttachmentRow(info.Id, info.Name, fullPath, info.RootNodeId, 0, false, effective, 0);
             context.Store.UpsertAttachment(row);
-            engine = StartEngine(row);
+            try
+            {
+                engine = StartEngine(row);
+            }
+            catch
+            {
+                context.Store.DeleteAttachment(info.Id);
+                throw;
+            }
         }
         finally
         {
             _mountsGate.Release();
         }
 
-        await engine.Ready.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await engine.Ready.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await RollBackAttachAsync(engine).ConfigureAwait(false);
+            throw;
+        }
+
         return new AttachResult(info.Id, info.Name, fullPath);
     }
 
-    /// <summary>Stops a mount and forgets its local state. Files in the folder stay where they are.</summary>
-    public async Task DetachAsync(string mount, CancellationToken cancellationToken)
+    /// <summary>
+    /// A mount that never became ready leaves nothing behind: no attachment row, and whatever its adapter had made
+    /// (a domain, a link) is taken away again.
+    /// </summary>
+    private async Task RollBackAttachAsync(MountEngine engine)
+    {
+        lock (_engines)
+        {
+            _engines.Remove(engine.MountId);
+        }
+
+        await engine.StopAsync().ConfigureAwait(false);
+        if (engine.Adapter is IDetachableAdapter detachable)
+        {
+            try
+            {
+                await detachable.DetachAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
+            {
+                _log.LogWarning(ex, "Could not undo what attaching '{Mount}' had made.", engine.MountName);
+            }
+        }
+
+        await engine.DisposeAsync().ConfigureAwait(false);
+        Context.Store.DeleteAttachment(engine.MountId);
+    }
+
+    /// <summary>
+    /// Stops a mount and forgets its local state. Files in an ordinary folder stay where they are; an adapter that made
+    /// a domain or link removes those. Refused, naming the files, while files have edits that were never uploaded,
+    /// unless <paramref name="force"/> is set.
+    /// </summary>
+    public async Task DetachAsync(string mount, CancellationToken cancellationToken, bool force = false)
     {
         MountEngine engine;
         await _mountsGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             engine = FindEngine(mount);
+            var unsynced = engine.UnsyncedPaths();
+            if (unsynced.Count > 0 && !force)
+            {
+                var shown = string.Join(", ", unsynced.Take(5));
+                var more = unsynced.Count > 5 ? $" and {unsynced.Count - 5} more" : string.Empty;
+                throw new SyncRequestException(
+                    ControlErrors.BadRequest,
+                    $"'{engine.MountName}' has edits that were not uploaded yet: {shown}{more}. Wait for them to upload, or detach with --force to give them up.");
+            }
+
             lock (_engines)
             {
                 _engines.Remove(engine.MountId);
@@ -297,6 +356,12 @@ public sealed class SyncDaemon : IAsyncDisposable
         finally
         {
             _mountsGate.Release();
+        }
+
+        await engine.StopAsync().ConfigureAwait(false);
+        if (engine.Adapter is IDetachableAdapter detachable)
+        {
+            await detachable.DetachAsync(cancellationToken).ConfigureAwait(false);
         }
 
         await engine.DisposeAsync().ConfigureAwait(false);
@@ -514,7 +579,7 @@ public sealed class SyncDaemon : IAsyncDisposable
                             .ConfigureAwait(false));
 
                 case ControlOps.Detach:
-                    await DetachAsync(Required(request.Mount, "mount"), ct).ConfigureAwait(false);
+                    await DetachAsync(Required(request.Mount, "mount"), ct, request.Force).ConfigureAwait(false);
                     return new ControlResponse(true);
 
                 case ControlOps.ListRules:

@@ -293,6 +293,20 @@ else
   check pending-upload-retry 1 "the other device's upload never committed"
 fi
 
+echo "== 10. detach removes the domain and the link, and a later attach lists the server again"
+ctl "a-detach force" | sed 's/^/   /'
+domains="$("$drive_bin" list-domains 2>&1)"
+[[ ! -e "$link" && ! -L "$link" ]] && ! grep -q "^$mount_name" <<< "$domains"
+check detach $? "link gone: $([[ ! -e "$link" && ! -L "$link" ]] && echo yes || echo no); domain listed: $(grep -c "^$mount_name" <<< "$domains")"
+commits_before="$(grep -c '^SERVER' "$host_out")"
+ctl "a-attach" | sed 's/^/   /'
+if wait_until 90 test -e "$link/hello.txt"; then
+  [[ "$(grep -c '^SERVER' "$host_out")" == "$commits_before" ]] && dataless "$link/hello.txt"
+  check reattach $? "hello.txt is a placeholder again and nothing was uploaded by re-attaching"
+else
+  check reattach 1 "hello.txt did not show up after re-attaching"
+fi
+
 # ---------------------------------------------------------------------------------------------------------------
 echo
 echo "== latencies measured on this run"

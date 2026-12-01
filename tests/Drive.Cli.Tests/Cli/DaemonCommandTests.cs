@@ -303,6 +303,16 @@ public sealed class DaemonCommandTests
     }
 
     [Fact]
+    public async Task Mount_detach_with_force_tells_the_daemon_to_give_up_unsent_edits()
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(0, await cli.RunAsync("mount", "detach", "work", "--force"));
+
+        Assert.Equal(["detach:work:force"], cli.Daemon.Calls);
+    }
+
+    [Fact]
     public async Task Mount_detach_asks_the_daemon()
     {
         using var cli = new CliHarness();

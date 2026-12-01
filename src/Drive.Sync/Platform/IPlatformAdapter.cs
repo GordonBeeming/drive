@@ -173,6 +173,20 @@ public interface IPlatformAdapter : IAsyncDisposable
 }
 
 /// <summary>
+/// Implemented by an adapter that creates things outside its own state when a mount is attached (a File Provider
+/// domain and the link to it) and has to take them away again when the mount is detached or an attach fails.
+/// </summary>
+public interface IDetachableAdapter
+{
+    /// <summary>
+    /// Removes what the adapter made for the mount: never a real folder or file of the user's, only the links and
+    /// registrations it created. Called with the engine stopped, before the adapter is disposed; the adapter then
+    /// discards its own state when it is disposed.
+    /// </summary>
+    Task DetachAsync(CancellationToken cancellationToken);
+}
+
+/// <summary>
 /// Thrown when a cold file is opened while another device has declared an upload for it. The placeholder stays
 /// cold; the adapter should fail the open with a clear message and the user can retry once the upload commits.
 /// </summary>

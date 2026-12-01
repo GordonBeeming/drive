@@ -190,7 +190,7 @@ internal sealed class FakeDaemonClient : IDaemonClient
     public Task<AttachResult> AttachAsync(string mount, string localPath, RuleSet? rules, CancellationToken cancellationToken) =>
         Answer($"attach:{mount}:{localPath}", new AttachResult(Drive.Contracts.MountId.Parse(mount, null), "attached", localPath));
 
-    public Task DetachAsync(string mount, CancellationToken cancellationToken) => Answer($"detach:{mount}", 0);
+    public Task DetachAsync(string mount, bool force, CancellationToken cancellationToken) => Answer(force ? $"detach:{mount}:force" : $"detach:{mount}", 0);
 
     public Task<RuleSet> GetRulesAsync(string mount, CancellationToken cancellationToken) => Answer($"rules.list:{mount}", Rules);
 

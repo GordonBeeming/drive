@@ -100,9 +100,11 @@ public sealed class DaemonControlClient : IAsyncDisposable
         (await SendAsync(new ControlRequest(ControlOps.Attach, mount, LocalPath: localPath, Rules: rules), cancellationToken).ConfigureAwait(false)).Attach
             ?? throw new IOException("The daemon sent no attach result.");
 
-    /// <summary>Detaches a mount, leaving its local files in place.</summary>
-    public Task DetachAsync(string mount, CancellationToken cancellationToken) =>
-        SendAsync(new ControlRequest(ControlOps.Detach, mount), cancellationToken);
+    /// <summary>
+    /// Detaches a mount. Refused while files have edits that were never uploaded, unless <paramref name="force"/> is set.
+    /// </summary>
+    public Task DetachAsync(string mount, CancellationToken cancellationToken, bool force = false) =>
+        SendAsync(new ControlRequest(ControlOps.Detach, mount, Force: force), cancellationToken);
 
     /// <summary>The rules of an attached mount.</summary>
     public async Task<RuleSet> GetRulesAsync(string mount, CancellationToken cancellationToken) =>

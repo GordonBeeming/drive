@@ -90,8 +90,9 @@ internal static class MountCommands
     private static Command CreateDetach(CliContext context)
     {
         var mount = MountArgument();
-        var detach = new Command("detach", "Stop syncing a mount here. Its files stay where they are.") { mount };
-        detach.SetHandler(context, (parse, ct) => DetachAsync(context, parse.GetRequiredValue(mount), ct));
+        var force = new Option<bool>("--force") { Description = "Detach even when files have edits that were not uploaded yet." };
+        var detach = new Command("detach", "Stop syncing a mount here. Files in an ordinary folder stay where they are; a File Provider mount's folder and link go away.") { mount, force };
+        detach.SetHandler(context, (parse, ct) => DetachAsync(context, parse.GetRequiredValue(mount), parse.GetValue(force), ct));
         return detach;
     }
 
@@ -142,11 +143,11 @@ internal static class MountCommands
         return ExitCodes.Success;
     }
 
-    internal static async Task<int> DetachAsync(CliContext context, string mountRef, CancellationToken cancellationToken)
+    internal static async Task<int> DetachAsync(CliContext context, string mountRef, bool force, CancellationToken cancellationToken)
     {
         await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
-        await daemon.DetachAsync(mountRef, cancellationToken).ConfigureAwait(false);
-        context.Console.Out.WriteLine($"Detached '{mountRef}'. Its files are still where they were.");
+        await daemon.DetachAsync(mountRef, force, cancellationToken).ConfigureAwait(false);
+        context.Console.Out.WriteLine($"Detached '{mountRef}'.");
         return ExitCodes.Success;
     }
 
