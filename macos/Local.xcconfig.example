@@ -1,0 +1,5 @@
+// Copy to Local.xcconfig (git-ignored) and fill in. The team id is the 10-character
+// Team ID of the Apple Developer team that owns the signing identity.
+DRIVE_TEAM_ID = XXXXXXXXXX
+// "Apple Development" for local runs; "Developer ID Application" for distribution builds.
+DRIVE_SIGN_IDENTITY = Apple Development
