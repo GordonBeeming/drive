@@ -20,10 +20,11 @@ param sqlDatabaseSku = 'S1'
 param enableDefenderForStorage = false
 param alertEmail = ''
 
-// Secrets come from environment variables so none of them is ever written to a file. The defaults
-// only let the file compile; a deployment with a default still in place stores that text as the secret.
-param cloudflareTunnelToken = readEnvironmentVariable('DRIVE_CLOUDFLARE_TUNNEL_TOKEN', '<SUPPLIED_AT_DEPLOY_TIME>')
-param jwtSigningKeyCurrent = readEnvironmentVariable('DRIVE_JWT_SIGNING_KEY_CURRENT', '<SUPPLIED_AT_DEPLOY_TIME>')
-param jwtSigningKeyPrevious = readEnvironmentVariable('DRIVE_JWT_SIGNING_KEY_PREVIOUS', '<SUPPLIED_AT_DEPLOY_TIME>')
-param bootstrapAdminEmail = readEnvironmentVariable('DRIVE_BOOTSTRAP_ADMIN_EMAIL', '<SUPPLIED_AT_DEPLOY_TIME>')
-param bootstrapAdminPassword = readEnvironmentVariable('DRIVE_BOOTSTRAP_ADMIN_PASSWORD', '<SUPPLIED_AT_DEPLOY_TIME>')
+// Secrets come from environment variables so none of them is ever written to a file. A variable that
+// is unset or empty means "leave the stored secret alone": routine deployments set none, the first
+// deployment sets all five, and a rotation sets only the one being rotated.
+param cloudflareTunnelToken = readEnvironmentVariable('DRIVE_CLOUDFLARE_TUNNEL_TOKEN', '')
+param jwtSigningKeyCurrent = readEnvironmentVariable('DRIVE_JWT_SIGNING_KEY_CURRENT', '')
+param jwtSigningKeyPrevious = readEnvironmentVariable('DRIVE_JWT_SIGNING_KEY_PREVIOUS', '')
+param bootstrapAdminEmail = readEnvironmentVariable('DRIVE_BOOTSTRAP_ADMIN_EMAIL', '')
+param bootstrapAdminPassword = readEnvironmentVariable('DRIVE_BOOTSTRAP_ADMIN_PASSWORD', '')

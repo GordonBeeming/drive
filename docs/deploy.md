@@ -73,17 +73,34 @@ Copy `infra/main.bicepparam` to `infra/main.<env>.bicepparam` and replace each `
 | `enableDefenderForStorage` | `false` by default. |
 | `alertEmail` | Optional. Without it the alerts exist but notify nobody. |
 
-The five secrets are read from environment variables, so they never sit in a file:
+The five secrets are read from environment variables, so they never sit in a file. A variable that is unset or empty means "leave the stored secret alone".
+
+| Deployment | Variables to set |
+| --- | --- |
+| First deployment of an environment | All five |
+| Routine deployment (new image tags, SKU change) | None |
+| Rotation | Only the one being rotated; see "Rotating secrets" |
+
+For the first deployment:
 
 ```sh
 export DRIVE_CLOUDFLARE_TUNNEL_TOKEN='<token from step 3>'
 export DRIVE_JWT_SIGNING_KEY_CURRENT="$(openssl rand -base64 48)"
-export DRIVE_JWT_SIGNING_KEY_PREVIOUS="$DRIVE_JWT_SIGNING_KEY_CURRENT"   # first deployment only
+export DRIVE_JWT_SIGNING_KEY_PREVIOUS="$DRIVE_JWT_SIGNING_KEY_CURRENT"   # same value on the first deployment
 export DRIVE_BOOTSTRAP_ADMIN_EMAIL='<your email>'
 export DRIVE_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -base64 24)"
 ```
 
-Write down the bootstrap password; it is what you sign in with after the first migration. A variable that is unset deploys the placeholder text as the secret, so check each one with `printenv` first.
+Write down the bootstrap password; it is what you sign in with after the first migration. Check each variable with `printenv` before deploying. Key Vault has no public endpoint, so a deployment is the only way to write these values.
+
+A first deployment with any of the five missing creates no secret for it, and whatever uses that secret can not start. How to tell:
+
+- API: the `api` app shows a failed revision, and the system logs say the secret reference could not be resolved (`jwt-signing-key-current` or `jwt-signing-key-previous`).
+- Tunnel: the `cloudflared` app fails the same way (`cloudflare-tunnel-token`), and the tunnel stays Down in the Cloudflare dashboard.
+- Jobs: the `migrate` and `sweep` jobs fail to start (`bootstrap-admin-email` or `bootstrap-admin-password`).
+- The vault's contents can not be listed from outside the VNet. A what-if against the environment shows any secret that was never written as a create.
+
+The fix is to deploy again with the missing variable set. Redeploying with the others unset leaves them alone.
 
 ## 5. What-if, then deploy
 
@@ -101,7 +118,7 @@ az deployment sub create \
   --query properties.outputs
 ```
 
-Read the what-if first. On a first deployment everything is a create; on a later one, look for anything marked delete or modify that you did not change.
+Read the what-if first. On a first deployment everything is a create; on a routine deployment no Key Vault secret should appear; on a later one, look for anything marked delete or modify that you did not change.
 
 The outputs name everything the next steps use: `resourceGroupName`, `apiAppName`, `apiInternalFqdn`, `migrateJobName`, `sweepJobName`, `sqlServerFqdn`, `sqlDatabaseName`, and the two identities' names and client ids. Fetch them again at any time:
 
@@ -197,26 +214,28 @@ Repeat steps 2 to 10 with the next `environmentName`, its own app registration, 
 
 ## Rotating secrets
 
-A secret in Key Vault can not be edited from a laptop, because the vault has no public endpoint. Rotation is a redeployment with new values, which writes a new secret version through the Azure management plane.
+A secret in Key Vault can not be edited from a laptop, because the vault has no public endpoint. Rotation is a redeployment that sets only the variable being rotated, which writes a new secret version through the Azure management plane and leaves the other four alone. Unset the rest first, or use a fresh shell.
 
 **JWT signing key.** The API signs with the current key and still accepts tokens signed with the previous one.
 
-1. Move the old value across and generate a new one:
+1. Current moves to previous and a new key becomes current. Both variables are set in the same deployment, and nothing else is:
 
    ```sh
-   export DRIVE_JWT_SIGNING_KEY_PREVIOUS="$DRIVE_JWT_SIGNING_KEY_CURRENT"
+   export DRIVE_JWT_SIGNING_KEY_PREVIOUS="<the key that is current now>"
    export DRIVE_JWT_SIGNING_KEY_CURRENT="$(openssl rand -base64 48)"
    ```
 
+   Keep the current key in your password manager; Key Vault can not be read from outside the VNet to recover it.
+
 2. Run the deployment from step 5 and restart the API revision as in step 7. Container Apps reads Key Vault references when a revision starts.
-3. After one access token lifetime (15 minutes) plus a margin, repeat with `DRIVE_JWT_SIGNING_KEY_PREVIOUS` set to the new key, so the old key stops being accepted.
+3. After one access token lifetime (15 minutes) plus a margin, deploy again with only `DRIVE_JWT_SIGNING_KEY_PREVIOUS` set to the new current key, so the old key stops being accepted. Restart the API revision again.
 
 **Tunnel token.**
 
 1. In the Cloudflare dashboard open the tunnel and refresh its token, which invalidates the old one.
-2. Export the new value as `DRIVE_CLOUDFLARE_TUNNEL_TOKEN`, run the deployment from step 5, then restart the `cloudflared` app's revision. The tunnel is down from the refresh until the restart completes.
+2. Export the new value as `DRIVE_CLOUDFLARE_TUNNEL_TOKEN` alone, run the deployment from step 5, then restart the `cloudflared` app's revision. The tunnel is down from the refresh until the restart completes.
 
-**Bootstrap admin.** It only matters until the first admin exists. Changing it afterwards changes nothing; use `drive admin user add` and password changes through the API.
+**Bootstrap admin.** It only matters until the first admin exists. Changing it afterwards changes nothing, use `drive admin user add` and password changes through the API.
 
 ## What costs money
 

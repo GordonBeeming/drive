@@ -88,24 +88,24 @@ param alertEmail string = ''
 // ---------------------------------------------------------------------------------------------
 
 @secure()
-@description('Token of the Cloudflare tunnel.')
-param cloudflareTunnelToken string
+@description('Token of the Cloudflare tunnel. Empty leaves the stored secret as it is.')
+param cloudflareTunnelToken string = ''
 
 @secure()
-@description('Key the API signs new JWTs with.')
-param jwtSigningKeyCurrent string
+@description('Key the API signs new JWTs with. Empty leaves the stored secret as it is.')
+param jwtSigningKeyCurrent string = ''
 
 @secure()
-@description('Key the API still accepts. On the first deployment use the same value as the current key.')
-param jwtSigningKeyPrevious string
+@description('Key the API still accepts. On the first deployment use the same value as the current key. Empty leaves the stored secret as it is.')
+param jwtSigningKeyPrevious string = ''
 
 @secure()
-@description('Email of the first admin the migrator creates when the database has no users.')
-param bootstrapAdminEmail string
+@description('Email of the first admin the migrator creates when the database has no users. Empty leaves the stored secret as it is.')
+param bootstrapAdminEmail string = ''
 
 @secure()
-@description('Password of the first admin.')
-param bootstrapAdminPassword string
+@description('Password of the first admin. Empty leaves the stored secret as it is.')
+param bootstrapAdminPassword string = ''
 
 var allTags = union(tags, { environment: environmentName, workload: 'drive' })
 
