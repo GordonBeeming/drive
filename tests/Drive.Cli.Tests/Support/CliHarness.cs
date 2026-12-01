@@ -1,5 +1,7 @@
 using Drive.Client.Storage;
 using Drive.Contracts.Client;
+using Drive.Sync.Control;
+using Drive.Sync.Rules;
 
 namespace Drive.Cli.Tests.Support;
 
@@ -106,6 +108,11 @@ internal sealed class CliHarness : IDisposable
 
     public FakeDriveApi Api { get; }
 
+    public FakeDaemonClient Daemon { get; } = new();
+
+    /// <summary>Set to make every connection attempt fail as if the service were not running.</summary>
+    public DaemonNotRunningException? DaemonDown { get; set; }
+
     public RecordingInstaller Installer { get; }
 
     public TestConsole Console { get; }
@@ -127,12 +134,13 @@ internal sealed class CliHarness : IDisposable
         Tokens = Tokens,
         Config = Config,
         Environment = name => Environment.GetValueOrDefault(name),
-        CreateApi = (address, store) =>
+        CreateApi = (address, store, _) =>
         {
             ApiRequests.Add((address, store));
             return Api;
         },
         CreateServiceInstaller = () => Installer,
+        ConnectDaemon = (_, _) => DaemonDown is null ? Task.FromResult<IDaemonClient>(Daemon) : Task.FromException<IDaemonClient>(DaemonDown),
         MachineName = "test-mac",
         PlatformName = "macos",
         TimeZone = TimeZoneInfo.Utc,
@@ -141,4 +149,60 @@ internal sealed class CliHarness : IDisposable
     public async Task<int> RunAsync(params string[] args) => await DriveCli.RunAsync(args, Context, CancellationToken.None);
 
     public void Dispose() => _state.Dispose();
+}
+
+/// <summary>A daemon that records what it was asked and answers from settable values.</summary>
+internal sealed class FakeDaemonClient : IDaemonClient
+{
+    public List<string> Calls { get; } = [];
+
+    public DaemonStatus Status { get; set; } = new("test-mac", null, [], null);
+
+    public RuleSet Rules { get; set; } = RuleSet.Defaults;
+
+    public PullResult PullResult { get; set; } = new("p", true, 3, 1);
+
+    public EvictResult EvictResult { get; set; } = new(2, 1);
+
+    public Exception? FailWith { get; set; }
+
+    public bool Disposed { get; private set; }
+
+    private Task<T> Answer<T>(string call, T value)
+    {
+        Calls.Add(call);
+        return FailWith is null ? Task.FromResult(value) : Task.FromException<T>(FailWith);
+    }
+
+    public Task<DaemonStatus> StatusAsync(string? path, string? mount, CancellationToken cancellationToken) =>
+        Answer($"status:{mount}:{path}", Status);
+
+    public Task<PullResult> PullAsync(string path, string? mount, bool wait, CancellationToken cancellationToken) =>
+        Answer($"pull:{mount}:{path}:{wait}", PullResult);
+
+    public Task<EvictResult> EvictAsync(string path, string? mount, CancellationToken cancellationToken) =>
+        Answer($"evict:{mount}:{path}", EvictResult);
+
+    public Task<AttachResult> AttachAsync(string mount, string localPath, RuleSet? rules, CancellationToken cancellationToken) =>
+        Answer($"attach:{mount}:{localPath}", new AttachResult(Drive.Contracts.MountId.Parse(mount, null), "attached", localPath));
+
+    public Task DetachAsync(string mount, CancellationToken cancellationToken) => Answer($"detach:{mount}", 0);
+
+    public Task<RuleSet> GetRulesAsync(string mount, CancellationToken cancellationToken) => Answer($"rules.list:{mount}", Rules);
+
+    public Task<RuleSet> SetRulesAsync(string mount, RuleSet rules, CancellationToken cancellationToken)
+    {
+        Rules = Rules.Merge(rules);
+        return Answer($"rules.set:{mount}:{string.Join('|', rules.RootMarkers ?? [])}:{string.Join('|', rules.IgnoreGlobs ?? [])}:{rules.ColdAfterDays}", Rules);
+    }
+
+    public Task ResetAsync(string mount, CancellationToken cancellationToken) => Answer($"reset:{mount}", 0);
+
+    public Task RetryFailedAsync(string mount, CancellationToken cancellationToken) => Answer($"retry:{mount}", 0);
+
+    public ValueTask DisposeAsync()
+    {
+        Disposed = true;
+        return ValueTask.CompletedTask;
+    }
 }

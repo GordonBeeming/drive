@@ -19,6 +19,16 @@ internal static class DriveCli
             root.Subcommands.Add(command);
         }
 
+        foreach (var command in DaemonCommands.Create(context))
+        {
+            root.Subcommands.Add(command);
+        }
+
+        foreach (var command in TransferCommands.Create(context))
+        {
+            root.Subcommands.Add(command);
+        }
+
         root.Subcommands.Add(AdminCommands.Create(context));
         root.Subcommands.Add(ServiceCommand.Create(context));
         root.Subcommands.Add(VersionCommand.Create(context));

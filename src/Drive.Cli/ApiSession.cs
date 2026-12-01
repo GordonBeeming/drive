@@ -30,7 +30,7 @@ internal sealed class ApiSession : IDisposable
             throw new NotSignedInException("Not signed in. Run 'drive login --api <url>'.");
         }
 
-        return new ApiSession(context.CreateApi(ApiUrl.Parse(apiUrl), context.Tokens), config);
+        return new ApiSession(context.CreateApi(ApiUrl.Parse(apiUrl), context.Tokens, null), config);
     }
 
     public void Dispose()
