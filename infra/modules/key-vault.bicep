@@ -14,16 +14,18 @@ param secretsUserPrincipalIds array
 @description('Identity that reads only the tunnel token.')
 param cloudflaredPrincipalId string
 
+// Each secret is written only when its value is given. A routine deployment passes none and leaves
+// the stored versions alone; the apps reference the secrets by name, so they do not care who wrote them.
 @secure()
-param cloudflareTunnelToken string
+param cloudflareTunnelToken string = ''
 @secure()
-param jwtSigningKeyCurrent string
+param jwtSigningKeyCurrent string = ''
 @secure()
-param jwtSigningKeyPrevious string
+param jwtSigningKeyPrevious string = ''
 @secure()
-param bootstrapAdminEmail string
+param bootstrapAdminEmail string = ''
 @secure()
-param bootstrapAdminPassword string
+param bootstrapAdminPassword string = ''
 
 var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
 
@@ -49,38 +51,40 @@ resource vault 'Microsoft.KeyVault/vaults@2024-11-01' = {
   }
 }
 
-resource tunnelToken 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = {
+resource tunnelToken 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!empty(cloudflareTunnelToken)) {
   parent: vault
   name: 'cloudflare-tunnel-token'
   properties: { value: cloudflareTunnelToken }
 }
 
-resource jwtCurrent 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = {
+resource jwtCurrent 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!empty(jwtSigningKeyCurrent)) {
   parent: vault
   name: 'jwt-signing-key-current'
   properties: { value: jwtSigningKeyCurrent }
 }
 
-resource jwtPrevious 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = {
+resource jwtPrevious 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!empty(jwtSigningKeyPrevious)) {
   parent: vault
   name: 'jwt-signing-key-previous'
   properties: { value: jwtSigningKeyPrevious }
 }
 
-resource adminEmail 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = {
+resource adminEmail 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!empty(bootstrapAdminEmail)) {
   parent: vault
   name: 'bootstrap-admin-email'
   properties: { value: bootstrapAdminEmail }
 }
 
-resource adminPassword 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = {
+resource adminPassword 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!empty(bootstrapAdminPassword)) {
   parent: vault
   name: 'bootstrap-admin-password'
   properties: { value: bootstrapAdminPassword }
 }
 
-// Scoped to one secret so a compromised tunnel container can read nothing else in the vault.
-resource cloudflaredReadsToken 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+// Scoped to one secret so a compromised tunnel container can read nothing else in the vault. The
+// secret must exist to carry the assignment, so it is created on the deployment that writes the token
+// and kept by later ones.
+resource cloudflaredReadsToken 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(cloudflareTunnelToken)) {
   name: guid(tunnelToken.id, cloudflaredPrincipalId, keyVaultSecretsUserRoleId)
   scope: tunnelToken
   properties: {
