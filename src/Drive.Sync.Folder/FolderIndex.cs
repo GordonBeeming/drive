@@ -104,7 +104,10 @@ internal sealed class FolderIndex : IDisposable
         }
     }
 
-    /// <summary>Re-keys a path and everything under it after a move.</summary>
+    /// <summary>
+    /// Re-keys a path and everything under it after a move. A row already at the destination is replaced, so a move
+    /// that was already recorded (by the adapter's own move, then again by the watcher's report of it) is not an error.
+    /// </summary>
     public void MoveTree(string from, string to)
     {
         lock (_gate)
@@ -113,7 +116,7 @@ internal sealed class FolderIndex : IDisposable
             {
                 Execute(
                     $"""
-                    UPDATE {table} SET path = @to || substr(path, @len + 1)
+                    UPDATE OR REPLACE {table} SET path = @to || substr(path, @len + 1)
                     WHERE path = @from OR path LIKE @like ESCAPE '\'
                     """,
                     ("to", to), ("len", (long)from.Length), ("from", from), ("like", EscapeLike(from) + "/%"));

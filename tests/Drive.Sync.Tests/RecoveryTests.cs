@@ -150,7 +150,7 @@ public sealed class RecoveryTests : IAsyncLifetime
         await TestDevice.EventuallyAsync(() => VersionOf(copy) == 1, "the copy on the server");
         Assert.Equal(edit, _server.ReadFile(_mount.Id, copy));
         Assert.Equal(TestDevice.Random(900, seed: 3), _server.ReadFile(_mount.Id, "v.txt"));
-        await TestDevice.EventuallyAsync(() => StateOf("v.txt") == "placeholder", "the original to be a placeholder");
+        await _a.EventuallyStateAsync("v.txt", "placeholder");
         Assert.Equal(2, VersionOf("v.txt"));
     }
 
