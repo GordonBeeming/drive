@@ -1,0 +1,92 @@
+name: Drive
+options:
+  bundleIdPrefix: dev.drivesync
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: Shared.xcconfig
+  Release: Shared.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_DEBUG_DYLIB: NO
+    ENABLE_PREVIEWS: NO
+targets:
+  Drive:
+    type: application
+    platform: macOS
+    sources:
+      - Drive
+      - Shared
+    entitlements:
+      path: Drive/Drive.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - $(DRIVE_APP_GROUP)
+    info:
+      path: Drive/Info.plist
+      properties:
+        CFBundleName: Drive
+        CFBundleDisplayName: Drive
+        LSUIElement: true
+        LSMinimumSystemVersion: "15.0"
+        DriveAppGroup: $(DRIVE_APP_GROUP)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.drivesync.Drive
+        PRODUCT_NAME: Drive
+        GENERATE_INFOPLIST_FILE: NO
+    dependencies:
+      - target: DriveFileProvider
+        embed: true
+  SandboxProbe:
+    type: tool
+    platform: macOS
+    sources:
+      - SandboxProbe
+      - Shared
+    entitlements:
+      path: SandboxProbe/SandboxProbe.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups:
+          - $(DRIVE_APP_GROUP)
+    settings:
+      base:
+        PRODUCT_NAME: SandboxProbe
+        PRODUCT_BUNDLE_IDENTIFIER: dev.drivesync.SandboxProbe
+        GENERATE_INFOPLIST_FILE: YES
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+  DriveFileProvider:
+    type: app-extension
+    platform: macOS
+    sources:
+      - DriveFileProvider
+      - Shared
+    entitlements:
+      path: DriveFileProvider/DriveFileProvider.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups:
+          - $(DRIVE_APP_GROUP)
+    info:
+      path: DriveFileProvider/Info.plist
+      properties:
+        CFBundleName: DriveFileProvider
+        CFBundleDisplayName: Drive
+        LSMinimumSystemVersion: "15.0"
+        DriveAppGroup: $(DRIVE_APP_GROUP)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.fileprovider-nonui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension
+          NSExtensionFileProviderDocumentGroup: $(DRIVE_APP_GROUP)
+          NSExtensionFileProviderSupportsEnumeration: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.drivesync.Drive.FileProvider
+        PRODUCT_NAME: DriveFileProvider
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: NO

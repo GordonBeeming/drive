@@ -1,0 +1,120 @@
+import Foundation
+
+// Wire types for the extension <-> daemon socket. The authoritative description
+// is macos/PROTOCOL.md; the stub daemon under spikes/fileprovider compiles this
+// same file so the two cannot drift while the protocol is being settled.
+
+public enum WireOp: String, Codable, Sendable {
+    case hello
+    case stat
+    case list
+    case fetch
+    case create
+    case modify
+    case delete
+    case changes
+}
+
+public struct WireItem: Codable, Sendable, Equatable {
+    public var id: String
+    public var parent: String
+    public var name: String
+    public var kind: Kind
+    public var size: UInt64
+    /// Seconds since the Unix epoch.
+    public var mtime: Double
+    /// Opaque; changes whenever content changes.
+    public var contentVersion: String
+    /// Opaque; changes whenever name, parent or other metadata changes.
+    public var metaVersion: String
+
+    public enum Kind: String, Codable, Sendable {
+        case file
+        case dir
+    }
+
+    public init(id: String, parent: String, name: String, kind: Kind, size: UInt64, mtime: Double,
+                contentVersion: String, metaVersion: String) {
+        self.id = id
+        self.parent = parent
+        self.name = name
+        self.kind = kind
+        self.size = size
+        self.mtime = mtime
+        self.contentVersion = contentVersion
+        self.metaVersion = metaVersion
+    }
+}
+
+public struct WireRequest: Codable, Sendable {
+    public var v: Int = 1
+    public var id: UInt64
+    public var op: WireOp
+    public var item: String?
+    public var parent: String?
+    public var name: String?
+    public var kind: WireItem.Kind?
+    public var cursor: String?
+    public var limit: Int?
+    public var since: String?
+    public var baseContentVersion: String?
+    public var baseMetaVersion: String?
+    public var mtime: Double?
+    /// Names of the fields a modify changes: "contents", "name", "parent", "mtime".
+    public var fields: [String]?
+    /// Number of raw bytes that follow the header.
+    public var payload: UInt64 = 0
+
+    public init(id: UInt64, op: WireOp) {
+        self.id = id
+        self.op = op
+    }
+}
+
+public struct WireError: Codable, Sendable, Error {
+    public enum Code: String, Codable, Sendable {
+        case notFound = "not_found"
+        case exists
+        case versionConflict = "version_conflict"
+        case invalid
+        case unavailable
+        case internalError = "internal"
+    }
+
+    public var code: Code
+    public var message: String
+
+    public init(code: Code, message: String) {
+        self.code = code
+        self.message = message
+    }
+}
+
+public struct WireReply: Codable, Sendable {
+    public var v: Int = 1
+    public var id: UInt64
+    public var ok: Bool
+    public var error: WireError?
+    public var item: WireItem?
+    public var items: [WireItem]?
+    /// Present on a list reply when more pages remain.
+    public var cursor: String?
+    public var deleted: [String]?
+    public var anchor: String?
+    /// Number of raw bytes that follow the header.
+    public var payload: UInt64 = 0
+
+    public init(id: UInt64, ok: Bool) {
+        self.id = id
+        self.ok = ok
+    }
+
+    public static func failure(id: UInt64, _ error: WireError) -> WireReply {
+        var reply = WireReply(id: id, ok: false)
+        reply.error = error
+        return reply
+    }
+}
+
+public let wireRootIdentifier = "root"
+public let wireMaxHeaderBytes: UInt32 = 1 << 20

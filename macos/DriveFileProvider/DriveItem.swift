@@ -1,0 +1,56 @@
+import FileProvider
+import Foundation
+import UniformTypeIdentifiers
+
+/// Adapts a daemon item to what File Provider wants. No decisions live here: every value
+/// is copied from the daemon's reply.
+final class DriveItem: NSObject, NSFileProviderItem {
+    private let wire: WireItem
+
+    init(_ wire: WireItem) {
+        self.wire = wire
+    }
+
+    static func identifier(forWire id: String) -> NSFileProviderItemIdentifier {
+        id == wireRootIdentifier ? .rootContainer : NSFileProviderItemIdentifier(id)
+    }
+
+    static func wireID(for identifier: NSFileProviderItemIdentifier) -> String {
+        identifier == .rootContainer ? wireRootIdentifier : identifier.rawValue
+    }
+
+    var itemIdentifier: NSFileProviderItemIdentifier { Self.identifier(forWire: wire.id) }
+    var parentItemIdentifier: NSFileProviderItemIdentifier { Self.identifier(forWire: wire.parent) }
+    var filename: String { wire.name }
+
+    var contentType: UTType {
+        switch wire.kind {
+        case .dir: return .folder
+        case .file:
+            let ext = (wire.name as NSString).pathExtension
+            return UTType(filenameExtension: ext) ?? .data
+        }
+    }
+
+    var capabilities: NSFileProviderItemCapabilities {
+        switch wire.kind {
+        case .dir:
+            return [.allowsReading, .allowsContentEnumerating, .allowsAddingSubItems,
+                    .allowsRenaming, .allowsReparenting, .allowsDeleting]
+        case .file:
+            return [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsDeleting]
+        }
+    }
+
+    var documentSize: NSNumber? {
+        wire.kind == .file ? NSNumber(value: wire.size) : nil
+    }
+
+    var contentModificationDate: Date? { Date(timeIntervalSince1970: wire.mtime) }
+    var creationDate: Date? { Date(timeIntervalSince1970: wire.mtime) }
+
+    var itemVersion: NSFileProviderItemVersion {
+        NSFileProviderItemVersion(contentVersion: Data(wire.contentVersion.utf8),
+                                  metadataVersion: Data(wire.metaVersion.utf8))
+    }
+}
