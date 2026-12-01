@@ -248,6 +248,7 @@ public sealed class SweepCommand(
         {
             var ids = await db.UploadSessions
                 .Where(s => s.State != UploadState.Open && s.ExpiresAt < cutoff)
+                .OrderBy(s => s.ExpiresAt)
                 .Take(_o.BatchSize)
                 .Select(s => s.Id)
                 .ToListAsync(ct)

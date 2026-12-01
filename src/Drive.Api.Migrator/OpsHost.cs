@@ -4,6 +4,7 @@ using Drive.Api.Infrastructure;
 using Drive.Api.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace Drive.Api.Migrator;
 
@@ -17,6 +18,9 @@ public static class OpsHost
     {
         var builder = Host.CreateApplicationBuilder(args);
         builder.AddServiceDefaults();
+
+        // Statement-level SQL is noise for a job that runs once; warnings and errors still show.
+        builder.Logging.AddFilter("Microsoft.EntityFrameworkCore", LogLevel.Warning);
 
         builder.Services.Configure<DriveOptions>(builder.Configuration.GetSection(DriveOptions.SectionName));
         builder.Services.Configure<SweepOptions>(builder.Configuration.GetSection("Drive:Sweep"));
