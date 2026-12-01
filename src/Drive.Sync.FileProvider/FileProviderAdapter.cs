@@ -1,0 +1,825 @@
+using System.Runtime.CompilerServices;
+using System.Threading.Channels;
+using Drive.Contracts.Nodes;
+using Drive.Sync.FileProvider.Catalog;
+using Drive.Sync.FileProvider.Host;
+using Drive.Sync.FileProvider.Native;
+using Drive.Sync.FileProvider.Wire;
+using Drive.Sync.Platform;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace Drive.Sync.FileProvider;
+
+/// <summary>
+/// The macOS File Provider adapter for one mount. The system owns the user-visible folder under
+/// <c>~/Library/CloudStorage</c>; the Swift extension reports what happens there over a socket, and this class
+/// turns it into <see cref="LocalEvent"/>s for the engine and turns the engine's calls into what the extension
+/// shows the system. It keeps a <see cref="ItemCatalog"/> of what the system has been told, because File Provider
+/// wants stable item identifiers and a log of changes the system has not seen yet.
+/// </summary>
+/// <remarks>
+/// Content never lives in the catalog. Bytes the engine downloads are staged until the system fetches them, and
+/// bytes the extension hands over for upload are staged until the engine has uploaded them; edits made straight to
+/// a file in the domain folder are read from there.
+/// </remarks>
+public sealed partial class FileProviderAdapter : IPlatformAdapter, IDomainRequestHandler
+{
+    private static readonly string[] SplitSeparator = ["/"];
+
+    private readonly PlatformAdapterContext _context;
+    private readonly FileProviderRuntime _runtime;
+    private readonly ILogger _log;
+    private readonly ItemCatalog _catalog;
+    private readonly string _stagingDirectory;
+    private readonly string _domain;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly TaskCompletionSource<ILocalEventSink> _sinkReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly SemaphoreSlim _domainGate = new(1, 1);
+    private readonly Dictionary<string, int> _fetching = [];
+    private readonly Channel<string> _downloads = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly Channel<string> _requestModification = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly Signal _changeSignal = new();
+    private readonly List<Task> _loops = [];
+
+    // Files the system holds content for, with the size and modification time last seen. The file system events
+    // that would announce an edit arrive seconds late and sometimes not at all, so these are polled.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Size, long Ticks)> _tracked = new(StringComparer.Ordinal);
+
+    // Folders already read for unreported items, with the modification time they had; files seen but not yet
+    // settled; and registered items that were missing at the last look.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _scannedFolders = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Size, long Ticks, long FirstSeenMs)> _candidates = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _vanished = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _awaitingTrack = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _downloadAttempts = new(StringComparer.Ordinal);
+
+    private string? _domainPath;
+    private DomainWatcher? _watcher;
+    private bool _disposed;
+
+    internal FileProviderAdapter(PlatformAdapterContext context, FileProviderRuntime runtime)
+    {
+        _context = context;
+        _runtime = runtime;
+        _log = runtime.LoggerFactory.CreateLogger($"Drive.Sync.FileProvider.{context.MountName}");
+        _domain = context.MountName;
+        Directory.CreateDirectory(context.StateDirectory);
+        _stagingDirectory = Path.Combine(context.StateDirectory, "staging");
+        Directory.CreateDirectory(_stagingDirectory);
+        _catalog = ItemCatalog.Open(Path.Combine(context.StateDirectory, "fileprovider-catalog.db"));
+    }
+
+    private FileProviderOptions _options => _runtime.Options;
+
+    private IHostBridge _host => _runtime.Host;
+
+    private IDomainFileSystem _fs => _runtime.FileSystem;
+
+    private TimeProvider _time => _runtime.Time;
+
+    /// <summary>The File Provider domain identifier for this mount.</summary>
+    public string Domain => _domain;
+
+    /// <summary>The domain's user-visible folder once the domain exists; null before.</summary>
+    public string? DomainPath => _domainPath;
+
+    private long NowMs => _time.GetUtcNow().ToUnixTimeMilliseconds();
+
+    // ---- lifecycle ----
+
+    /// <inheritdoc />
+    public async Task StartAsync(ILocalEventSink sink, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(sink);
+        var path = await EnsureDomainAsync(cancellationToken).ConfigureAwait(false);
+        EnsureLink(path);
+
+        _loops.Add(Task.Run(() => SignalLoopAsync(_cts.Token), CancellationToken.None));
+        _loops.Add(Task.Run(() => DownloadLoopAsync(_cts.Token), CancellationToken.None));
+        _loops.Add(Task.Run(() => SweepLoopAsync(_cts.Token), CancellationToken.None));
+        _loops.Add(Task.Run(() => ModifyRequestLoopAsync(_cts.Token), CancellationToken.None));
+        _loops.Add(Task.Run(() => PollLoopAsync(sink, _cts.Token), CancellationToken.None));
+        if (_options.WatchDomainFolder)
+        {
+            _watcher = new DomainWatcher(path, _options.WatchQuiet, OnWatchedPathAsync, sink.IsIgnored, _log);
+            _watcher.Start();
+        }
+
+        _sinkReady.TrySetResult(sink);
+        _changeSignal.Set();
+        _loops.Add(Task.Run(() => ResolveErrorsAsync(_cts.Token), CancellationToken.None));
+    }
+
+    /// <summary>
+    /// While the daemon was down the extension could not reach it and the system backed off. Telling it the problem
+    /// is resolved makes it retry now instead of at the end of its backoff.
+    /// </summary>
+    private async Task ResolveErrorsAsync(CancellationToken ct)
+    {
+        try
+        {
+            await _host.ResolveErrorsAsync(_domain, ct).ConfigureAwait(false);
+        }
+        catch (HostUnavailableException ex)
+        {
+            _log.LogWarning(ex, "Could not tell the system that {Domain} is reachable again.", _domain);
+        }
+    }
+
+    private async Task<string> EnsureDomainAsync(CancellationToken ct)
+    {
+        if (_domainPath is { } known)
+        {
+            return known;
+        }
+
+        await _domainGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_domainPath is { } again)
+            {
+                return again;
+            }
+
+            await _runtime.EnsureStartedAsync(ct).ConfigureAwait(false);
+
+            // The system starts asking the extension about the domain the moment it exists. An answer of "no such
+            // mount" would make it back off for minutes, so the handler is in place first.
+            _runtime.Server.Register(_domain, this);
+            var path = await _host.AddDomainAsync(_domain, _context.MountName, ct).ConfigureAwait(false);
+            _domainPath = Path.TrimEndingDirectorySeparator(path);
+            _log.LogInformation("Domain {Domain} is at {Path}.", _domain, _domainPath);
+            return _domainPath;
+        }
+        finally
+        {
+            _domainGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Makes <see cref="PlatformAdapterContext.LocalPath"/> a link to the domain folder. Anything else already at
+    /// that path is refused: importing an existing folder into the domain is not supported yet.
+    /// </summary>
+    private void EnsureLink(string domainPath)
+    {
+        var link = Path.TrimEndingDirectorySeparator(_context.LocalPath);
+        if (string.Equals(link, domainPath, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var existing = new FileInfo(link);
+        if (existing.LinkTarget is { } target)
+        {
+            var resolved = Path.GetFullPath(target, Path.GetDirectoryName(link) ?? "/");
+            if (string.Equals(Path.TrimEndingDirectorySeparator(resolved), domainPath, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            throw new InvalidOperationException(
+                $"'{link}' is a link to '{target}', not to the Drive folder '{domainPath}'. Remove it or choose another path.");
+        }
+
+        if (existing.Exists || Directory.Exists(link))
+        {
+            throw new InvalidOperationException(
+                $"'{link}' already exists and is not a link to the Drive folder '{domainPath}'. Importing an existing folder into "
+                + "a File Provider mount is not supported yet; move it aside or choose another path.");
+        }
+
+        var parent = Path.GetDirectoryName(link);
+        if (!string.IsNullOrEmpty(parent))
+        {
+            Directory.CreateDirectory(parent);
+        }
+
+        Directory.CreateSymbolicLink(link, domainPath);
+        _log.LogInformation("Linked {Link} to {Domain}.", link, domainPath);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        if (_runtime.IsStarted)
+        {
+            _runtime.Server.Unregister(_domain, this);
+        }
+
+        await _cts.CancelAsync().ConfigureAwait(false);
+        _sinkReady.TrySetCanceled();
+        _changeSignal.Set();
+        _downloads.Writer.TryComplete();
+        _requestModification.Writer.TryComplete();
+        if (_watcher is not null)
+        {
+            await _watcher.DisposeAsync().ConfigureAwait(false);
+        }
+
+        foreach (var loop in _loops)
+        {
+            try
+            {
+                await loop.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Stopping.
+            }
+        }
+
+        _catalog.Dispose();
+        _cts.Dispose();
+        _domainGate.Dispose();
+    }
+
+    // ---- paths and rows ----
+
+    private static string[] Split(string path) => path.Length == 0 ? [] : path.Split(SplitSeparator, StringSplitOptions.None);
+
+    private static string NewProvisionalId() => "p" + Guid.NewGuid().ToString("N");
+
+    /// <summary>
+    /// Items the daemon finds in the folder before the system reports them get an identifier with this prefix and a
+    /// change sequence of 0, which is how an item the system has never been told about is told apart from the rest.
+    /// </summary>
+    internal const string WatcherIdPrefix = "w";
+
+    private static string NewWatcherId() => WatcherIdPrefix + Guid.NewGuid().ToString("N");
+
+    private static bool IsUnconfirmed(ItemRow row) => row.ChangeSeq == 0 && row.Id.StartsWith(WatcherIdPrefix, StringComparison.Ordinal);
+
+    private string LocalFile(string domainPath, string path) =>
+        path.Length == 0 ? domainPath : Path.Combine(domainPath, path.Replace('/', Path.DirectorySeparatorChar));
+
+    private static string ContentVersionOf(long serverVersion) => "s" + serverVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    private static string ContentVersionOfHash(string hash) => "h" + hash[..16];
+
+    /// <summary>Finds or creates the folder rows down to <paramref name="folderPath"/>.</summary>
+    private ItemRow EnsureFolder(string folderPath)
+    {
+        var current = _catalog.Get(ItemCatalog.RootId) ?? throw new InvalidOperationException("The catalog has no root.");
+        foreach (var name in Split(folderPath))
+        {
+            var child = _catalog.FindChild(current.Id, name);
+            if (child is { IsDirectory: true })
+            {
+                current = child;
+                continue;
+            }
+
+            if (child is not null)
+            {
+                _catalog.RemoveSubtree(child.Id, tombstone: true);
+            }
+
+            var seq = _catalog.NextSeq();
+            var folder = new ItemRow
+            {
+                Id = NewProvisionalId(),
+                Parent = current.Id,
+                Name = name,
+                IsDirectory = true,
+                ContentVersion = "s0",
+                MetaVersion = seq,
+                Mtime = NowMs / 1000.0,
+                ChangeSeq = seq,
+            };
+            _catalog.Save(folder);
+            current = folder;
+        }
+
+        return current;
+    }
+
+    // ---- content location ----
+
+    private readonly record struct Source(string FilePath, long Size, long Ticks);
+
+    /// <summary>
+    /// Where the bytes of a file are right now: the domain folder when the system holds the content, otherwise a
+    /// staged copy that has not expired. Null for a placeholder.
+    /// </summary>
+    private Source? SourceOf(ItemRow row, string path)
+    {
+        if (row.IsDirectory)
+        {
+            return null;
+        }
+
+        if (_domainPath is not null)
+        {
+            var full = LocalFile(_domainPath, path);
+            if (_fs.Stat(full) is { IsDirectory: false, IsDataless: false } info)
+            {
+                return new Source(full, info.Size, info.ModifiedTicks);
+            }
+        }
+
+        if (row.StagedPath is { } staged && StagedIsLive(row))
+        {
+            try
+            {
+                var file = new FileInfo(staged);
+                if (file.Exists)
+                {
+                    return new Source(staged, file.Length, (file.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks);
+                }
+            }
+            catch (IOException)
+            {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    private bool StagedIsLive(ItemRow row) =>
+        row.StagedKind == StagedKind.Pending || (row.StagedKind == StagedKind.Hydrated && row.StagedUntilMs > NowMs);
+
+    /// <summary>
+    /// A file the system is about to hold (it just fetched it, or just took it from the user) only appears in its
+    /// folder a moment later. It is polled from the first look that finds it there.
+    /// </summary>
+    private void TrackSoon(string path) =>
+        _awaitingTrack[path] = NowMs + (long)_options.HydratedHold.TotalMilliseconds;
+
+    private void Track(string path, Source source)
+    {
+        if (source.FilePath.StartsWith(_stagingDirectory, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _tracked[path] = (source.Size, source.Ticks);
+    }
+
+    private async Task<string> CurrentHashAsync(ItemRow row, Source source, CancellationToken ct)
+    {
+        if (row.CurrentHash is { } cached && row.HashedSize == source.Size && row.HashedTicks == source.Ticks)
+        {
+            return cached;
+        }
+
+        // The system gives a file it fetched the modification time the extension reported, to the millisecond. A file
+        // that still has that time and size is the bytes the daemon served, so reading it all again to know that
+        // (every hydrated file, at every start) is skipped.
+        if (row.CurrentHash is { } served
+            && string.Equals(served, row.CleanHash, StringComparison.Ordinal)
+            && source.Size == row.Size
+            && Math.Abs((source.Ticks / (double)TimeSpan.TicksPerSecond) - row.Mtime) < 0.002
+            && !source.FilePath.StartsWith(_stagingDirectory, StringComparison.Ordinal))
+        {
+            _catalog.Update(row.Id, r => r with { HashedSize = source.Size, HashedTicks = source.Ticks });
+            return served;
+        }
+
+        var hash = await ContentHash.OfFileAsync(source.FilePath, ct).ConfigureAwait(false);
+        _catalog.Update(row.Id, r => r with { CurrentHash = hash, HashedSize = source.Size, HashedTicks = source.Ticks });
+        return hash;
+    }
+
+    // ---- IPlatformAdapter ----
+
+    /// <inheritdoc />
+    public Task MaterializePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+
+        // Looking at the domain folder can wait on the system, which can be waiting on the extension, which needs the
+        // catalog. So no file system call is made while the catalog is locked.
+        var existing = spec.Kind == NodeKind.File && spec.Path.Length > 0 ? _catalog.FindByPath(spec.Path) : null;
+        var hasLocalContent = existing is not null && HasLocalContent(existing, spec.Path);
+        var changed = _catalog.InTransaction(() => MaterializeLocked(spec, hasLocalContent));
+        if (changed)
+        {
+            NotifyChanged();
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private bool MaterializeLocked(PlaceholderSpec spec, bool hasLocalContent)
+    {
+        var parts = Split(spec.Path);
+        if (parts.Length == 0)
+        {
+            return false;
+        }
+
+        var parent = EnsureFolder(string.Join('/', parts[..^1]));
+        var name = parts[^1];
+        var engineId = spec.NodeId?.ToString();
+        var existing = _catalog.FindChild(parent.Id, name);
+        var isDir = spec.Kind == NodeKind.Folder;
+
+        if (existing is not null && existing.IsDirectory != isDir)
+        {
+            _log.LogWarning("{Path} changed between file and folder; replacing what the system was shown.", spec.Path);
+            _catalog.RemoveSubtree(existing.Id, tombstone: true);
+            existing = null;
+        }
+
+        if (existing is null)
+        {
+            var seq = _catalog.NextSeq();
+            _catalog.Save(new ItemRow
+            {
+                Id = engineId ?? NewProvisionalId(),
+                Parent = parent.Id,
+                Name = name,
+                IsDirectory = isDir,
+                Size = isDir ? 0 : spec.Size,
+                Version = spec.Version,
+                ContentVersion = ContentVersionOf(spec.Version),
+                MetaVersion = seq,
+                Mtime = NowMs / 1000.0,
+                ChangeSeq = seq,
+                EngineId = engineId,
+            });
+            return true;
+        }
+
+        var updated = existing with { EngineId = engineId ?? existing.EngineId };
+        var changed = false;
+        if (!isDir && !hasLocalContent && (existing.Size != spec.Size || existing.Version != spec.Version))
+        {
+            updated = updated with
+            {
+                Size = spec.Size,
+                Version = spec.Version,
+                ContentVersion = ContentVersionOf(spec.Version),
+                CleanHash = null,
+                CurrentHash = null,
+                ChangeSeq = _catalog.NextSeq(),
+            };
+            changed = true;
+        }
+
+        if (updated != existing)
+        {
+            _catalog.Save(updated);
+        }
+
+        return changed;
+    }
+
+    private bool HasLocalContent(ItemRow row, string path) => SourceOf(row, path) is not null;
+
+    /// <inheritdoc />
+    public async Task HydrateAsync(string path, Stream content, long version, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        var row = _catalog.FindByPath(path) ?? throw new FileNotFoundException($"'{path}' is not in the catalog.", path);
+        if (row.IsDirectory)
+        {
+            throw new IOException($"'{path}' is a folder.");
+        }
+
+        var final = Path.Combine(_stagingDirectory, row.Id + ".h");
+        var temp = Path.Combine(_stagingDirectory, Guid.NewGuid().ToString("N") + ".part");
+        string hash;
+        long length;
+        try
+        {
+            await using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
+            {
+                (hash, length) = await ContentHash.CopyAsync(content, output, cancellationToken).ConfigureAwait(false);
+            }
+
+            File.Move(temp, final, overwrite: true);
+        }
+        catch
+        {
+            TryDelete(temp);
+            throw;
+        }
+
+        var staged = new FileInfo(final);
+        var ticks = (staged.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks;
+        var changedVersion = false;
+        var updated = _catalog.Update(row.Id, r =>
+        {
+            changedVersion = r.Version != version || r.Size != length;
+            return r with
+            {
+                Size = length,
+                Version = version,
+                ContentVersion = ContentVersionOf(version),
+                CleanHash = hash,
+                CurrentHash = hash,
+                HashedSize = length,
+                HashedTicks = ticks,
+                StagedPath = final,
+                StagedKind = StagedKind.Hydrated,
+                StagedUntilMs = NowMs + (long)_options.HydratedHold.TotalMilliseconds,
+                ChangeSeq = changedVersion ? _catalog.NextSeq() : r.ChangeSeq,
+            };
+        });
+
+        if (updated is null)
+        {
+            TryDelete(final);
+            throw new FileNotFoundException($"'{path}' was removed while it downloaded.", path);
+        }
+
+        if (changedVersion)
+        {
+            NotifyChanged();
+        }
+
+        bool fetching;
+        lock (_fetching)
+        {
+            fetching = _fetching.ContainsKey(row.Id);
+        }
+
+        // A fetch the system itself started takes the staged copy as soon as it is written; a hydrate nobody asked
+        // for (a project pull) has to ask the system to come and get it.
+        if (!fetching)
+        {
+            _downloads.Writer.TryWrite(row.Id);
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task EvictAsync(PlaceholderSpec placeholder, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(placeholder);
+        var row = _catalog.FindByPath(placeholder.Path);
+        if (row is null || row.IsDirectory)
+        {
+            return;
+        }
+
+        if (row.StagedKind == StagedKind.Pending)
+        {
+            _log.LogWarning("Not evicting {Path}: it holds edits the engine has not uploaded.", placeholder.Path);
+            return;
+        }
+
+        var domainPath = await EnsureDomainAsync(cancellationToken).ConfigureAwait(false);
+        var onDisk = _fs.Stat(LocalFile(domainPath, placeholder.Path));
+        var announce = IsUnconfirmed(row);
+        if (announce)
+        {
+            // The system has not heard of this file yet, so it cannot be asked to evict it. The engine only evicts
+            // clean files, so the bytes are on the server: removing them here and announcing the item as a
+            // placeholder gives the same result.
+            if (onDisk is { IsDirectory: false })
+            {
+                File.Delete(LocalFile(domainPath, placeholder.Path));
+            }
+
+            _tracked.TryRemove(placeholder.Path, out _);
+        }
+        else if (onDisk is { IsDirectory: false, IsDataless: false })
+        {
+            var failures = await _host.EvictAsync(_domain, [row.Id], cancellationToken).ConfigureAwait(false);
+            if (failures.Count > 0)
+            {
+                throw new IOException($"The system would not evict '{placeholder.Path}': {failures[0].Message}");
+            }
+        }
+
+        if (row.StagedPath is { } staged)
+        {
+            TryDelete(staged);
+        }
+
+        var changed = false;
+        _catalog.Update(row.Id, r =>
+        {
+            changed = announce || r.Version != placeholder.Version || r.Size != placeholder.Size;
+            return r with
+            {
+                StagedPath = null,
+                StagedKind = StagedKind.None,
+                StagedUntilMs = 0,
+                CurrentHash = null,
+                CleanHash = null,
+                HashedSize = -1,
+                HashedTicks = -1,
+                Size = placeholder.Size,
+                Version = placeholder.Version,
+                ContentVersion = ContentVersionOf(placeholder.Version),
+                ChangeSeq = changed ? _catalog.NextSeq() : r.ChangeSeq,
+            };
+        });
+
+        if (changed)
+        {
+            NotifyChanged();
+        }
+    }
+
+    /// <inheritdoc />
+    public Task<bool> RemoveAsync(string path, CancellationToken cancellationToken)
+    {
+        var row = _catalog.FindByPath(path);
+        if (row is null || row.Id == ItemCatalog.RootId)
+        {
+            return Task.FromResult(true);
+        }
+
+        if (row.IsDirectory && _catalog.Children(row.Id, null, 1).Count > 0)
+        {
+            return Task.FromResult(false);
+        }
+
+        foreach (var removed in _catalog.RemoveSubtree(row.Id, tombstone: true))
+        {
+            DeleteStaged(removed);
+        }
+
+        NotifyChanged();
+        return Task.FromResult(true);
+    }
+
+    /// <inheritdoc />
+    public Task MoveAsync(string fromPath, string toPath, CancellationToken cancellationToken)
+    {
+        var moved = _catalog.InTransaction(() =>
+        {
+            var row = _catalog.FindByPath(fromPath);
+            if (row is null)
+            {
+                return false;
+            }
+
+            var parts = Split(toPath);
+            if (parts.Length == 0)
+            {
+                throw new IOException("A file cannot be moved onto the mount root.");
+            }
+
+            var parent = EnsureFolder(string.Join('/', parts[..^1]));
+            var name = parts[^1];
+            if (row.Parent == parent.Id && row.Name == name)
+            {
+                return false;
+            }
+
+            if (_catalog.FindChild(parent.Id, name) is { } occupant && occupant.Id != row.Id)
+            {
+                throw new IOException($"'{toPath}' already exists.");
+            }
+
+            var seq = _catalog.NextSeq();
+            _catalog.Save(row with { Parent = parent.Id, Name = name, MetaVersion = seq, ChangeSeq = seq });
+            return true;
+        });
+
+        if (moved)
+        {
+            NotifyChanged();
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task<Stream> OpenReadAsync(string path, CancellationToken cancellationToken)
+    {
+        var row = _catalog.FindByPath(path) ?? throw new FileNotFoundException($"'{path}' does not exist.", path);
+        var source = SourceOf(row, path) ?? throw new IOException($"'{path}' is a placeholder and has no content here.");
+        Stream stream = new FileStream(
+            source.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.Asynchronous);
+        return Task.FromResult(stream);
+    }
+
+    /// <inheritdoc />
+    public async Task<LocalState> GetStateAsync(string path, CancellationToken cancellationToken)
+    {
+        var row = _catalog.FindByPath(path);
+        if (row is null)
+        {
+            return LocalState.Missing;
+        }
+
+        var modified = DateTimeOffset.FromUnixTimeMilliseconds((long)(row.Mtime * 1000));
+        if (row.IsDirectory)
+        {
+            return new LocalState(true, NodeKind.Folder, true, false, 0, modified);
+        }
+
+        var source = SourceOf(row, path);
+        if (source is not { } found)
+        {
+            return new LocalState(true, NodeKind.File, false, false, row.Size, modified);
+        }
+
+        Track(path, found);
+        var hash = await CurrentHashAsync(row, found, cancellationToken).ConfigureAwait(false);
+        var dirty = row.CleanHash is null || !string.Equals(hash, row.CleanHash, StringComparison.Ordinal);
+        var fileModified = new DateTimeOffset(DateTime.UnixEpoch.AddTicks(found.Ticks), TimeSpan.Zero);
+        return new LocalState(true, NodeKind.File, true, dirty, found.Size, fileModified);
+    }
+
+    /// <inheritdoc />
+    public async IAsyncEnumerable<LocalEntry> EnumerateAsync(
+        string folderPath, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var folder = _catalog.FindByPath(folderPath);
+        if (folder is not { IsDirectory: true })
+        {
+            yield break;
+        }
+
+        string? after = null;
+        while (true)
+        {
+            var page = _catalog.Children(folder.Id, after, 500);
+            foreach (var child in page)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var childPath = folderPath.Length == 0 ? child.Name : folderPath + "/" + child.Name;
+                yield return new LocalEntry(
+                    childPath,
+                    child.IsDirectory ? NodeKind.Folder : NodeKind.File,
+                    child.IsDirectory || SourceOf(child, childPath) is not null);
+            }
+
+            if (page.Count < 500)
+            {
+                yield break;
+            }
+
+            after = page[^1].Name;
+            await Task.Yield();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task MarkCleanAsync(string path, CancellationToken cancellationToken)
+    {
+        var row = _catalog.FindByPath(path);
+        if (row is null || row.IsDirectory)
+        {
+            return;
+        }
+
+        if (SourceOf(row, path) is not { } source)
+        {
+            return;
+        }
+
+        var hash = await CurrentHashAsync(row, source, cancellationToken).ConfigureAwait(false);
+        var systemHoldsContent = _domainPath is not null
+            && _fs.Stat(LocalFile(_domainPath, path)) is { IsDirectory: false, IsDataless: false };
+        string? discard = null;
+        _catalog.Update(row.Id, r =>
+        {
+            var keep = r.StagedKind == StagedKind.Pending && !systemHoldsContent;
+            discard = keep ? null : r.StagedKind == StagedKind.Pending ? r.StagedPath : null;
+            return r with
+            {
+                CleanHash = hash,
+                CurrentHash = hash,
+                StagedPath = keep || r.StagedKind == StagedKind.Hydrated ? r.StagedPath : null,
+                StagedKind = keep || r.StagedKind == StagedKind.Hydrated ? r.StagedKind : StagedKind.None,
+            };
+        });
+
+        if (discard is not null)
+        {
+            TryDelete(discard);
+        }
+    }
+
+    // ---- helpers ----
+
+    private void DeleteStaged(ItemRow row)
+    {
+        if (row.StagedPath is { } staged)
+        {
+            TryDelete(staged);
+        }
+    }
+
+    private void TryDelete(string file)
+    {
+        try
+        {
+            File.Delete(file);
+        }
+        catch (IOException ex)
+        {
+            _log.LogWarning(ex, "Could not delete the staged file {File}.", file);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            _log.LogWarning(ex, "Could not delete the staged file {File}.", file);
+        }
+    }
+}
