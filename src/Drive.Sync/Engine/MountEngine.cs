@@ -45,6 +45,9 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private volatile string? _error;
     private volatile MountRole _role = MountRole.Owner;
 
+    // Set while the adapter's view of the mount was reset: missing paths are put back, never deleted.
+    private bool _viewReset;
+
     public MountEngine(SyncContext ctx, AttachmentRow attachment, IPlatformAdapter adapter)
     {
         _ctx = ctx;
@@ -170,12 +173,29 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
         try
         {
             Store.RecoverAfterRestart(MountId);
-            await RetryForeverAsync("catch up", EnsureBootstrappedAsync, ct).ConfigureAwait(false);
-            await RetryForeverAsync("resume conflicts", ResumeConflictsAsync, ct).ConfigureAwait(false);
-            await _adapter.StartAsync(this, ct).ConfigureAwait(false);
-            await RetryForeverAsync("scan local tree", ReconcileTreeAsync, ct).ConfigureAwait(false);
 
-            _state = "ready";
+            // Nothing is read from the local tree until the adapter vouches for it: a missing or replaced root would
+            // otherwise look like the user deleting everything.
+            await PrepareRootAsync(ct).ConfigureAwait(false);
+
+            // Interrupted transitions are finished before anything interprets a missing path.
+            await RetryForeverAsync("resume conflicts", ResumeConflictsAsync, ct).ConfigureAwait(false);
+            await RetryForeverAsync("catch up", EnsureBootstrappedAsync, ct).ConfigureAwait(false);
+            await _adapter.StartAsync(this, ct).ConfigureAwait(false);
+            await RetryForeverAsync("scan local tree", token => ReconcileTreeAsync(allowBulk: false, token), ct).ConfigureAwait(false);
+            if (_viewReset)
+            {
+                await _adapter.EstablishRootAsync(ct).ConfigureAwait(false);
+                _viewReset = false;
+                _log.LogInformation("Rebuilt the local records of {Mount} from the server; nothing was deleted.", MountName);
+            }
+
+            if (_state != "paused")
+            {
+                _state = "ready";
+                _error = null;
+            }
+
             _ready.TrySetResult();
 
             await Task.WhenAll(
@@ -194,6 +214,49 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             _error = Failure.Describe(ex);
             _log.LogError(ex, "The mount stopped working.");
             _ready.TrySetException(ex);
+        }
+    }
+
+    /// <summary>
+    /// A mount attached for the first time (or reset) marks its root. One that ran before must find its root as it left
+    /// it; while the root is missing, unmarked or another mount's, the mount waits in the error state and looks again
+    /// every <see cref="DriveSyncOptions.RootRecheckInterval"/>, so a volume that comes back is picked up by itself.
+    /// </summary>
+    private async Task PrepareRootAsync(CancellationToken ct)
+    {
+        var attachment = Store.GetAttachment(MountId) ?? throw new InvalidOperationException("The mount is not attached.");
+        if (!attachment.Bootstrapped)
+        {
+            await _adapter.EstablishRootAsync(ct).ConfigureAwait(false);
+            return;
+        }
+
+        var logged = false;
+        while (true)
+        {
+            var root = await _adapter.CheckRootAsync(ct).ConfigureAwait(false);
+            switch (root.Status)
+            {
+                case LocalRootStatus.Ready:
+                    return;
+
+                case LocalRootStatus.Reset:
+                    _viewReset = true;
+                    _log.LogWarning("{Detail} Missing paths will be restored as placeholders, not deleted.", root.Detail);
+                    return;
+            }
+
+            _state = "error";
+            _error = root.Status == LocalRootStatus.Missing
+                ? $"{root.Detail} Nothing is synced or deleted until it is back."
+                : $"{root.Detail} Nothing is synced or deleted. Run `drive reset {MountName}` to rebuild this folder from the server.";
+            if (!logged)
+            {
+                _log.LogError("{Error}", _error);
+                logged = true;
+            }
+
+            await Task.Delay(_ctx.Options.RootRecheckInterval, _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
         }
     }
 

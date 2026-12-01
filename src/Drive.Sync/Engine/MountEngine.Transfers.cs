@@ -336,7 +336,17 @@ internal sealed partial class MountEngine
             }
             catch (DriveApiException ex) when (ex.Code == ErrorCodes.NameConflict)
             {
-                await WithTreeLockAsync(() => RelocateRowAsConflictAsync(row, ct), ct).ConfigureAwait(false);
+                await WithTreeLockAsync(
+                    async () =>
+                    {
+                        // The feed may already have moved the row aside while this request was in flight (the server
+                        // gave its name to another node); then the next attempt carries that name, and nothing moves twice.
+                        if (Store.GetNode(MountId, row.NodeId) is { } current && current.Name == row.Name && current.ParentId == row.ParentId)
+                        {
+                            await RelocateRowAsConflictAsync(current, ct).ConfigureAwait(false);
+                        }
+                    },
+                    ct).ConfigureAwait(false);
             }
         }
     }
@@ -348,6 +358,13 @@ internal sealed partial class MountEngine
         var node = Store.GetNode(MountId, transfer.NodeId);
         if (node is null)
         {
+            return;
+        }
+
+        if (node.State is NodeState.Placeholder or NodeState.Hydrating or NodeState.Conflict or NodeState.Collided)
+        {
+            // Only an edit of content this device holds is uploaded as a version; bytes found in a placeholder go
+            // through the conflict path instead (SettleWrittenPlaceholderAsync), so a leftover upload does nothing.
             return;
         }
 

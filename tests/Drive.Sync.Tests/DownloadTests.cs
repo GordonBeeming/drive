@@ -253,9 +253,12 @@ public sealed class DownloadTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task An_edit_written_into_a_placeholder_while_it_downloads_is_kept_and_uploaded()
+    public async Task An_edit_written_into_a_placeholder_while_it_downloads_is_kept_as_a_conflict_copy_and_uploaded()
     {
-        await _server.SeedFileAsync(_mount.Id, "race.txt", TestDevice.Random(3 * 1024 * 1024));
+        // The bytes were written where this device held no content yet, so they are not an edit of the server's
+        // version: they are kept beside it and uploaded as a new file, and the original keeps its content.
+        var original = TestDevice.Random(3 * 1024 * 1024);
+        await _server.SeedFileAsync(_mount.Id, "race.txt", original);
         await _b.AttachAsync(_mount);
         var downloading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -275,9 +278,15 @@ public sealed class DownloadTests : IAsyncLifetime
         release.SetResult();
         await pull;
 
-        Assert.Equal(edit, _b.Read("race.txt"));
-        await TestDevice.EventuallyAsync(() => _server.Find(_mount.Id, "race.txt")?.Version?.Number == 2, "the edit to be uploaded");
-        Assert.Equal(edit, _server.ReadFile(_mount.Id, "race.txt"));
+        string? copy = null;
+        await TestDevice.EventuallyAsync(
+            () => (copy = Directory.GetFiles(_b.Root, "race (conflict b *).txt").Select(Path.GetFileName).FirstOrDefault()) is not null,
+            "the edit kept as a conflict copy");
+        Assert.Equal(edit, _b.Read(copy!));
+        await TestDevice.EventuallyAsync(() => _server.Find(_mount.Id, copy!)?.Version?.Number == 1, "the edit to be uploaded");
+        Assert.Equal(edit, _server.ReadFile(_mount.Id, copy!));
+        Assert.Equal(1, _server.Find(_mount.Id, "race.txt")?.Version?.Number);
+        Assert.Equal(original, _server.ReadFile(_mount.Id, "race.txt"));
     }
 
     [Fact]

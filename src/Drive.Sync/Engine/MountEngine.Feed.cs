@@ -291,16 +291,7 @@ internal sealed partial class MountEngine
         var clash = Store.FindChild(MountId, parent, server.Name);
         if (clash is not null)
         {
-            if (clash.RemoteCreated)
-            {
-                // The server no longer has the node that used to hold this name.
-                await ApplyRemoteDeleteAsync(clash.NodeId, ct).ConfigureAwait(false);
-            }
-            else
-            {
-                // A file made here that the server has not seen loses the name to the one it knows.
-                await RelocateRowAsConflictAsync(clash, ct).ConfigureAwait(false);
-            }
+            await FreeNameAsync(clash, ct).ConfigureAwait(false);
         }
 
         var ignored = _rules.IsIgnored(path);
@@ -311,6 +302,23 @@ internal sealed partial class MountEngine
             server.Kind == NodeKind.Folder ? NodeState.Hot : NodeState.Placeholder,
             true, _ctx.NowMs, epoch ?? 0, null);
         IReadOnlyList<ChunkRef>? adoptedChunks = null;
+
+        if (parentRow.State == NodeState.Collided)
+        {
+            // Inside a folder that is not shown here, so not shown either.
+            Store.UpsertNode(row with { State = NodeState.Collided });
+            return;
+        }
+
+        if (!ignored && (await _adapter.GetStateAsync(path, ct).ConfigureAwait(false)).Exists
+            && FindTwin(parent, server.Name, server.Id) is { } twin)
+        {
+            // What is at this path is a sibling whose name this file system cannot tell from this one. Showing both
+            // would mix their content, so this one is recorded and kept off the disk until the clash goes away.
+            LogCollided(path, twin);
+            Store.UpsertNode(row with { State = NodeState.Collided });
+            return;
+        }
 
         if (!ignored)
         {
@@ -389,16 +397,51 @@ internal sealed partial class MountEngine
             return;
         }
 
-        if (row.State == NodeState.Placeholder)
+        if (row.State == NodeState.Collided)
         {
             Store.SetServerVersion(MountId, row.NodeId, version.Id, version.Number, version.Hash, version.Size);
+            return;
+        }
+
+        if (row.State == NodeState.Placeholder)
+        {
             var path = PathOf(row);
-            if (!_rules.IsIgnored(path))
+            if (_rules.IsIgnored(path))
+            {
+                Store.SetServerVersion(MountId, row.NodeId, version.Id, version.Number, version.Hash, version.Size);
+                return;
+            }
+
+            // The store says placeholder, but the disk decides: the catch-up runs before the local scan, and a write
+            // can land inside the quiet period, so bytes may already sit in the placeholder.
+            var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+            if (local.Exists && local.IsMaterialized)
+            {
+                await SettleWrittenPlaceholderAsync(row, path, version, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (!local.Exists)
+            {
+                // The user moved or deleted the placeholder; the local look at the path decides which. Putting a new
+                // one here would undo either.
+                Store.SetServerVersion(MountId, row.NodeId, version.Id, version.Number, version.Hash, version.Size);
+                return;
+            }
+
+            try
             {
                 await _adapter.MaterializePlaceholderAsync(
                     new PlaceholderSpec(path, NodeKind.File, version.Size, version.Number, row.NodeId), ct).ConfigureAwait(false);
             }
+            catch (ConcurrentEditException)
+            {
+                // Written into between the look and the update; the adapter changed nothing.
+                await SettleWrittenPlaceholderAsync(row, path, version, ct).ConfigureAwait(false);
+                return;
+            }
 
+            Store.SetServerVersion(MountId, row.NodeId, version.Id, version.Number, version.Hash, version.Size);
             return;
         }
 
@@ -425,6 +468,7 @@ internal sealed partial class MountEngine
         switch (row.State)
         {
             case NodeState.Placeholder:
+            case NodeState.Collided:
                 return;
 
             case NodeState.Hydrating:
@@ -469,10 +513,18 @@ internal sealed partial class MountEngine
         if (!dirty)
         {
             var spec = new PlaceholderSpec(path, NodeKind.File, newer?.Size ?? row.Size, newer?.Number ?? row.VersionNumber, row.NodeId);
-            await _adapter.EvictAsync(spec, ct).ConfigureAwait(false);
-            Store.DeleteQueuedTransfers(MountId, row.NodeId, TransferKind.Upload);
-            ResetToPlaceholder(row, newer);
-            return;
+            try
+            {
+                await _adapter.EvictAsync(spec, ct).ConfigureAwait(false);
+                Store.DeleteQueuedTransfers(MountId, row.NodeId, TransferKind.Upload);
+                ResetToPlaceholder(row, newer);
+                return;
+            }
+            catch (ConcurrentEditException)
+            {
+                // Written to after it was hashed: the adapter kept it, and it is an edit made without the lease now.
+                _log.LogInformation("{Path} changed while it was being evicted; keeping it as a conflict copy.", path);
+            }
         }
 
         await ConflictCopyAsync(row, newer, ct).ConfigureAwait(false);
@@ -501,28 +553,69 @@ internal sealed partial class MountEngine
         var clash = Store.FindChild(MountId, newParentId, newName);
         if (clash is not null && clash.NodeId != row.NodeId)
         {
-            if (clash.RemoteCreated)
-            {
-                await ApplyRemoteDeleteAsync(clash.NodeId, ct).ConfigureAwait(false);
-            }
-            else
-            {
-                await RelocateRowAsConflictAsync(clash, ct).ConfigureAwait(false);
-            }
+            await FreeNameAsync(clash, ct).ConfigureAwait(false);
         }
 
+        var oldParentId = row.ParentId;
         var oldIgnored = _rules.IsIgnored(oldPath);
         var newIgnored = _rules.IsIgnored(newPath);
-        if (!oldIgnored && !newIgnored)
+        var newParentCollided = newParent.State == NodeState.Collided;
+        var twin = newIgnored || newParentCollided ? null : FindTwin(newParentId, newName, row.NodeId);
+        var lands = twin is not null && (await _adapter.GetStateAsync(newPath, ct).ConfigureAwait(false)).Exists;
+
+        if (row.State == NodeState.Collided)
         {
-            await _adapter.MoveAsync(oldPath, newPath, ct).ConfigureAwait(false);
-        }
-        else if (oldIgnored && !newIgnored)
-        {
-            await _adapter.MaterializePlaceholderAsync(SpecFor(newPath, row), ct).ConfigureAwait(false);
+            Store.SetParentAndName(MountId, row.NodeId, newParentId, newName);
+            if (!newParentCollided && !lands && !newIgnored)
+            {
+                await ReviveCollidedAsync(newParentId, ct).ConfigureAwait(false);
+            }
+
+            return;
         }
 
-        Store.SetParentAndName(MountId, row.NodeId, newParentId, newName);
+        if (newParentCollided || lands)
+        {
+            // The new name is a sibling's on this file system (or lies inside a folder not shown here): the node's
+            // local copy goes, keeping any edit as a new file, and the node is recorded without being shown.
+            var subtree = Store.GetSubtree(MountId, row.NodeId);
+            if (!oldIgnored)
+            {
+                await RemoveLocalCopyAsync(subtree, ct).ConfigureAwait(false);
+            }
+
+            Store.InTransaction(() =>
+            {
+                Store.SetParentAndName(MountId, row.NodeId, newParentId, newName);
+                foreach (var item in subtree)
+                {
+                    Store.SetState(MountId, item.NodeId, NodeState.Collided);
+                    Store.ReplaceChunks(MountId, item.NodeId, []);
+                }
+            });
+            if (twin is not null)
+            {
+                LogCollided(newPath, twin);
+            }
+        }
+        else
+        {
+            if (!oldIgnored && !newIgnored)
+            {
+                await _adapter.MoveAsync(oldPath, newPath, ct).ConfigureAwait(false);
+            }
+            else if (oldIgnored && !newIgnored)
+            {
+                await _adapter.MaterializePlaceholderAsync(SpecFor(newPath, row), ct).ConfigureAwait(false);
+            }
+
+            Store.SetParentAndName(MountId, row.NodeId, newParentId, newName);
+        }
+
+        if (oldParentId is { } previous)
+        {
+            await ReviveCollidedAsync(previous, ct).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -549,16 +642,18 @@ internal sealed partial class MountEngine
         var kept = new List<string>();
         foreach (var row in subtree)
         {
-            if (!paths.TryGetValue(row.NodeId, out var path) || _rules.IsIgnored(path))
+            if (row.State == NodeState.Collided || !paths.TryGetValue(row.NodeId, out var path) || _rules.IsIgnored(path))
             {
+                // A collided node has nothing on disk: what is at its path belongs to its sibling.
                 continue;
             }
 
             if (row.Kind == NodeKind.File)
             {
                 var keep = row.State is NodeState.Dirty or NodeState.Uploading or NodeState.Conflict;
-                if (!keep && row.State == NodeState.Hot)
+                if (!keep && row.State is NodeState.Hot or NodeState.Placeholder)
                 {
+                    // Placeholders are looked at too: something may have been written into one.
                     var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
                     keep = local.IsDirty;
                 }
@@ -570,13 +665,27 @@ internal sealed partial class MountEngine
                 }
             }
 
-            await _adapter.RemoveAsync(path, ct).ConfigureAwait(false);
+            try
+            {
+                await _adapter.RemoveAsync(path, ct).ConfigureAwait(false);
+            }
+            catch (ConcurrentEditException)
+            {
+                // Written to after the look above; the adapter removed nothing, and the edit is kept as a new file.
+                kept.Add(path);
+            }
         }
 
+        var parentId = subtree[^1].ParentId;
         Store.DeleteNodes(MountId, subtree.Select(r => r.NodeId));
         foreach (var path in kept)
         {
             QueuePath(path);
+        }
+
+        if (parentId is { } parent)
+        {
+            await ReviveCollidedAsync(parent, ct).ConfigureAwait(false);
         }
     }
 }

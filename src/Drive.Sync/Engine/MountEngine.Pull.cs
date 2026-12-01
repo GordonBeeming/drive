@@ -463,7 +463,16 @@ internal sealed partial class MountEngine
 
             if (local.Exists && local.IsMaterialized)
             {
-                await _adapter.EvictAsync(SpecFor(path, row), ct).ConfigureAwait(false);
+                try
+                {
+                    await _adapter.EvictAsync(SpecFor(path, row), ct).ConfigureAwait(false);
+                }
+                catch (ConcurrentEditException)
+                {
+                    // Written to after the look above; the adapter kept it, and the next look uploads the edit.
+                    QueuePath(path, TimeSpan.Zero);
+                    return false;
+                }
             }
 
             Store.InTransaction(() =>
@@ -550,6 +559,17 @@ internal sealed partial class MountEngine
             .Select(t => new FailedItem(
                 Store.GetPath(MountId, t.NodeId) ?? $"(node {t.NodeId})", t.Kind.ToString().ToLowerInvariant(), t.Error ?? "unknown", t.Attempts))
             .ToList();
+
+        // Nodes not shown because their name is a sibling's on this file system are listed with the failures: the
+        // user has to rename one of them, on another device or here, before both can be seen.
+        failed.AddRange(Store.ListByState(MountId, NodeState.Collided)
+            .Where(r => r.ParentId is { } parent && Store.GetNode(MountId, parent)?.State != NodeState.Collided)
+            .Take(100)
+            .Select(r => new FailedItem(
+                Store.GetPath(MountId, r.NodeId) ?? $"(node {r.NodeId})",
+                "show",
+                "Not shown: another item in the same folder has a name this file system treats as the same. Rename one of them.",
+                0)));
         var depth = Store.CountTransfers(MountId, TransferState.Queued) + Store.CountTransfers(MountId, TransferState.Running);
         var cursor = Store.GetAttachment(MountId)?.Cursor ?? 0;
         return new MountStatus(MountId, MountName, LocalPath, _state, _error, cursor, depth, states, failed);

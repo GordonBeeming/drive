@@ -10,6 +10,7 @@ namespace Drive.Sync.Engine;
 internal sealed partial class MountEngine
 {
     private const int MaxEventRetries = 5;
+    private const int MaxDeviceLabel = 64;
 
     private readonly object _eventLock = new();
     private readonly Dictionary<string, long> _pendingPaths = new(StringComparer.Ordinal);
@@ -37,10 +38,48 @@ internal sealed partial class MountEngine
     {
         while (!ct.IsCancellationRequested)
         {
+            var now = _ctx.NowMs;
+            if (TakeScanRequest(now) is { } scan)
+            {
+                try
+                {
+                    await RunScanRequestAsync(scan, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                continue;
+            }
+
+            if (_settlingDeletes.Count > 0 && now >= _settlingDueMs)
+            {
+                try
+                {
+                    await CommitSettledDeletesAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                continue;
+            }
+
             var renames = new List<(string Old, string New)>();
             var due = new List<string>();
             long? nextDue = null;
-            var now = _ctx.NowMs;
+            if (HeldDeletes > 0)
+            {
+                nextDue = Interlocked.Read(ref _nextHeldRecheckMs);
+            }
+
+            if (_settlingDeletes.Count > 0)
+            {
+                nextDue = nextDue is { } held ? Math.Min(held, _settlingDueMs) : _settlingDueMs;
+            }
+
             lock (_eventLock)
             {
                 while (_pendingRenames.TryDequeue(out var rename))
@@ -81,22 +120,68 @@ internal sealed partial class MountEngine
                 continue;
             }
 
+            // One batch is one pass: what it finds missing is deleted together, after the bulk check.
+            var pass = new DeletePass(allowBulk: false, fullScan: false);
             try
             {
-                foreach (var (oldPath, newPath) in renames)
+                _pass = pass;
+                try
                 {
-                    await RunEventAsync(newPath, () => ReconcileRenameAsync(oldPath, newPath, ct), ct).ConfigureAwait(false);
+                    foreach (var (oldPath, newPath) in renames)
+                    {
+                        await RunEventAsync(newPath, () => ReconcileRenameAsync(oldPath, newPath, ct), ct).ConfigureAwait(false);
+                    }
+
+                    // Parents first, so a new folder is registered before the files in it.
+                    foreach (var path in due.OrderBy(p => p.Count(c => c == '/')).ThenBy(p => p, StringComparer.Ordinal))
+                    {
+                        await RunEventAsync(path, () => ReconcilePathAsync(path, ct), ct).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    _pass = null;
                 }
 
-                // Parents first, so a new folder is registered before the files in it.
-                foreach (var path in due.OrderBy(p => p.Count(c => c == '/')).ThenBy(p => p, StringComparer.Ordinal))
+                if (pass.Missing.Count > 0)
                 {
-                    await RunEventAsync(path, () => ReconcilePathAsync(path, ct), ct).ConfigureAwait(false);
+                    // Deletions wait until no more have turned up for a moment, so one `rm -rf *` (or a folder going
+                    // away while the scan finds it piece by piece) is judged as a whole, not batch by batch.
+                    foreach (var (nodeId, missingPath) in pass.Missing)
+                    {
+                        _settlingDeletes[nodeId] = missingPath;
+                    }
+
+                    _settlingDueMs = _ctx.NowMs + (long)_ctx.Options.DeleteSettlePeriod.TotalMilliseconds;
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 return;
+            }
+        }
+    }
+
+    private async Task CommitSettledDeletesAsync(CancellationToken ct)
+    {
+        var pass = new DeletePass(allowBulk: false, fullScan: false);
+        foreach (var (nodeId, path) in _settlingDeletes)
+        {
+            pass.Missing[nodeId] = path;
+        }
+
+        _settlingDeletes.Clear();
+        try
+        {
+            await WithTreeLockAsync(() => CommitPassAsync(pass, ct), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Nothing was deleted; the paths are looked at again.
+            _log.LogWarning(ex, "Could not apply {Count} local deletions; looking again.", pass.Missing.Count);
+            foreach (var path in pass.Missing.Values)
+            {
+                QueuePath(path, Backoff.Delay(1, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap));
             }
         }
     }
@@ -160,6 +245,12 @@ internal sealed partial class MountEngine
         }
 
         var node = FindByPath(path);
+        if (node is { State: NodeState.Collided })
+        {
+            // Whatever is at this path is the sibling this node's name clashes with; none of it is this node's.
+            return;
+        }
+
         if (node is null && local.MovedFrom is { } movedFrom)
         {
             await ReconcileRenameAsync(movedFrom, path, ct).ConfigureAwait(false);
@@ -170,7 +261,7 @@ internal sealed partial class MountEngine
         {
             if (node is not null)
             {
-                await HandleLocalMissingAsync(node, ct).ConfigureAwait(false);
+                await HandleLocalMissingAsync(node, path, ct).ConfigureAwait(false);
             }
 
             return;
@@ -188,20 +279,45 @@ internal sealed partial class MountEngine
             return;
         }
 
-        if (node.Kind == NodeKind.Folder || !local.IsMaterialized)
+        if (node.Kind == NodeKind.Folder)
         {
+            return;
+        }
+
+        if (!local.IsMaterialized)
+        {
+            if (node.State == NodeState.Hot)
+            {
+                // The content went back to a placeholder (an evict that finished on disk before the store heard of it).
+                Store.InTransaction(() =>
+                {
+                    Store.SetState(MountId, node.NodeId, NodeState.Placeholder);
+                    Store.ReplaceChunks(MountId, node.NodeId, []);
+                });
+            }
+
+            return;
+        }
+
+        if (_viewReset && local.Size == 0 && (node.State == NodeState.Placeholder || (node.State == NodeState.Hot && node.Size > 0)))
+        {
+            // The adapter forgot its placeholders, so an empty file where the server's file has content is one of them.
+            await RestoreMissingAsync(node, path, ct).ConfigureAwait(false);
             return;
         }
 
         switch (node.State)
         {
             case NodeState.Placeholder:
+                await SettleWrittenPlaceholderAsync(node, path, null, ct).ConfigureAwait(false);
+                break;
+
             case NodeState.Hot:
             case NodeState.Dirty:
             case NodeState.Uploading:
-                if (local.IsDirty || node.State == NodeState.Placeholder)
+                if (local.IsDirty)
                 {
-                    if (node.State is NodeState.Placeholder or NodeState.Hot)
+                    if (node.State == NodeState.Hot)
                     {
                         Store.SetState(MountId, node.NodeId, NodeState.Dirty);
                     }
@@ -215,7 +331,7 @@ internal sealed partial class MountEngine
         }
     }
 
-    private async Task HandleLocalMissingAsync(NodeRow node, CancellationToken ct)
+    private async Task HandleLocalMissingAsync(NodeRow node, string path, CancellationToken ct)
     {
         switch (node.State)
         {
@@ -224,21 +340,11 @@ internal sealed partial class MountEngine
                 return;
 
             case NodeState.Hydrating:
+            case NodeState.Collided:
                 return;
         }
 
-        var subtree = Store.GetSubtree(MountId, node.NodeId);
-        var reachedServer = node.RemoteCreated
-            || Store.ListTransfersForNode(MountId, node.NodeId).Any(t => t.State == TransferState.Running);
-        Store.InTransaction(() =>
-        {
-            Store.DeleteNodes(MountId, subtree.Select(r => r.NodeId));
-            if (reachedServer)
-            {
-                Store.Enqueue(MountId, TransferKind.Delete, node.NodeId, 1, _ctx.NowMs);
-            }
-        });
-        _workSignal.Set();
+        await NoteLocalMissingAsync(node, path, ct).ConfigureAwait(false);
     }
 
     /// <summary>Gives a file or folder the engine has not seen a node of its own, and queues it for upload.</summary>
@@ -381,8 +487,28 @@ internal sealed partial class MountEngine
         _workSignal.Set();
     }
 
-    /// <summary>Walks the local tree and the stored tree together, so changes made while the daemon was off are found.</summary>
-    private async Task ReconcileTreeAsync(CancellationToken ct)
+    /// <summary>
+    /// Walks the local tree and the stored tree together, so changes made while the daemon was off are found. The walk
+    /// is one pass: what it finds missing is deleted at the end, together, unless the bulk check holds it (or
+    /// <paramref name="allowBulk"/> says the user confirmed). Returns how many nodes were deleted.
+    /// </summary>
+    private async Task<int> ReconcileTreeAsync(bool allowBulk, CancellationToken ct)
+    {
+        var pass = new DeletePass(allowBulk, fullScan: true);
+        _pass = pass;
+        try
+        {
+            await WalkTreeAsync(pass, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _pass = null;
+        }
+
+        return await WithTreeLockAsync(() => CommitPassAsync(pass, ct), ct).ConfigureAwait(false);
+    }
+
+    private async Task WalkTreeAsync(DeletePass pass, CancellationToken ct)
     {
         var folders = new Stack<string>();
         folders.Push(string.Empty);
@@ -417,7 +543,7 @@ internal sealed partial class MountEngine
                 foreach (var child in Store.ListChildren(MountId, folderRow.NodeId))
                 {
                     var childPath = RelPath.Combine(folder, child.Name);
-                    if (!names.Contains(child.Name) && !_rules.IsIgnored(childPath))
+                    if (!names.Contains(child.Name) && child.State != NodeState.Collided && !_rules.IsIgnored(childPath))
                     {
                         await ReconcilePathAsync(childPath, ct).ConfigureAwait(false);
                     }
@@ -425,7 +551,9 @@ internal sealed partial class MountEngine
 
                 foreach (var child in Store.ListChildren(MountId, folderRow.NodeId))
                 {
-                    if (child.Kind == NodeKind.Folder && !_rules.IsIgnored(RelPath.Combine(folder, child.Name)))
+                    // A folder already found missing is deleted as a whole; nothing under it needs looking at.
+                    if (child.Kind == NodeKind.Folder && child.State != NodeState.Collided
+                        && !pass.Missing.ContainsKey(child.NodeId) && !_rules.IsIgnored(RelPath.Combine(folder, child.Name)))
                     {
                         folders.Push(RelPath.Combine(folder, child.Name));
                     }
@@ -468,6 +596,11 @@ internal sealed partial class MountEngine
         await FinishConflictAsync(row.NodeId, path, conflictPath, newer, ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Finishes a conflict copy from wherever it stopped. The row stays in the conflict state, with the conflict name
+    /// recorded, until the placeholder is back at the original path, so a crash at any step resumes here and the
+    /// original path is never seen empty with a row that says "placeholder" (which would read as a user deletion).
+    /// </summary>
     private async Task FinishConflictAsync(NodeId nodeId, string path, string conflictPath, VersionInfo? newer, CancellationToken ct)
     {
         var source = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
@@ -502,6 +635,10 @@ internal sealed partial class MountEngine
             }
         }
 
+        var spec = newer is null
+            ? SpecFor(path, row)
+            : new PlaceholderSpec(path, NodeKind.File, newer.Size, newer.Number, nodeId);
+        await _adapter.MaterializePlaceholderAsync(spec, ct).ConfigureAwait(false);
         Store.InTransaction(() =>
         {
             if (newer is not null)
@@ -512,8 +649,6 @@ internal sealed partial class MountEngine
             Store.ReplaceChunks(MountId, nodeId, []);
             Store.SetState(MountId, nodeId, NodeState.Placeholder);
         });
-        var fresh = Store.GetNode(MountId, nodeId) ?? row;
-        await _adapter.MaterializePlaceholderAsync(SpecFor(path, fresh), ct).ConfigureAwait(false);
     }
 
     /// <summary>Frees a name that a file the server has not seen holds, so the server's file can take it.</summary>
@@ -529,6 +664,7 @@ internal sealed partial class MountEngine
         if (row.ParentId is { } parent)
         {
             Store.SetParentAndName(MountId, row.NodeId, parent, RelPath.Name(conflictPath));
+            await ReviveCollidedAsync(parent, ct).ConfigureAwait(false);
         }
     }
 
@@ -544,18 +680,14 @@ internal sealed partial class MountEngine
     {
         var parent = RelPath.Parent(path);
         var name = RelPath.Name(path);
-        var dot = name.LastIndexOf('.');
-        var (stem, extension) = dot <= 0 ? (name, string.Empty) : (name[..dot], name[dot..]);
         var tag = string.Create(
             CultureInfo.InvariantCulture,
             $"conflict {SanitizeDeviceName(_ctx.Options.DeviceName)} {_ctx.Now.UtcDateTime:yyyy-MM-dd HHmm}");
 
         for (var n = 1; ; n++)
         {
-            var suffix = n == 1 ? tag : $"{tag} {n}";
-            var budget = DriveLimits.NodeNameMaxLength - extension.Length - suffix.Length - 3;
-            var candidateName = $"{(stem.Length > budget ? stem[..Math.Max(1, budget)] : stem)} ({suffix}){extension}";
-            var candidate = RelPath.Combine(parent, candidateName);
+            var suffix = n == 1 ? tag : string.Create(CultureInfo.InvariantCulture, $"{tag} {n}");
+            var candidate = RelPath.Combine(parent, ConflictName(name, suffix));
             var taken = FindByPath(candidate) is not null
                 || (await _adapter.GetStateAsync(candidate, ct).ConfigureAwait(false)).Exists;
             if (!taken)
@@ -569,6 +701,16 @@ internal sealed partial class MountEngine
     {
         var invalid = new[] { '/', '\\', ':', '*', '?', '"', '<', '>', '|' };
         var cleaned = string.Concat(name.Select(c => Array.IndexOf(invalid, c) >= 0 || char.IsControl(c) ? '-' : c)).Trim();
+        // Capped so a conflict name always has room for its date and counter, whatever the device is called.
+        if (cleaned.Length > MaxDeviceLabel)
+        {
+            cleaned = cleaned[..MaxDeviceLabel].TrimEnd();
+            if (char.IsHighSurrogate(cleaned[^1]))
+            {
+                cleaned = cleaned[..^1];
+            }
+        }
+
         return cleaned.Length == 0 ? "device" : cleaned;
     }
 }

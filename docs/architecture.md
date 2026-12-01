@@ -80,6 +80,45 @@ lease revocations both arrive this way. To start, read the mount (`headSeq`), li
 feed from `headSeq`; every change is safe to apply twice. A cursor older than the pruned range gets `410
 cursor_too_old`: list the tree again and restart from the new `headSeq`.
 
+## Local safety
+
+The engine only turns what it sees on disk into a server change when it can trust what it sees. Four rules carry
+that, and every adapter takes part through the `IPlatformAdapter` seam.
+
+**A missing path is a deletion only when the root vouches for it.** Before a mount reads its local tree, the
+adapter's `CheckRootAsync` says whether the root is there and is this mount's. The folder adapter writes
+`.drive-mount-id` at the root when a mount is attached (`EstablishRootAsync`) and refuses a root without it: an
+unmounted volume, a moved folder or one restored from elsewhere puts the mount in the error state, nothing is
+scanned or deleted, and the mount looks again every `RootRecheckInterval` until the root is back. An unmarked root
+needs `drive reset`. When the adapter's own records are lost but the root is still marked (`LocalRootStatus.Reset`),
+the engine re-reads the server and puts missing paths back as placeholders instead of deleting them.
+
+**Mass deletions wait for confirmation.** Local deletions are collected until none have turned up for
+`DeleteSettlePeriod`, then judged together. If they cover at least `BulkDeleteMinimum` nodes (100) and at least half
+of the mount, they are held: status shows the mount as `paused` with the count, nothing reaches the server, and
+`drive confirm-deletes <mount>` applies them. A held deletion clears by itself if the files come back. An ordinary
+`rm -rf some-folder` stays under the limit and syncs.
+
+**Bytes only become a new version of a file when this device held its content.** Content found in a placeholder
+(written into it, copied over it, or a hydrate that finished just before a crash) is adopted if it is the server's
+version and otherwise kept beside the file as a conflict copy and uploaded as a new file. The engine checks the disk
+before it applies a remote version or delete to a placeholder, and the adapter never empties a placeholder that has
+content: it fails with `ConcurrentEditException` instead.
+
+**Every multi-step change is ordered so a crash reads correctly.** The folder adapter records what a file is about
+to become before the file changes (a hydrated file's clean size and time, an evicted file's placeholder mark) and
+swaps content in with one atomic rename; it checks the file once more just before the swap and refuses with
+`ConcurrentEditException` if it changed. A conflict copy keeps its row in the `Conflict` state, with the conflict
+name stored, until the placeholder is back at the original path; on start these are finished before anything reads
+a missing path. A crash at any step leaves the old clean file or the new placeholder, never a missing path and never
+a file that looks edited.
+
+Two more guards sit beside these. The folder adapter never follows a symbolic link: on Linux and macOS each
+operation walks from the root with `openat(O_NOFOLLOW)` and acts on the last folder's descriptor, so a folder swapped
+for a link, even mid-operation, cannot lead it outside the mount. And a server name that this file system treats as
+the same file as a sibling's (case or Unicode normalisation only, as on macOS) is recorded as `Collided` and not
+shown until the clash goes away; status lists it.
+
 ## Pull scope
 
 A rule belongs to a mount attachment. Opening a cold file walks up to the nearest root marker and queues that

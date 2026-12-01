@@ -452,6 +452,13 @@ public sealed class SyncDaemon : IAsyncDisposable
     /// <summary>Re-queues failed transfers of a mount; returns how many.</summary>
     public int RetryFailed(string mount) => FindEngine(mount).RetryFailed();
 
+    /// <summary>
+    /// Applies the local deletions a mount is holding because they looked like a lost folder: whatever is still missing
+    /// is deleted on the server. Returns how many nodes were deleted.
+    /// </summary>
+    public Task<int> ConfirmDeletesAsync(string mount, CancellationToken cancellationToken) =>
+        FindEngine(mount).ConfirmDeletesAsync(cancellationToken);
+
     /// <summary>Runs the cold-after pass now instead of waiting for its interval.</summary>
     public Task<int> RunColdSweepAsync(string mount, CancellationToken cancellationToken) =>
         FindEngine(mount).ColdSweepAsync(cancellationToken);
@@ -596,6 +603,12 @@ public sealed class SyncDaemon : IAsyncDisposable
                 case ControlOps.Retry:
                     RetryFailed(Required(request.Mount, "mount"));
                     return new ControlResponse(true);
+
+                case ControlOps.ConfirmDeletes:
+                    {
+                        var deleted = await ConfirmDeletesAsync(Required(request.Mount, "mount"), ct).ConfigureAwait(false);
+                        return new ControlResponse(true, Message: string.Create(CultureInfo.InvariantCulture, $"Deleted {deleted} files and folders."));
+                    }
 
                 default:
                     return new ControlResponse(false, ControlErrors.BadRequest, $"Unknown operation '{request.Op}'.");

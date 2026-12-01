@@ -1,9 +1,11 @@
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Channels;
 using Drive.Contracts.Nodes;
 using Drive.Sync.Platform;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32.SafeHandles;
 
 namespace Drive.Sync.Folder;
 
@@ -15,6 +17,12 @@ public sealed class FolderAdapterOptions
 
     /// <summary>Whether to watch the folder for changes between scans.</summary>
     public bool UseWatcher { get; set; } = true;
+
+    /// <summary>
+    /// Whether names that differ only in case or Unicode normalisation are one file here. Null (the default) asks the
+    /// file system the mount lives on. Tests set it to get the same behaviour on every platform.
+    /// </summary>
+    public bool? FoldNames { get; set; }
 }
 
 /// <summary>Builds a <see cref="FolderAdapter"/> for each mount that is attached to an ordinary folder.</summary>
@@ -44,14 +52,24 @@ public sealed class FolderAdapterFactory : IPlatformAdapterFactory
 /// by opening it.
 /// </summary>
 /// <remarks>
-/// Symbolic links are not synced. Files named <c>.drive-tmp-*</c> are the adapter's own staging files and are
-/// never reported.
+/// <para>Symbolic links are not synced, and no operation follows one: see <see cref="FolderFs"/>. Files named
+/// <c>.drive-tmp-*</c> are the adapter's own staging files and are never reported; <c>.drive-mount-id</c> at the root
+/// says which mount the folder belongs to.</para>
+/// <para>Every change to a file is ordered so a crash at any step leaves something the next start reads correctly:
+/// the index records what a file is about to become before the file changes (a hydrated file's clean size and time,
+/// an evicted file's placeholder mark), and the content itself is swapped in with one atomic rename. A half-finished
+/// hydrate or evict therefore reads as the old clean file or the new one, never as a missing path and never as an
+/// edit.</para>
 /// </remarks>
 public sealed class FolderAdapter : IPlatformAdapter
 {
     private const string TempPrefix = ".drive-tmp-";
+    private const string MarkerName = ".drive-mount-id";
+    private const string MountMetaKey = "mount";
 
     private readonly string _root;
+    private readonly string _mountId;
+    private readonly FolderFs _fs;
     private readonly FolderIndex _index;
     private readonly FolderAdapterOptions _options;
     private readonly ILogger _log;
@@ -74,20 +92,181 @@ public sealed class FolderAdapter : IPlatformAdapter
     private FileSystemWatcher? _watcher;
     private Task? _pump;
     private Task? _scanLoop;
+    private (bool Case, bool Normalization)? _folding;
 
     private readonly record struct Entry(bool IsFolder, long Size, long MTimeTicks);
 
-    /// <summary>Creates the adapter for a folder; it reports nothing until started.</summary>
+    /// <summary>
+    /// Creates the adapter for a folder; it reports nothing until started. It does not create the folder: a mount
+    /// folder that is missing (an unmounted volume) must stay missing until <see cref="EstablishRootAsync"/> says otherwise.
+    /// </summary>
     public FolderAdapter(PlatformAdapterContext context, FolderAdapterOptions options, ILogger? log = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(options);
         _root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(context.LocalPath));
+        _mountId = context.MountId.ToString();
+        _fs = new FolderFs(_root);
         _options = options;
         _log = log ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
-        Directory.CreateDirectory(_root);
         Directory.CreateDirectory(context.StateDirectory);
         _index = new FolderIndex(Path.Combine(context.StateDirectory, "folder-index.db"));
+    }
+
+    /// <summary>The file system layer, for tests that interleave a change with an operation.</summary>
+    internal FolderFs FileSystem => _fs;
+
+    /// <summary>
+    /// Called with a step name at each point of a multi-step change ("evict:marked", "hydrate:recorded", ...). A test
+    /// throws from it to stand in for the process being killed there.
+    /// </summary>
+    internal Action<string>? Step { get; set; }
+
+    // ---- the mount root ----
+
+    /// <inheritdoc />
+    public Task<LocalRootState> CheckRootAsync(CancellationToken cancellationToken)
+    {
+        if (!_fs.RootExists())
+        {
+            return Task.FromResult(new LocalRootState(
+                LocalRootStatus.Missing, $"The mount folder '{_root}' is missing (an unmounted volume, or a folder that was moved or deleted)."));
+        }
+
+        string? marker;
+        try
+        {
+            marker = ReadMarker();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Task.FromResult(new LocalRootState(LocalRootStatus.Missing, $"The mount folder '{_root}' cannot be read: {ex.Message}"));
+        }
+
+        if (marker is null)
+        {
+            if (_index.GetMeta(MountMetaKey) is null && _index.HasEntries() && RootHasEntries())
+            {
+                // Written by a build from before root markers: the index and the folder both hold this mount's files,
+                // so the folder is the one that was attached. It is marked now instead of being refused.
+                _log.LogInformation("Marking {Root} as the folder of mount {Mount}.", _root, _mountId);
+                WriteMarker();
+                _index.SetMeta(MountMetaKey, _mountId);
+                return Task.FromResult(LocalRootState.ReadyState);
+            }
+
+            return Task.FromResult(new LocalRootState(
+                LocalRootStatus.Unmarked,
+                $"The folder '{_root}' does not carry this mount's mark ({MarkerName}); it may have been replaced or restored from elsewhere."));
+        }
+
+        if (!string.Equals(marker, _mountId, StringComparison.Ordinal))
+        {
+            return Task.FromResult(new LocalRootState(LocalRootStatus.Foreign, $"The folder '{_root}' belongs to another mount ({marker})."));
+        }
+
+        return Task.FromResult(_index.GetMeta(MountMetaKey) == _mountId
+            ? LocalRootState.ReadyState
+            : new LocalRootState(LocalRootStatus.Reset, $"The adapter's records for '{_root}' were lost; rebuilding them from the server."));
+    }
+
+    /// <inheritdoc />
+    public Task EstablishRootAsync(CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(_root);
+        var marker = ReadMarker();
+        if (marker is not null && !string.Equals(marker, _mountId, StringComparison.Ordinal))
+        {
+            throw new IOException($"The folder '{_root}' belongs to another mount ({marker}). Choose another folder, or delete {MarkerName} in it to reuse it.");
+        }
+
+        if (marker is null)
+        {
+            WriteMarker();
+        }
+
+        _index.SetMeta(MountMetaKey, _mountId);
+        return Task.CompletedTask;
+    }
+
+    private string? ReadMarker()
+    {
+        if (_fs.Stat(MarkerName) is not { IsFolder: false })
+        {
+            return null;
+        }
+
+        using var handle = _fs.OpenRead(MarkerName);
+        using var stream = new FileStream(handle, FileAccess.Read, 256);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return reader.ReadToEnd().Trim();
+    }
+
+    private void WriteMarker()
+    {
+        var staging = TempPrefix + Guid.NewGuid().ToString("N");
+        try
+        {
+            using (var handle = _fs.CreateNew(staging))
+            using (var stream = new FileStream(handle, FileAccess.Write, 256))
+            {
+                stream.Write(Encoding.UTF8.GetBytes(_mountId + "\n"));
+                stream.Flush(flushToDisk: true);
+            }
+
+            _fs.Rename(staging, MarkerName, replace: true);
+        }
+        catch
+        {
+            TryUnlink(staging);
+            throw;
+        }
+    }
+
+    private bool RootHasEntries() =>
+        new DirectoryInfo(_root).EnumerateFileSystemInfos().Any(e => !IsInternal(e.Name));
+
+    /// <inheritdoc />
+    public string NameKey(string name)
+    {
+        var (foldCase, foldNormalization) = _folding ??= ProbeFolding();
+        var key = foldNormalization ? name.Normalize(NormalizationForm.FormC) : name;
+        return foldCase ? key.ToUpperInvariant() : key;
+    }
+
+    /// <summary>Asks the file system under the root whether it treats case and normalisation variants as one name.</summary>
+    private (bool Case, bool Normalization) ProbeFolding()
+    {
+        if (_options.FoldNames is { } fold)
+        {
+            return (fold, fold);
+        }
+
+        if (!_fs.RootExists())
+        {
+            return (true, true);
+        }
+
+        var probe = TempPrefix + "probe-" + Guid.NewGuid().ToString("N")[..8] + "aé";
+        try
+        {
+            using (_fs.CreateNew(probe))
+            {
+            }
+
+            var foldsCase = _fs.Stat(probe.ToUpperInvariant()) is not null;
+            var foldsNormalization = _fs.Stat(probe.Normalize(NormalizationForm.FormD)) is not null;
+            return (foldsCase, foldsNormalization);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.LogWarning(ex, "Could not ask {Root} how it compares names; treating names that differ in case as one.", _root);
+            return (true, true);
+        }
+        finally
+        {
+            TryUnlink(probe);
+        }
     }
 
     // ---- events ----
@@ -99,7 +278,8 @@ public sealed class FolderAdapter : IPlatformAdapter
         _sink = sink;
         lock (_snapshotLock)
         {
-            _snapshot = TakeSnapshot();
+            // Nothing of the adapter's own is in flight before it starts, so staging files left by a crash can go.
+            _snapshot = TakeSnapshot(removeStaging: true);
         }
 
         _pump = Task.Run(() => PumpAsync(sink, _cts.Token), CancellationToken.None);
@@ -171,7 +351,7 @@ public sealed class FolderAdapter : IPlatformAdapter
     {
         try
         {
-            var current = TakeSnapshot();
+            var current = TakeSnapshot(removeStaging: false);
             Dictionary<string, Entry> previous;
             lock (_snapshotLock)
             {
@@ -227,7 +407,7 @@ public sealed class FolderAdapter : IPlatformAdapter
 
     private void OnWatcher(LocalEventKind kind, string fullPath)
     {
-        if (!TryRelative(fullPath, out var rel) || IsStaging(rel) || _sink?.IsIgnored(rel) == true)
+        if (!TryRelative(fullPath, out var rel) || IsInternalPath(rel) || _sink?.IsIgnored(rel) == true)
         {
             return;
         }
@@ -244,12 +424,12 @@ public sealed class FolderAdapter : IPlatformAdapter
     {
         var haveOld = TryRelative(oldFullPath, out var oldRel);
         var haveNew = TryRelative(newFullPath, out var newRel);
-        if (!haveNew || IsStaging(newRel))
+        if (!haveNew || IsInternalPath(newRel))
         {
             return;
         }
 
-        if (!haveOld || IsStaging(oldRel))
+        if (!haveOld || IsInternalPath(oldRel))
         {
             Post(LocalEventKind.Created, newRel);
             return;
@@ -284,40 +464,53 @@ public sealed class FolderAdapter : IPlatformAdapter
     public Task MaterializePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(spec);
-        var full = Resolve(spec.Path);
+        var existing = _fs.Stat(spec.Path);
         if (spec.Kind == NodeKind.Folder)
         {
-            if (File.Exists(full))
+            if (existing is { IsFolder: false })
             {
                 throw new IOException($"A file is in the way of the folder '{spec.Path}'.");
             }
 
-            Directory.CreateDirectory(full);
+            _fs.CreateDirectory(spec.Path);
             Remember(spec.Path);
             return Task.CompletedTask;
         }
 
-        EnsureParent(full);
-        var info = new FileInfo(full);
-        if (info.Exists)
+        long stamp;
+        if (existing is { } entry)
         {
-            if (_index.GetPlaceholder(spec.Path) is null && info.Length > 0)
+            if (entry.IsFolder)
             {
-                throw new IOException($"'{spec.Path}' holds a real file; refusing to replace it with a placeholder.");
+                throw new IOException($"A folder is in the way of the file '{spec.Path}'.");
             }
 
-            if (info.Length > 0)
+            if (entry.Length > 0)
             {
-                using var truncate = new FileStream(full, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                // Content here is either a real file or bytes someone wrote into a placeholder. Neither is replaced:
+                // the only copy of an edit is never emptied.
+                throw _index.GetPlaceholder(spec.Path) is not null
+                    ? new ConcurrentEditException(spec.Path)
+                    : new IOException($"'{spec.Path}' holds a real file; refusing to replace it with a placeholder.");
+            }
+
+            var known = _index.GetPlaceholderStamp(spec.Path);
+            if (known > 0 && known == entry.MTimeTicks)
+            {
+                stamp = known;
+            }
+            else
+            {
+                using var handle = _fs.OpenRead(spec.Path);
+                stamp = StampPlaceholder(handle);
             }
         }
         else
         {
-            using var create = new FileStream(full, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            using var handle = _fs.CreateNew(spec.Path);
+            stamp = StampPlaceholder(handle);
         }
 
-        var current = new FileInfo(full).LastWriteTimeUtc.Ticks;
-        var stamp = _index.GetPlaceholderStamp(spec.Path) is var known && known > 0 && known == current ? known : StampPlaceholder(full);
         _index.SetPlaceholder(spec.Path, spec.Size, spec.Version, stamp);
         _index.RemoveClean(spec.Path);
         Remember(spec.Path);
@@ -328,120 +521,191 @@ public sealed class FolderAdapter : IPlatformAdapter
     public async Task HydrateAsync(string path, Stream content, long version, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(content);
-        var full = Resolve(path);
-        if (Directory.Exists(full))
+        if (_fs.Stat(path) is { IsFolder: true })
         {
             throw new IOException($"'{path}' is a folder.");
         }
 
-        EnsureParent(full);
-        var staging = Path.Combine(Path.GetDirectoryName(full) ?? _root, TempPrefix + Guid.NewGuid().ToString("N"));
+        var staging = StagingBeside(path);
+        var previousClean = _index.GetClean(path);
+        var recorded = false;
         try
         {
-            await using (var output = new FileStream(
-                staging, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
+            long length;
+            long mtime;
+            var handle = _fs.CreateNew(staging);
+            await using (var output = new FileStream(handle, FileAccess.Write, 81920))
             {
                 await content.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
                 await output.FlushAsync(cancellationToken).ConfigureAwait(false);
                 output.Flush(flushToDisk: true);
+                length = output.Length;
+                mtime = File.GetLastWriteTimeUtc(handle).Ticks;
             }
 
             // Checked as late as possible: a write that lands after the engine looked but before this point is kept.
-            RefuseIfEdited(path, full);
-            File.Move(staging, full, overwrite: true);
+            RefuseIfEdited(path);
+
+            // The clean record goes first and the content second: a crash between them leaves the old file (a
+            // placeholder, or the old clean copy, which then reads as changed and is hashed, never lost).
+            _index.SetClean(path, length, mtime);
+            recorded = true;
+            Step?.Invoke("hydrate:recorded");
+            _fs.Rename(staging, path, replace: true);
         }
         catch
         {
-            TryDelete(staging);
+            TryUnlink(staging);
+            if (recorded)
+            {
+                RestoreClean(path, previousClean);
+            }
+
             throw;
         }
 
-        var info = new FileInfo(full);
+        Step?.Invoke("hydrate:swapped");
         _index.RemovePlaceholder(path);
-        _index.SetClean(path, info.Length, info.LastWriteTimeUtc.Ticks);
         Remember(path);
     }
 
-    private void RefuseIfEdited(string path, string full)
+    private void RestoreClean(string path, (long Size, long MTimeTicks)? previous)
     {
-        var info = new FileInfo(full);
-        if (!info.Exists)
+        if (previous is { } clean)
+        {
+            _index.SetClean(path, clean.Size, clean.MTimeTicks);
+        }
+        else
+        {
+            _index.RemoveClean(path);
+        }
+    }
+
+    private void RefuseIfEdited(string path)
+    {
+        if (_fs.Stat(path) is not { IsFolder: false } entry)
         {
             return;
         }
 
-        var edited = _index.GetPlaceholder(path) is not null
-            ? info.Length != 0
-            : _index.GetClean(path) is not { } clean || clean.Size != info.Length || clean.MTimeTicks != info.LastWriteTimeUtc.Ticks;
+        var edited = _index.GetPlaceholder(path) is not null ? entry.Length != 0 : !MatchesClean(path, entry);
         if (edited)
         {
             throw new ConcurrentEditException(path);
         }
     }
 
+    private bool MatchesClean(string path, FsEntry entry) =>
+        _index.GetClean(path) is { } clean && clean.Size == entry.Length && clean.MTimeTicks == entry.MTimeTicks;
+
     /// <inheritdoc />
     public Task EvictAsync(PlaceholderSpec placeholder, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(placeholder);
-        var full = Resolve(placeholder.Path);
-        if (File.Exists(full))
+        var path = placeholder.Path;
+        var entry = _fs.Stat(path);
+        if (entry is null || (entry is { IsFolder: false, Length: 0 } && _index.GetPlaceholder(path) is not null))
         {
-            File.Delete(full);
+            // Nothing there, or already a placeholder: evicting again is making sure the placeholder is current.
+            return MaterializePlaceholderAsync(placeholder, cancellationToken);
         }
 
-        return MaterializePlaceholderAsync(placeholder, cancellationToken);
+        if (entry.Value.IsFolder)
+        {
+            throw new IOException($"'{path}' is a folder.");
+        }
+
+        if (!MatchesClean(path, entry.Value))
+        {
+            throw new ConcurrentEditException(path);
+        }
+
+        var staging = StagingBeside(path);
+        var marked = false;
+        try
+        {
+            long stamp;
+            using (var handle = _fs.CreateNew(staging))
+            {
+                stamp = StampPlaceholder(handle);
+            }
+
+            // The placeholder's mark is recorded before the content goes, and the clean record stays until after: a
+            // crash before the swap leaves a clean file (the mark on a file with content is dropped as "written
+            // into", and the clean record then matches); a crash after leaves a recognised placeholder.
+            _index.SetPlaceholder(path, placeholder.Size, placeholder.Version, stamp);
+            marked = true;
+            Step?.Invoke("evict:marked");
+
+            // The last look before the content goes: a write since the engine checked is kept.
+            if (_fs.Stat(path) is not { IsFolder: false } now || !MatchesClean(path, now))
+            {
+                throw new ConcurrentEditException(path);
+            }
+
+            _fs.Rename(staging, path, replace: true);
+        }
+        catch
+        {
+            TryUnlink(staging);
+            if (marked)
+            {
+                _index.RemovePlaceholder(path);
+            }
+
+            throw;
+        }
+
+        Step?.Invoke("evict:swapped");
+        _index.RemoveClean(path);
+        Remember(path);
+        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
     public Task<bool> RemoveAsync(string path, CancellationToken cancellationToken)
     {
-        var full = Resolve(path);
-        if (File.Exists(full))
+        var entry = _fs.Stat(path);
+        if (entry is null)
         {
-            File.Delete(full);
+            // Missing, or a link this adapter never follows: nothing of the mount's is there.
+            return Task.FromResult(true);
+        }
+
+        if (!entry.Value.IsFolder)
+        {
+            var placeholder = _index.GetPlaceholder(path) is not null && entry.Value.Length == 0;
+            if (!placeholder && !MatchesClean(path, entry.Value))
+            {
+                throw new ConcurrentEditException(path);
+            }
+
+            _fs.Unlink(path);
             _index.RemoveTree(path);
             Forget(path);
             return Task.FromResult(true);
         }
 
-        if (Directory.Exists(full))
+        if (!_fs.RemoveEmptyDirectory(path))
         {
-            if (Directory.EnumerateFileSystemEntries(full).Any())
-            {
-                return Task.FromResult(false);
-            }
-
-            Directory.Delete(full);
-            _index.RemoveTree(path);
-            Forget(path);
+            return Task.FromResult(false);
         }
 
+        _index.RemoveTree(path);
+        Forget(path);
         return Task.FromResult(true);
     }
 
     /// <inheritdoc />
     public Task MoveAsync(string fromPath, string toPath, CancellationToken cancellationToken)
     {
-        var from = Resolve(fromPath);
-        var to = Resolve(toPath);
-        var sourceIsFile = File.Exists(from);
-        var sourceIsFolder = Directory.Exists(from);
-        if (!sourceIsFile && !sourceIsFolder)
+        if (_fs.Stat(fromPath) is null)
         {
             // Already moved, or never there: replaying a move after a crash is not an error.
             return Task.CompletedTask;
         }
 
-        EnsureParent(to);
-        if (sourceIsFile)
-        {
-            File.Move(from, to);
-        }
-        else
-        {
-            Directory.Move(from, to);
-        }
-
+        _fs.Rename(fromPath, toPath, replace: false);
         _index.MoveTree(fromPath, toPath);
         lock (_snapshotLock)
         {
@@ -454,30 +718,35 @@ public sealed class FolderAdapter : IPlatformAdapter
     /// <inheritdoc />
     public Task<Stream> OpenReadAsync(string path, CancellationToken cancellationToken)
     {
-        var full = Resolve(path);
-        var info = new FileInfo(full);
-        if (!info.Exists)
+        if (_fs.Stat(path) is not { IsFolder: false } entry)
         {
             throw new FileNotFoundException($"'{path}' does not exist.");
         }
 
-        if (_index.GetPlaceholder(path) is not null && info.Length == 0)
+        if (_index.GetPlaceholder(path) is not null && entry.Length == 0)
         {
             throw new InvalidOperationException($"'{path}' is a placeholder and has no content to read.");
         }
 
-        Stream stream = new FileStream(
-            full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        return Task.FromResult(stream);
+        var handle = _fs.OpenRead(path);
+        try
+        {
+            Stream stream = new FileStream(handle, FileAccess.Read, 81920);
+            return Task.FromResult(stream);
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
     }
 
     /// <inheritdoc />
     public Task MarkCleanAsync(string path, CancellationToken cancellationToken)
     {
-        var info = new FileInfo(Resolve(path));
-        if (info.Exists)
+        if (_fs.Stat(path) is { IsFolder: false } entry)
         {
-            _index.SetClean(path, info.Length, info.LastWriteTimeUtc.Ticks);
+            _index.SetClean(path, entry.Length, entry.MTimeTicks);
         }
 
         return Task.CompletedTask;
@@ -487,37 +756,28 @@ public sealed class FolderAdapter : IPlatformAdapter
 
     /// <inheritdoc />
     public Task<LocalState> GetStateAsync(string path, CancellationToken cancellationToken) =>
-        Task.FromResult(StateOf(path, Resolve(path)));
+        Task.FromResult(StateOf(path, _fs.Stat(path)));
 
-    private LocalState StateOf(string path, string full)
+    private LocalState StateOf(string path, FsEntry? found)
     {
-        var dir = new DirectoryInfo(full);
-        if (dir.Exists)
-        {
-            return dir.LinkTarget is null
-                ? new LocalState(true, NodeKind.Folder, true, false, 0, new DateTimeOffset(dir.LastWriteTimeUtc, TimeSpan.Zero))
-                : LocalState.Missing;
-        }
-
-        var info = new FileInfo(full);
-        if (info.LinkTarget is not null)
-        {
-            return LocalState.Missing;
-        }
-
-        if (!info.Exists)
+        if (found is not { } entry)
         {
             return StateOfMissing(path);
         }
 
-        var modified = new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
-        var ticks = info.LastWriteTimeUtc.Ticks;
+        if (entry.IsFolder)
+        {
+            return new LocalState(true, NodeKind.Folder, true, false, 0, new DateTimeOffset(entry.MTimeTicks, TimeSpan.Zero));
+        }
+
+        var modified = new DateTimeOffset(entry.MTimeTicks, TimeSpan.Zero);
+        var ticks = entry.MTimeTicks;
         var movedFrom = RecentMoveFrom(path);
         var placeholder = _index.GetPlaceholder(path);
 
         // A placeholder that was renamed carries its stamp with it, so a zero-byte file whose stamp belongs to a
         // placeholder that is no longer where it was is that placeholder, moved. Nothing here depends on timing.
-        if (placeholder is null && info.Length == 0
+        if (placeholder is null && entry.Length == 0
             && _index.FindPlaceholderByStamp(ticks) is { } from && from != path && !PathExists(from))
         {
             RecordMove(from, path);
@@ -527,20 +787,21 @@ public sealed class FolderAdapter : IPlatformAdapter
 
         if (placeholder is { } cold)
         {
-            if (info.Length == 0)
+            if (entry.Length == 0)
             {
                 return new LocalState(true, NodeKind.File, false, false, cold.Size, modified, movedFrom);
             }
 
-            // Someone wrote into the placeholder: it is a real file now, with edits nothing has uploaded.
+            // Someone wrote into the placeholder: it is a real file now. If its size and time are a recorded clean
+            // copy (an evict or hydrate interrupted halfway) it is that copy; otherwise it holds bytes nothing uploaded.
             _index.RemovePlaceholder(path);
         }
 
         var clean = _index.GetClean(path);
-        if (clean is null && info.Length > 0)
+        if (clean is null && entry.Length > 0)
         {
             // Likewise a hydrated file keeps its size and modification time through a rename.
-            var moved = _index.FindCleanPaths(info.Length, ticks).Where(p => p != path && !PathExists(p)).ToList();
+            var moved = _index.FindCleanPaths(entry.Length, ticks).Where(p => p != path && !PathExists(p)).ToList();
             if (moved.Count == 1)
             {
                 RecordMove(moved[0], path);
@@ -549,8 +810,8 @@ public sealed class FolderAdapter : IPlatformAdapter
             }
         }
 
-        var dirty = clean is null || clean.Value.Size != info.Length || clean.Value.MTimeTicks != ticks;
-        return new LocalState(true, NodeKind.File, true, dirty, info.Length, modified, movedFrom);
+        var dirty = clean is null || clean.Value.Size != entry.Length || clean.Value.MTimeTicks != ticks;
+        return new LocalState(true, NodeKind.File, true, dirty, entry.Length, modified, movedFrom);
     }
 
     /// <summary>
@@ -594,11 +855,7 @@ public sealed class FolderAdapter : IPlatformAdapter
         return LocalState.Missing;
     }
 
-    private bool PathExists(string path)
-    {
-        var full = Resolve(path);
-        return File.Exists(full) || Directory.Exists(full);
-    }
+    private bool PathExists(string path) => _fs.Stat(path) is not null;
 
     private void RecordMove(string from, string to)
     {
@@ -650,7 +907,7 @@ public sealed class FolderAdapter : IPlatformAdapter
             IEnumerable<FileSystemInfo> children;
             try
             {
-                children = new DirectoryInfo(Resolve(folder)).EnumerateFileSystemInfos().ToList();
+                children = new DirectoryInfo(_fs.FullPath(folder)).EnumerateFileSystemInfos().ToList();
             }
             catch (DirectoryNotFoundException)
             {
@@ -660,7 +917,7 @@ public sealed class FolderAdapter : IPlatformAdapter
             foreach (var child in children)
             {
                 var rel = folder.Length == 0 ? child.Name : folder + "/" + child.Name;
-                if (IsStaging(child.Name) || child.LinkTarget is not null || _sink?.IsIgnored(rel) == true)
+                if (IsInternal(child.Name) || child.LinkTarget is not null || _sink?.IsIgnored(rel) == true)
                 {
                     continue;
                 }
@@ -684,7 +941,7 @@ public sealed class FolderAdapter : IPlatformAdapter
     /// Gives a new placeholder file a modification time nothing else has, recorded in the index. A rename keeps the
     /// time, so it is what lets a moved placeholder be told from a new empty file.
     /// </summary>
-    private long StampPlaceholder(string full)
+    private long StampPlaceholder(SafeFileHandle handle)
     {
         var origin = new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         long ticks = 0;
@@ -692,8 +949,8 @@ public sealed class FolderAdapter : IPlatformAdapter
         {
             var seconds = RandomNumberGenerator.GetInt32(1, int.MaxValue);
             var millis = RandomNumberGenerator.GetInt32(0, 1000);
-            File.SetLastWriteTimeUtc(full, origin.AddSeconds(seconds).AddMilliseconds(millis));
-            ticks = new FileInfo(full).LastWriteTimeUtc.Ticks;
+            File.SetLastWriteTimeUtc(handle, origin.AddSeconds(seconds).AddMilliseconds(millis));
+            ticks = File.GetLastWriteTimeUtc(handle).Ticks;
             if (_index.FindPlaceholderByStamp(ticks) is null)
             {
                 break;
@@ -707,22 +964,21 @@ public sealed class FolderAdapter : IPlatformAdapter
     public async IAsyncEnumerable<LocalEntry> EnumerateAsync(
         string folderPath, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var full = Resolve(folderPath);
-        if (!Directory.Exists(full))
+        if (_fs.Stat(folderPath) is not { IsFolder: true })
         {
             yield break;
         }
 
-        foreach (var entry in new DirectoryInfo(full).EnumerateFileSystemInfos())
+        foreach (var entry in new DirectoryInfo(_fs.FullPath(folderPath)).EnumerateFileSystemInfos())
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (IsStaging(entry.Name) || entry.LinkTarget is not null)
+            if (IsInternal(entry.Name) || entry.LinkTarget is not null)
             {
                 continue;
             }
 
             var rel = folderPath.Length == 0 ? entry.Name : folderPath + "/" + entry.Name;
-            var state = StateOf(rel, entry.FullName);
+            var state = StateOf(rel, FolderFs.StatLeaf(entry.FullName));
             if (state.Exists)
             {
                 yield return new LocalEntry(rel, state.Kind, state.IsMaterialized);
@@ -734,56 +990,38 @@ public sealed class FolderAdapter : IPlatformAdapter
 
     // ---- plumbing ----
 
-    private string Resolve(string path)
-    {
-        if (path.Length == 0)
-        {
-            return _root;
-        }
-
-        foreach (var segment in path.Split('/'))
-        {
-            if (segment.Length == 0 || segment is "." or "..")
-            {
-                throw new ArgumentException($"'{path}' is not a mount-relative path.", nameof(path));
-            }
-        }
-
-        return Path.Combine(_root, path.Replace('/', Path.DirectorySeparatorChar));
-    }
-
     private bool TryRelative(string fullPath, out string relative)
     {
         relative = Path.GetRelativePath(_root, fullPath).Replace(Path.DirectorySeparatorChar, '/');
         return relative != "." && !relative.StartsWith("../", StringComparison.Ordinal) && relative != "..";
     }
 
-    private static bool IsStaging(string relOrName) =>
-        relOrName.StartsWith(TempPrefix, StringComparison.Ordinal)
-        || relOrName.Contains("/" + TempPrefix, StringComparison.Ordinal);
+    private static bool IsInternal(string name) =>
+        name.StartsWith(TempPrefix, StringComparison.Ordinal) || name == MarkerName;
 
-    private void EnsureParent(string full)
+    private static bool IsInternalPath(string rel) =>
+        rel == MarkerName
+        || rel.StartsWith(TempPrefix, StringComparison.Ordinal)
+        || rel.Contains("/" + TempPrefix, StringComparison.Ordinal);
+
+    private static string StagingBeside(string path)
     {
-        var parent = Path.GetDirectoryName(full);
-        if (parent is not null)
-        {
-            Directory.CreateDirectory(parent);
-        }
+        var slash = path.LastIndexOf('/');
+        var name = TempPrefix + Guid.NewGuid().ToString("N");
+        return slash < 0 ? name : path[..slash] + "/" + name;
     }
 
     /// <summary>Records the adapter's own change, so the next scan does not report it as one made by the user.</summary>
     private void Remember(string path)
     {
-        var full = Resolve(path);
-        var entry = Describe(full);
-        if (entry is null)
+        if (_fs.Stat(path) is not { } entry)
         {
             return;
         }
 
         lock (_snapshotLock)
         {
-            _snapshot[path] = entry.Value;
+            _snapshot[path] = new Entry(entry.IsFolder, entry.IsFolder ? 0 : entry.Length, entry.IsFolder ? 0 : entry.MTimeTicks);
         }
     }
 
@@ -795,31 +1033,17 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
     }
 
-    private static Entry? Describe(string full)
-    {
-        var dir = new DirectoryInfo(full);
-        if (dir.Exists)
-        {
-            return new Entry(true, 0, 0);
-        }
-
-        var info = new FileInfo(full);
-        return info.Exists ? new Entry(false, info.Length, info.LastWriteTimeUtc.Ticks) : null;
-    }
-
-    private Dictionary<string, Entry> TakeSnapshot()
+    private Dictionary<string, Entry> TakeSnapshot(bool removeStaging)
     {
         var snapshot = new Dictionary<string, Entry>(StringComparer.Ordinal);
         var pending = new Stack<string>();
         pending.Push(string.Empty);
         while (pending.TryPop(out var folder))
         {
-            var full = Resolve(folder);
-            DirectoryInfo directory = new(full);
             IEnumerable<FileSystemInfo> children;
             try
             {
-                children = directory.EnumerateFileSystemInfos().ToList();
+                children = new DirectoryInfo(_fs.FullPath(folder)).EnumerateFileSystemInfos().ToList();
             }
             catch (DirectoryNotFoundException)
             {
@@ -828,12 +1052,22 @@ public sealed class FolderAdapter : IPlatformAdapter
 
             foreach (var child in children)
             {
-                if (IsStaging(child.Name) || child.LinkTarget is not null)
+                var rel = folder.Length == 0 ? child.Name : folder + "/" + child.Name;
+                if (child.LinkTarget is not null)
                 {
                     continue;
                 }
 
-                var rel = folder.Length == 0 ? child.Name : folder + "/" + child.Name;
+                if (IsInternal(child.Name))
+                {
+                    if (removeStaging && child is FileInfo && child.Name.StartsWith(TempPrefix, StringComparison.Ordinal))
+                    {
+                        TryUnlink(rel);
+                    }
+
+                    continue;
+                }
+
                 if (_sink?.IsIgnored(rel) == true)
                 {
                     continue;
@@ -854,15 +1088,15 @@ public sealed class FolderAdapter : IPlatformAdapter
         return snapshot;
     }
 
-    private void TryDelete(string file)
+    private void TryUnlink(string rel)
     {
         try
         {
-            File.Delete(file);
+            _fs.Unlink(rel);
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            _log.LogWarning(ex, "Could not delete the staging file {File}.", file);
+            _log.LogWarning(ex, "Could not delete the staging file {File}.", rel);
         }
     }
 

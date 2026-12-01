@@ -51,6 +51,12 @@ public sealed class TestDevice : IAsyncDisposable
 
     public FakeDriveApi Api => _api ?? throw new InvalidOperationException("The device is not started.");
 
+    /// <summary>Lets a test run something before chosen adapter calls; takes effect at the next daemon start.</summary>
+    public Func<string, string, CancellationToken, Task>? BeforeAdapterCall { get; set; }
+
+    /// <summary>The adapter factory of the running daemon.</summary>
+    public ScriptedAdapterFactory? Adapters { get; private set; }
+
     public SyncDaemon Daemon => _daemon ?? throw new InvalidOperationException("The device is not started.");
 
     public static string NewHome()
@@ -71,11 +77,16 @@ public sealed class TestDevice : IAsyncDisposable
         return device;
     }
 
-    public async Task StartDaemonAsync()
+    /// <summary>Starts the daemon. <paramref name="createRoot"/> false leaves a missing mount folder missing.</summary>
+    public async Task StartDaemonAsync(bool createRoot = true)
     {
         _api = _server.CreateClient(Id);
         _api.Role = _role;
-        Directory.CreateDirectory(Root);
+        if (createRoot)
+        {
+            Directory.CreateDirectory(Root);
+        }
+
         var options = new DriveSyncOptions
         {
             StateDirectory = StateDirectory,
@@ -84,14 +95,20 @@ public sealed class TestDevice : IAsyncDisposable
             BackoffInitial = TimeSpan.FromMilliseconds(40),
             BackoffCap = TimeSpan.FromMilliseconds(400),
             ColdSweepInterval = TimeSpan.FromHours(1),
+            RootRecheckInterval = TimeSpan.FromMilliseconds(100),
+            DeleteSettlePeriod = TimeSpan.FromMilliseconds(300),
             TimeProvider = Clock,
         };
         _tweak?.Invoke(options);
         var adapterOptions = new FolderAdapterOptions { ScanInterval = TimeSpan.FromMilliseconds(250) };
         _adapterTweak?.Invoke(adapterOptions);
+        Adapters = new ScriptedAdapterFactory(new FolderAdapterFactory(adapterOptions))
+        {
+            Before = (method, path, ct) => BeforeAdapterCall is { } before ? before(method, path, ct) : Task.CompletedTask,
+        };
         _daemon = new SyncDaemon(
             Api,
-            new FolderAdapterFactory(adapterOptions),
+            Adapters,
             options,
             FileLoggerFactory.FromEnvironment());
         await Daemon.StartAsync(CancellationToken.None);

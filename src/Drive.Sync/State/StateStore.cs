@@ -704,14 +704,38 @@ internal sealed class StateStore : IDisposable
         }
     }
 
-    /// <summary>Re-queues transfers a previous run left running, and any left hydrating or uploading.</summary>
+    /// <summary>
+    /// Puts back what a previous run left in flight. Running transfers are queued again. A file left hydrating is a
+    /// placeholder again: no download survives a restart, and a hydrate that finished on disk is recognised later by its
+    /// content. A file left uploading stays uploading while its upload transfer is queued, because that transfer
+    /// resumes the same session and learns from the server whether it already committed; with no upload queued it is
+    /// dirty, so the next look at it queues one.
+    /// </summary>
     public void RecoverAfterRestart(MountId mountId)
     {
         InTransaction(() =>
         {
             Execute("UPDATE transfers SET state = 0 WHERE mount_id = @m AND state = 1", ("m", mountId));
             Execute("UPDATE nodes SET state = 0 WHERE mount_id = @m AND state = 1", ("m", mountId));
+            Execute(
+                """
+                UPDATE nodes SET state = 3
+                WHERE mount_id = @m AND state = 4 AND NOT EXISTS (
+                    SELECT 1 FROM transfers t
+                    WHERE t.mount_id = nodes.mount_id AND t.node_id = nodes.node_id AND t.kind = 0 AND t.state <> 2)
+                """,
+                ("m", mountId));
         });
+    }
+
+    /// <summary>How many nodes the mount has, its root included.</summary>
+    public long CountNodes(MountId mountId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT COUNT(*) FROM nodes WHERE mount_id = @m", ("m", mountId));
+            return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        }
     }
 
     public void DeleteQueuedTransfers(MountId mountId, NodeId nodeId, TransferKind kind)

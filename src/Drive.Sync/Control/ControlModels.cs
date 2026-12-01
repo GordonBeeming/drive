@@ -32,6 +32,12 @@ public static class ControlOps
 
     /// <summary>Re-queue the mount's failed transfers.</summary>
     public const string Retry = "retry";
+
+    /// <summary>
+    /// Apply the local deletions a mount is holding because they looked like a lost folder (see
+    /// <see cref="MountStatus.State"/> "paused").
+    /// </summary>
+    public const string ConfirmDeletes = "deletes.confirm";
 }
 
 /// <summary>
@@ -104,7 +110,7 @@ public sealed record DaemonStatus(
 /// <param name="MountId">The mount.</param>
 /// <param name="Name">The mount's name.</param>
 /// <param name="LocalPath">Where it is attached.</param>
-/// <param name="State">starting, ready, stopping or error.</param>
+/// <param name="State">starting, ready, paused (local deletions held for confirmation; <see cref="Error"/> says why), stopping or error.</param>
 /// <param name="Error">Why the mount is in the error state.</param>
 /// <param name="Cursor">The change feed position.</param>
 /// <param name="FileStates">File counts by state: placeholder, hydrating, hot, dirty, uploading, conflict.</param>

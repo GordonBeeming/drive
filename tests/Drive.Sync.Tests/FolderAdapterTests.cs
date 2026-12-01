@@ -18,6 +18,7 @@ public sealed class FolderAdapterTests : IDisposable
         _adapter = new FolderAdapter(
             new PlatformAdapterContext(Drive.Contracts.MountId.New(), "m", _root, Path.Combine(_home, "s")),
             new FolderAdapterOptions { ScanInterval = TimeSpan.FromMilliseconds(200) });
+        _adapter.EstablishRootAsync(default).GetAwaiter().GetResult();
     }
 
     public void Dispose()
@@ -287,6 +288,7 @@ public sealed class FolderAdapterTests : IDisposable
         var busy = new FolderAdapter(
             new PlatformAdapterContext(Drive.Contracts.MountId.New(), "m", Path.Combine(_home, "busy"), Path.Combine(_home, "busy-state")),
             new FolderAdapterOptions { ScanInterval = TimeSpan.FromMilliseconds(2), UseWatcher = false });
+        await busy.EstablishRootAsync(default);
         await busy.StartAsync(new RecordingSink(), default);
 
         await Task.WhenAll(Enumerable.Range(0, 4).Select(t => Task.Run(async () =>

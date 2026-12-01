@@ -1,3 +1,4 @@
+using System.Text;
 using Drive.Contracts;
 using Drive.Contracts.Nodes;
 
@@ -59,6 +60,39 @@ public sealed record LocalState(
 {
     /// <summary>The state of a path with nothing at it.</summary>
     public static LocalState Missing { get; } = new(false, NodeKind.File, false, false, 0, default);
+}
+
+/// <summary>Whether an adapter's view of the mount can be trusted to say what exists locally.</summary>
+public enum LocalRootStatus
+{
+    /// <summary>The mount's local root is there, carries this mount's identity, and the adapter's records belong to it.</summary>
+    Ready = 0,
+
+    /// <summary>
+    /// The root is this mount's, but the adapter's own records were lost or rebuilt (its state directory was cleared, a
+    /// catalog was recreated empty), so what it reports as missing or as a plain file may only be forgotten. The engine
+    /// re-reads the server and puts missing paths back as placeholders instead of deleting them, then calls
+    /// <see cref="IPlatformAdapter.EstablishRootAsync"/>.
+    /// </summary>
+    Reset = 1,
+
+    /// <summary>The root cannot be reached: an unmounted volume, a folder that was moved or deleted, no permission.</summary>
+    Missing = 2,
+
+    /// <summary>Something is at the root but it does not carry this mount's identity (replaced, or restored from elsewhere).</summary>
+    Unmarked = 3,
+
+    /// <summary>The root carries another mount's identity.</summary>
+    Foreign = 4,
+}
+
+/// <summary>The result of <see cref="IPlatformAdapter.CheckRootAsync"/>.</summary>
+/// <param name="Status">What the adapter found.</param>
+/// <param name="Detail">A sentence for the user when the status is not <see cref="LocalRootStatus.Ready"/>.</param>
+public sealed record LocalRootState(LocalRootStatus Status, string? Detail = null)
+{
+    /// <summary>A root that can be trusted.</summary>
+    public static LocalRootState ReadyState { get; } = new(LocalRootStatus.Ready);
 }
 
 /// <summary>What happened locally.</summary>
@@ -126,8 +160,32 @@ public interface IPlatformAdapter : IAsyncDisposable
     Task StartAsync(ILocalEventSink sink, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Says whether the local view of the mount can be trusted before the engine reads anything from it. The engine
+    /// never infers that the user deleted something from absence alone: while this is not
+    /// <see cref="LocalRootStatus.Ready"/> or <see cref="LocalRootStatus.Reset"/>, nothing is scanned, uploaded or deleted.
+    /// The default is for adapters whose platform guarantees the root (it always reports ready).
+    /// </summary>
+    Task<LocalRootState> CheckRootAsync(CancellationToken cancellationToken) => Task.FromResult(LocalRootState.ReadyState);
+
+    /// <summary>
+    /// Records that the local root belongs to this mount: creates it when needed and marks it, and marks the adapter's
+    /// own records as belonging to it. Called when a mount is first attached, after a reset, and after a
+    /// <see cref="LocalRootStatus.Reset"/> view has been rebuilt. Fails when the root carries another mount's identity.
+    /// </summary>
+    Task EstablishRootAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <summary>
+    /// The key under which this platform's file system treats a name as the same file: two names with equal keys in
+    /// one folder are one file here. The default folds case and Unicode normalisation, as macOS does; an adapter on a
+    /// file system that tells them apart returns the name unchanged.
+    /// </summary>
+    string NameKey(string name) => name.Normalize(NormalizationForm.FormC).ToUpperInvariant();
+
+    /// <summary>
     /// Makes <paramref name="spec"/> visible as a placeholder (a folder as a real folder) without any content.
-    /// Creates missing parent folders. Updates the placeholder when one exists. Never replaces a materialised file.
+    /// Creates missing parent folders. Updates the placeholder when one exists. Never replaces a materialised file, and
+    /// never empties a placeholder that something has written into: that fails with
+    /// <see cref="ConcurrentEditException"/>, changing nothing.
     /// </summary>
     Task MaterializePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken);
 
@@ -141,13 +199,18 @@ public interface IPlatformAdapter : IAsyncDisposable
 
     /// <summary>
     /// Replaces the materialised file at <paramref name="placeholder"/>'s path with a placeholder. The engine only
-    /// calls this for files that are clean.
+    /// calls this for files it found clean; the adapter checks again at the last moment and fails with
+    /// <see cref="ConcurrentEditException"/>, replacing nothing, when the file holds edits not recorded as uploaded. The
+    /// change is atomic and crash-safe: a crash at any point leaves either the clean file or the placeholder, never a
+    /// missing path and never a file that reads as edited.
     /// </summary>
     Task EvictAsync(PlaceholderSpec placeholder, CancellationToken cancellationToken);
 
     /// <summary>
     /// Removes a file, a placeholder or an empty folder. Returns false, leaving everything in place, when the path
-    /// is a folder that still has children. A missing path is not an error.
+    /// is a folder that still has children. A missing path is not an error. Fails with
+    /// <see cref="ConcurrentEditException"/>, removing nothing, when the path holds a file with edits not recorded as
+    /// uploaded, including a placeholder that has been written into.
     /// </summary>
     Task<bool> RemoveAsync(string path, CancellationToken cancellationToken);
 
@@ -188,8 +251,10 @@ public interface IDetachableAdapter
 }
 
 /// <summary>
-/// Thrown by <see cref="IPlatformAdapter.HydrateAsync"/> when the file at the path was changed by someone else after
-/// the engine last looked, so replacing it would destroy an edit. Nothing was replaced.
+/// Thrown by <see cref="IPlatformAdapter.HydrateAsync"/>, <see cref="IPlatformAdapter.EvictAsync"/>,
+/// <see cref="IPlatformAdapter.RemoveAsync"/> and <see cref="IPlatformAdapter.MaterializePlaceholderAsync"/> when the
+/// file at the path holds content that was never recorded as uploaded (it changed after the engine last looked), so
+/// going on would destroy an edit. Nothing was changed.
 /// </summary>
 public sealed class ConcurrentEditException : IOException
 {
