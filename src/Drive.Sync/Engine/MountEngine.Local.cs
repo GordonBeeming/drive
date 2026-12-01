@@ -325,6 +325,15 @@ internal sealed partial class MountEngine
             return;
         }
 
+        if ((await _adapter.GetStateAsync(oldPath, ct).ConfigureAwait(false)).Exists)
+        {
+            // The report is stale: something is at the old name again (the engine's own placeholder, usually), so
+            // nothing was moved from the node's point of view. Look at each path as it is now.
+            await ReconcilePathAsync(oldPath, ct).ConfigureAwait(false);
+            await ReconcilePathAsync(newPath, ct).ConfigureAwait(false);
+            return;
+        }
+
         var existing = FindByPath(newPath);
         if (existing is not null && existing.NodeId != row.NodeId)
         {

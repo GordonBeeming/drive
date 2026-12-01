@@ -140,6 +140,46 @@ public sealed class FolderAdapterTests : IDisposable
     }
 
     [Fact]
+    public async Task A_late_rename_report_does_not_move_the_mark_of_a_placeholder_that_took_the_old_name()
+    {
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("v.txt", NodeKind.File, 10, 1), default);
+        await _adapter.HydrateAsync("v.txt", new MemoryStream([1, 2, 3]), 1, default);
+        await _adapter.MoveAsync("v.txt", "v (conflict).txt", default);
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("v.txt", NodeKind.File, 10, 2), default);
+
+        _adapter.OnRenamed(Path.Combine(_root, "v.txt"), Path.Combine(_root, "v (conflict).txt"));
+
+        Assert.False((await _adapter.GetStateAsync("v.txt", default)).IsMaterialized);
+        var moved = await _adapter.GetStateAsync("v (conflict).txt", default);
+        Assert.True(moved.IsMaterialized);
+        Assert.False(moved.IsDirty);
+    }
+
+    [Fact]
+    public async Task A_rename_that_was_already_recorded_is_not_an_error_when_the_watcher_reports_it()
+    {
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("before.txt", NodeKind.File, 10, 1), default);
+        await _adapter.MoveAsync("before.txt", "moved-to/after.txt", default);
+
+        _adapter.OnRenamed(Path.Combine(_root, "before.txt"), Path.Combine(_root, "moved-to", "after.txt"));
+
+        Assert.False((await _adapter.GetStateAsync("moved-to/after.txt", default)).IsMaterialized);
+    }
+
+    [Fact]
+    public void Re_keying_onto_a_path_that_already_has_a_row_replaces_it()
+    {
+        using var index = new FolderIndex(Path.Combine(_home, "idx.db"));
+        index.SetPlaceholder("x", 1, 1);
+        index.SetPlaceholder("y", 2, 2);
+
+        index.MoveTree("x", "y");
+
+        Assert.Null(index.GetPlaceholder("x"));
+        Assert.Equal((1L, 1L), index.GetPlaceholder("y"));
+    }
+
+    [Fact]
     public async Task Remove_and_move_can_be_replayed()
     {
         await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("a/f.bin", NodeKind.File, 10, 1), default);

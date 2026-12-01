@@ -10,7 +10,7 @@ namespace Drive.Sync.Control;
 public sealed class DaemonControlClient : IAsyncDisposable
 {
     /// <summary>The socket's file name inside the state directory.</summary>
-    public const string SocketFileName = "control.sock";
+    public const string SocketFileName = ControlSocketPath.FileName;
 
     private readonly NetworkStream _stream;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -18,15 +18,28 @@ public sealed class DaemonControlClient : IAsyncDisposable
     private DaemonControlClient(NetworkStream stream) => _stream = stream;
 
     /// <summary>The socket path for a daemon whose state directory is <paramref name="stateDirectory"/>.</summary>
-    public static string SocketPathFor(string stateDirectory) => Path.Combine(stateDirectory, SocketFileName);
+    /// <exception cref="ControlSocketPathException">The path cannot fit a Unix socket.</exception>
+    public static string SocketPathFor(string stateDirectory) => ControlSocketPath.For(stateDirectory);
 
     /// <summary>Connects to the daemon's socket.</summary>
+    /// <exception cref="ControlException">No daemon answers there (<see cref="ControlErrors.Unreachable"/>) or the path is unusable.</exception>
     public static async Task<DaemonControlClient> ConnectAsync(string socketPath, CancellationToken cancellationToken)
     {
         var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         try
         {
             await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), cancellationToken).ConfigureAwait(false);
+        }
+        catch (ArgumentOutOfRangeException ex)
+        {
+            socket.Dispose();
+            throw new ControlSocketPathException($"The control socket path '{socketPath}' is too long for a Unix socket.", ex);
+        }
+        catch (Exception ex) when (ex is SocketException or IOException or UnauthorizedAccessException)
+        {
+            socket.Dispose();
+            throw new ControlException(
+                ControlErrors.Unreachable, $"No sync service is answering on '{socketPath}': {ex.Message}", ex);
         }
         catch
         {
@@ -35,6 +48,13 @@ public sealed class DaemonControlClient : IAsyncDisposable
         }
 
         return new DaemonControlClient(new NetworkStream(socket, ownsSocket: true));
+    }
+
+    /// <summary>Connects to the daemon that owns <paramref name="stateDirectory"/>, checking a fallback socket folder is private first.</summary>
+    public static Task<DaemonControlClient> ConnectToStateDirectoryAsync(string stateDirectory, CancellationToken cancellationToken)
+    {
+        ControlSocketPath.VerifyForClient(stateDirectory, Path.GetTempPath());
+        return ConnectAsync(SocketPathFor(stateDirectory), cancellationToken);
     }
 
     /// <summary>Sends a request and returns the response, throwing when the daemon says it failed.</summary>

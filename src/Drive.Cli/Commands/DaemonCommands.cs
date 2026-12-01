@@ -1,0 +1,309 @@
+using System.CommandLine;
+using Drive.Cli.Output;
+using Drive.Sync.Control;
+using Drive.Sync.Rules;
+
+namespace Drive.Cli.Commands;
+
+/// <summary>Commands answered by the running sync service over its control socket.</summary>
+internal static class DaemonCommands
+{
+    public static IEnumerable<Command> Create(CliContext context)
+    {
+        yield return CreateStatus(context);
+        yield return CreatePull(context);
+        yield return CreateEvict(context);
+        yield return CreateRetry(context);
+        yield return CreateRule(context);
+    }
+
+    private static Argument<string> PathArgument(string description) => new("path") { Description = description };
+
+    private static Command CreateStatus(CliContext context)
+    {
+        var path = new Argument<string?>("path") { Description = "A file or folder, as a local path or <mount>:/path.", Arity = ArgumentArity.ZeroOrOne };
+        var json = CommandHelpers.JsonOption();
+        var status = new Command("status", "Show whether you are signed in, what the sync service is doing and how each mount is doing.") { path, json };
+        status.SetHandler(context, (parse, ct) => StatusAsync(context, parse.GetValue(path), parse.GetValue(json), ct));
+        return status;
+    }
+
+    private static Command CreatePull(CliContext context)
+    {
+        var path = PathArgument("The file or folder to bring local, as a local path or <mount>:/path. The project around it comes too.");
+        var pull = new Command("pull", "Download a file, or a folder, and the project it belongs to.") { path };
+        pull.SetHandler(context, (parse, ct) => PullAsync(context, parse.GetRequiredValue(path), ct));
+        return pull;
+    }
+
+    private static Command CreateEvict(CliContext context)
+    {
+        var path = PathArgument("The file or folder to send back to placeholders, as a local path or <mount>:/path.");
+        var evict = new Command("evict", "Free the disk space of files that are already uploaded. Files with unsaved changes are kept.") { path };
+        evict.SetHandler(context, (parse, ct) => EvictAsync(context, parse.GetRequiredValue(path), ct));
+        return evict;
+    }
+
+    private static Command CreateRetry(CliContext context)
+    {
+        var mount = new Argument<string?>("mount") { Description = "Mount name or id. Every attached mount when omitted.", Arity = ArgumentArity.ZeroOrOne };
+        var retry = new Command("retry", "Try the transfers that gave up again.") { mount };
+        retry.SetHandler(context, (parse, ct) => RetryAsync(context, parse.GetValue(mount), ct));
+        return retry;
+    }
+
+    private static Command CreateRule(CliContext context)
+    {
+        var rule = new Command("rule", "Read and change what a mount pulls, ignores and evicts.");
+
+        var listMount = new Argument<string>("mount") { Description = "Mount name or id." };
+        var listJson = CommandHelpers.JsonOption();
+        var list = new Command("list", "Show a mount's rules.") { listMount, listJson };
+        list.SetHandler(context, (parse, ct) => RuleListAsync(context, parse.GetRequiredValue(listMount), parse.GetValue(listJson), ct));
+
+        var setMount = new Argument<string>("mount") { Description = "Mount name or id." };
+        var marker = new Option<string[]>("--marker") { Description = "A file or folder name that marks a project root, such as .git. Repeat for several; replaces the current list." };
+        var ignore = new Option<string[]>("--ignore") { Description = "A pattern for paths that are never synced, such as node_modules. Repeat for several; replaces the current list." };
+        var cold = new Option<int?>("--cold-after") { Description = "Days without use before an uploaded file goes back to a placeholder." };
+        var set = new Command("set", "Change a mount's rules. Anything you leave out stays as it is.") { setMount, marker, ignore, cold };
+        set.SetHandler(context, (parse, ct) => RuleSetAsync(
+            context,
+            parse.GetRequiredValue(setMount),
+            parse.GetValue(marker),
+            parse.GetValue(ignore),
+            parse.GetValue(cold),
+            ct));
+
+        rule.Subcommands.Add(list);
+        rule.Subcommands.Add(set);
+        return rule;
+    }
+
+    internal static async Task<int> StatusAsync(CliContext context, string? pathText, bool json, CancellationToken cancellationToken)
+    {
+        var session = ReadSession(context);
+        var target = pathText is null ? null : DaemonPath.Parse(pathText, Environment.CurrentDirectory, HomeDirectory(context));
+
+        DaemonStatus? status = null;
+        DaemonNotRunningException? notRunning = null;
+        try
+        {
+            await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+            status = await daemon.StatusAsync(target?.Path, target?.Mount, cancellationToken).ConfigureAwait(false);
+        }
+        catch (DaemonNotRunningException ex)
+        {
+            notRunning = ex;
+        }
+
+        var report = new StatusReport(
+            notRunning is null ? "running" : "stopped",
+            session.SignedIn,
+            session.Description,
+            status);
+
+        if (json)
+        {
+            CommandHelpers.WriteJson(context, report, CliJsonContext.Default.StatusReport);
+        }
+        else
+        {
+            context.Console.Out.Write(RenderStatus(report));
+        }
+
+        if (notRunning is not null)
+        {
+            context.Console.Error.WriteLine($"error: {notRunning.Message}");
+            return ExitCodes.Failure;
+        }
+
+        return ExitCodes.Success;
+    }
+
+    internal static string RenderStatus(StatusReport report)
+    {
+        var text = new System.Text.StringBuilder();
+        text.Append("Service:  ").Append(report.Service).Append('\n');
+        text.Append("Account:  ").Append(report.Account).Append('\n');
+
+        if (report.Daemon is not { } daemon)
+        {
+            return text.ToString();
+        }
+
+        text.Append("Device:   ").Append(daemon.DeviceName).Append('\n');
+        if (daemon.Mounts.Count == 0)
+        {
+            text.Append("Mounts:   none attached. Attach one with 'drive mount attach <mount> --at <path>'.\n");
+        }
+        else
+        {
+            var rows = daemon.Mounts
+                .OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(m => (IReadOnlyList<string>)[m.Name, m.State, m.QueueDepth.ToString(System.Globalization.CultureInfo.InvariantCulture), FileCounts(m), m.LocalPath])
+                .ToList();
+            text.Append('\n').Append(Formatting.Table(["MOUNT", "STATE", "QUEUE", "FILES", "PATH"], rows));
+            foreach (var mount in daemon.Mounts.Where(m => m.Error is not null))
+            {
+                text.Append("\n").Append(mount.Name).Append(" error: ").Append(mount.Error).Append('\n');
+            }
+
+            foreach (var failed in daemon.Mounts.SelectMany(m => m.Failed.Select(f => (Mount: m.Name, Item: f))))
+            {
+                text.Append("\nFailed ").Append(failed.Mount).Append(":/").Append(failed.Item.Path)
+                    .Append(" (").Append(failed.Item.Kind).Append(", ").Append(failed.Item.Attempts)
+                    .Append(" tries): ").Append(failed.Item.Reason).Append('\n');
+            }
+        }
+
+        if (daemon.Path is { } path)
+        {
+            text.Append('\n').Append(path.Mount).Append(":/").Append(path.Path).Append(" is ").Append(path.State)
+                .Append(" (").Append(path.Kind).Append(", ").Append(Formatting.Size(path.Size)).Append(", version ")
+                .Append(path.Version).Append(')');
+            if (path.QueuedTransfers > 0)
+            {
+                text.Append(", ").Append(path.QueuedTransfers).Append(" transfer(s) queued");
+            }
+
+            if (path.Failure is not null)
+            {
+                text.Append("\nFailure: ").Append(path.Failure);
+            }
+
+            text.Append('\n');
+        }
+
+        return text.ToString();
+    }
+
+    private static string FileCounts(MountStatus mount) =>
+        mount.FileStates.Count == 0
+            ? "-"
+            : string.Join(", ", mount.FileStates.Where(p => p.Value > 0).OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => $"{p.Key} {p.Value}"));
+
+    internal static async Task<int> PullAsync(CliContext context, string pathText, CancellationToken cancellationToken)
+    {
+        var target = DaemonPath.Parse(pathText, Environment.CurrentDirectory, HomeDirectory(context));
+        await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+        var result = await daemon.PullAsync(target.Path, target.Mount, wait: true, cancellationToken).ConfigureAwait(false);
+
+        context.Console.Out.WriteLine(result.Hydrated
+            ? $"Pulled {pathText}. {result.Queued} more file(s) of its project are downloading; {result.AlreadyLocal} already local."
+            : $"Queued {result.Queued} file(s) from {pathText}; {result.AlreadyLocal} already local.");
+        return ExitCodes.Success;
+    }
+
+    internal static async Task<int> EvictAsync(CliContext context, string pathText, CancellationToken cancellationToken)
+    {
+        var target = DaemonPath.Parse(pathText, Environment.CurrentDirectory, HomeDirectory(context));
+        await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+        var result = await daemon.EvictAsync(target.Path, target.Mount, cancellationToken).ConfigureAwait(false);
+
+        context.Console.Out.WriteLine($"Evicted {result.Evicted} file(s).");
+        if (result.SkippedDirty > 0)
+        {
+            context.Console.Error.WriteLine($"warning: kept {result.SkippedDirty} file(s) that have changes not uploaded yet.");
+        }
+
+        return ExitCodes.Success;
+    }
+
+    internal static async Task<int> RetryAsync(CliContext context, string? mount, CancellationToken cancellationToken)
+    {
+        await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+        var mounts = await MountNamesAsync(daemon, mount, cancellationToken).ConfigureAwait(false);
+        foreach (var name in mounts)
+        {
+            await daemon.RetryFailedAsync(name, cancellationToken).ConfigureAwait(false);
+        }
+
+        context.Console.Out.WriteLine(mounts.Count == 0 ? "No mounts are attached." : $"Re-queued failed transfers for {string.Join(", ", mounts)}.");
+        return ExitCodes.Success;
+    }
+
+    internal static async Task<int> RuleListAsync(CliContext context, string mount, bool json, CancellationToken cancellationToken)
+    {
+        await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+        var rules = await daemon.GetRulesAsync(mount, cancellationToken).ConfigureAwait(false);
+
+        if (json)
+        {
+            CommandHelpers.WriteJson(context, rules, CliJsonContext.Default.RuleSet);
+            return ExitCodes.Success;
+        }
+
+        context.Console.Out.Write(RenderRules(rules));
+        return ExitCodes.Success;
+    }
+
+    internal static async Task<int> RuleSetAsync(
+        CliContext context,
+        string mount,
+        string[]? markers,
+        string[]? ignores,
+        int? coldAfterDays,
+        CancellationToken cancellationToken)
+    {
+        if (markers is not { Length: > 0 } && ignores is not { Length: > 0 } && coldAfterDays is null)
+        {
+            throw new UsageException("Nothing to change. Pass --marker, --ignore or --cold-after.");
+        }
+
+        if (coldAfterDays is < 0)
+        {
+            throw new UsageException("--cold-after must be 0 or more days.");
+        }
+
+        if ((markers ?? []).Concat(ignores ?? []).Any(string.IsNullOrWhiteSpace))
+        {
+            throw new UsageException("Markers and ignore patterns cannot be empty.");
+        }
+
+        var update = new RuleSet(
+            markers is { Length: > 0 } ? markers : null,
+            ignores is { Length: > 0 } ? ignores : null,
+            coldAfterDays);
+
+        await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+        var now = await daemon.SetRulesAsync(mount, update, cancellationToken).ConfigureAwait(false);
+        context.Console.Out.Write(RenderRules(now));
+        return ExitCodes.Success;
+    }
+
+    internal static string RenderRules(RuleSet rules) =>
+        $"markers:    {string.Join(", ", rules.RootMarkers ?? [])}\n"
+        + $"ignore:     {string.Join(", ", rules.IgnoreGlobs ?? [])}\n"
+        + $"cold after: {rules.ColdAfterDays?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "never"} days\n";
+
+    /// <summary>The named mount, or every attached mount when none is named.</summary>
+    internal static async Task<IReadOnlyList<string>> MountNamesAsync(IDaemonClient daemon, string? mount, CancellationToken cancellationToken)
+    {
+        if (mount is not null)
+        {
+            return [mount];
+        }
+
+        var status = await daemon.StatusAsync(null, null, cancellationToken).ConfigureAwait(false);
+        return status.Mounts.Select(m => m.MountId.ToString()).ToList();
+    }
+
+    private static string HomeDirectory(CliContext context) =>
+        context.Environment("HOME") ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+    internal static (bool SignedIn, string Description) ReadSession(CliContext context)
+    {
+        if (context.Tokens.Load() is null)
+        {
+            return (false, "not signed in. Run 'drive login'.");
+        }
+
+        var file = new SessionStatusFile(Path.Combine(context.Paths.StateDirectory, "session.json")).Read();
+        return file is { State: SessionStatus.Expired }
+            ? (false, $"session expired ({file.Message}). Run 'drive login'.")
+            : (true, "signed in");
+    }
+}
+
+/// <summary>What <c>drive status</c> reports: the service, the account, and the daemon's own status when it is running.</summary>
+internal sealed record StatusReport(string Service, bool SignedIn, string Account, DaemonStatus? Daemon);

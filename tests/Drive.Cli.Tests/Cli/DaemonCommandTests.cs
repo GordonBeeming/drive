@@ -1,0 +1,291 @@
+using Drive.Cli.Tests.Support;
+using Drive.Contracts;
+using Drive.Sync.Control;
+using Drive.Sync.Rules;
+
+namespace Drive.Cli.Tests.Cli;
+
+public sealed class DaemonCommandTests
+{
+    private static MountStatus Mount(string name, string state = "ready", string? error = null, IReadOnlyList<FailedItem>? failed = null) =>
+        new(MountId.New(), name, "/sync/" + name, state, error, 7, 2,
+            new Dictionary<string, long> { ["hot"] = 3, ["placeholder"] = 40, ["dirty"] = 0 },
+            failed ?? []);
+
+    [Fact]
+    public async Task Status_shows_the_service_the_account_and_each_mount()
+    {
+        using var cli = new CliHarness();
+        cli.Daemon.Status = new DaemonStatus("test-mac", DeviceId.New(), [Mount("work", failed: [new FailedItem("a.txt", "upload", "too big", 8)])], null);
+
+        Assert.Equal(0, await cli.RunAsync("status"));
+
+        var text = cli.Console.StdOut;
+        Assert.Contains("Service:  running", text);
+        Assert.Contains("Account:  signed in", text);
+        Assert.Contains("work", text);
+        Assert.Contains("hot 3, placeholder 40", text);
+        Assert.Contains("Failed work:/a.txt (upload, 8 tries): too big", text);
+        Assert.DoesNotContain("dirty 0", text);
+    }
+
+    [Fact]
+    public async Task Status_when_signed_out_says_so_even_though_the_service_is_up()
+    {
+        using var cli = new CliHarness(signedIn: false);
+
+        Assert.Equal(0, await cli.RunAsync("status"));
+
+        Assert.Contains("Service:  running", cli.Console.StdOut);
+        Assert.Contains("Account:  not signed in. Run 'drive login'.", cli.Console.StdOut);
+    }
+
+    [Fact]
+    public async Task Status_reports_an_expired_session_from_the_services_own_file()
+    {
+        using var cli = new CliHarness();
+        new SessionStatusFile(Path.Combine(cli.Paths.StateDirectory, "session.json"))
+            .Write(new SessionStatus(SessionStatus.Expired, "The refresh token was revoked.", Samples.Now));
+
+        Assert.Equal(0, await cli.RunAsync("status"));
+
+        Assert.Contains("session expired (The refresh token was revoked.)", cli.Console.StdOut);
+    }
+
+    [Fact]
+    public async Task Status_without_a_running_service_still_prints_what_it_knows_and_exits_1()
+    {
+        using var cli = new CliHarness();
+        cli.DaemonDown = new DaemonNotRunningException("/x", new IOException());
+
+        var code = await cli.RunAsync("status");
+
+        Assert.Equal(ExitCodes.Failure, code);
+        Assert.Contains("Service:  stopped", cli.Console.StdOut);
+        Assert.Contains("drive service start", cli.Console.StdErr);
+    }
+
+    [Fact]
+    public async Task Status_json_includes_the_daemon_status()
+    {
+        using var cli = new CliHarness();
+        cli.Daemon.Status = new DaemonStatus("test-mac", null, [Mount("work")], null);
+
+        Assert.Equal(0, await cli.RunAsync("status", "--json"));
+
+        Assert.Contains("\"service\": \"running\"", cli.Console.StdOut);
+        Assert.Contains("\"signedIn\": true", cli.Console.StdOut);
+        Assert.Contains("\"name\": \"work\"", cli.Console.StdOut);
+    }
+
+    [Theory]
+    [InlineData("/abs/path/file.txt", null, "/abs/path/file.txt")]
+    [InlineData("work:/src/a.cs", "work", "src/a.cs")]
+    [InlineData("work", null, "WORKDIR/work")]
+    [InlineData("./a/b", null, "WORKDIR/a/b")]
+    [InlineData("~/code", null, "/home/u/code")]
+    [InlineData("./x:y", null, "WORKDIR/x:y")]
+    public void Daemon_paths_are_understood_in_every_spelling(string text, string? mount, string path)
+    {
+        var parsed = DaemonPath.Parse(text, "/WORKDIR", "/home/u");
+
+        Assert.Equal(mount, parsed.Mount);
+        Assert.Equal(path.Replace("WORKDIR", "/WORKDIR", StringComparison.Ordinal).Replace("//", "/", StringComparison.Ordinal), parsed.Path);
+    }
+
+    [Fact]
+    public async Task Status_passes_the_path_and_mount_to_the_daemon()
+    {
+        using var cli = new CliHarness();
+
+        await cli.RunAsync("status", "work:/src");
+
+        Assert.Equal(["status:work:src"], cli.Daemon.Calls);
+    }
+
+    [Fact]
+    public async Task Pull_asks_the_daemon_to_wait_and_prints_the_counts()
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(0, await cli.RunAsync("pull", "work:/proj/main.cs"));
+
+        Assert.Equal(["pull:work:proj/main.cs:True"], cli.Daemon.Calls);
+        Assert.Contains("3 more file(s)", cli.Console.StdOut);
+        Assert.True(cli.Daemon.Disposed);
+    }
+
+    [Fact]
+    public async Task Evict_warns_about_files_it_kept()
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(0, await cli.RunAsync("evict", "work:/proj"));
+
+        Assert.Contains("Evicted 2", cli.Console.StdOut);
+        Assert.Contains("kept 1", cli.Console.StdErr);
+    }
+
+    [Theory]
+    [InlineData("pull", "x")]
+    [InlineData("evict", "x")]
+    [InlineData("retry")]
+    [InlineData("rule", "list", "work")]
+    [InlineData("mount", "detach", "work")]
+    public async Task Commands_that_need_the_service_exit_1_with_a_clear_message_when_it_is_down(params string[] args)
+    {
+        using var cli = new CliHarness();
+        cli.DaemonDown = new DaemonNotRunningException("/x", new IOException());
+
+        Assert.Equal(ExitCodes.Failure, await cli.RunAsync(args));
+        Assert.Contains("The sync service is not running", cli.Console.StdErr);
+    }
+
+    [Fact]
+    public async Task A_daemon_refusal_shows_its_code_and_exits_1()
+    {
+        using var cli = new CliHarness();
+        cli.Daemon.FailWith = new ControlException(ControlErrors.NotAttached, "No attached mount matches 'x'.");
+
+        Assert.Equal(ExitCodes.Failure, await cli.RunAsync("pull", "x:/a"));
+        Assert.Contains("not_attached: No attached mount matches 'x'.", cli.Console.StdErr);
+    }
+
+    [Fact]
+    public async Task Retry_without_a_mount_requeues_every_attached_mount()
+    {
+        using var cli = new CliHarness();
+        var a = Mount("a");
+        var b = Mount("b");
+        cli.Daemon.Status = new DaemonStatus("t", null, [a, b], null);
+
+        Assert.Equal(0, await cli.RunAsync("retry"));
+
+        Assert.Equal(["status::", $"retry:{a.MountId}", $"retry:{b.MountId}"], cli.Daemon.Calls);
+    }
+
+    [Fact]
+    public async Task Rule_list_prints_the_rules_and_json()
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(0, await cli.RunAsync("rule", "list", "work"));
+        Assert.Contains("markers:    .git, *.sln, *.slnx, package.json", cli.Console.StdOut);
+        Assert.Contains("cold after: 30 days", cli.Console.StdOut);
+
+        Assert.Equal(0, await cli.RunAsync("rule", "list", "work", "--json"));
+        Assert.Contains("\"coldAfterDays\": 30", cli.Console.StdOut);
+    }
+
+    [Fact]
+    public async Task Rule_set_sends_only_what_was_given_and_accepts_repeats()
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(0, await cli.RunAsync("rule", "set", "work", "--marker", ".git", "--marker", "go.mod", "--cold-after", "7"));
+
+        Assert.Equal(["rules.set:work:.git|go.mod::7"], cli.Daemon.Calls);
+        Assert.Contains("markers:    .git, go.mod", cli.Console.StdOut);
+
+        cli.Daemon.Calls.Clear();
+        Assert.Equal(0, await cli.RunAsync("rule", "set", "work", "--ignore", "target"));
+        Assert.Equal(["rules.set:work::target:"], cli.Daemon.Calls);
+    }
+
+    [Theory]
+    [InlineData("rule", "set", "work")]
+    [InlineData("rule", "set", "work", "--cold-after", "-3")]
+    public async Task Rule_set_refuses_an_empty_or_nonsense_change(params string[] args)
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(ExitCodes.Usage, await cli.RunAsync(args));
+        Assert.Empty(cli.Daemon.Calls);
+    }
+
+    [Fact]
+    public async Task Service_reset_needs_confirmation_unless_yes()
+    {
+        using var cli = new CliHarness();
+        cli.Daemon.Status = new DaemonStatus("t", null, [Mount("work")], null);
+
+        Assert.Equal(ExitCodes.Usage, await cli.RunAsync("service", "reset"));
+        Assert.Empty(cli.Daemon.Calls);
+
+        Assert.Equal(0, await cli.RunAsync("service", "reset", "--yes"));
+        Assert.Contains(cli.Daemon.Calls, c => c.StartsWith("reset:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Service_reset_prompts_at_a_terminal_and_does_nothing_on_no()
+    {
+        using var cli = new CliHarness();
+        cli.Console.IsInputInteractive = true;
+        cli.Console.WithPrompts("n");
+
+        Assert.Equal(ExitCodes.Failure, await cli.RunAsync("service", "reset", "work"));
+        Assert.Empty(cli.Daemon.Calls);
+
+        cli.Console.WithPrompts("y");
+        Assert.Equal(0, await cli.RunAsync("service", "reset", "work"));
+        Assert.Equal(["reset:work"], cli.Daemon.Calls);
+    }
+
+    [Fact]
+    public async Task Mount_attach_records_the_adapter_choice_then_attaches_by_id()
+    {
+        using var cli = new CliHarness();
+        var mount = cli.Api.AddMount("work");
+
+        Assert.Equal(0, await cli.RunAsync("mount", "attach", "work", "--at", "/sync/work", "--adapter", "folder"));
+
+        Assert.Equal([$"attach:{mount.Id}:/sync/work"], cli.Daemon.Calls);
+        var choices = new AdapterChoices(Path.Combine(cli.Paths.StateDirectory, "adapters.json"));
+        Assert.Equal(AdapterKind.Folder, choices.Get(mount.Id));
+    }
+
+    [Fact]
+    public async Task Mount_attach_with_file_provider_says_it_is_not_available_and_changes_nothing()
+    {
+        using var cli = new CliHarness();
+        var mount = cli.Api.AddMount("work");
+
+        Assert.Equal(ExitCodes.Failure, await cli.RunAsync("mount", "attach", "work", "--at", "/sync/work", "--adapter", "fileprovider"));
+
+        Assert.Contains("File Provider adapter not available in this build", cli.Console.StdErr);
+        Assert.Empty(cli.Daemon.Calls);
+        Assert.Null(new AdapterChoices(Path.Combine(cli.Paths.StateDirectory, "adapters.json")).Get(mount.Id));
+    }
+
+    [Fact]
+    public async Task A_failed_attach_puts_the_previous_adapter_choice_back()
+    {
+        using var cli = new CliHarness();
+        var mount = cli.Api.AddMount("work");
+        var choices = new AdapterChoices(Path.Combine(cli.Paths.StateDirectory, "adapters.json"));
+        cli.Daemon.FailWith = new ControlException(ControlErrors.BadRequest, "already attached");
+
+        Assert.Equal(ExitCodes.Failure, await cli.RunAsync("mount", "attach", "work", "--at", "/sync/work", "--adapter", "folder"));
+
+        Assert.Null(choices.Get(mount.Id));
+    }
+
+    [Fact]
+    public async Task Mount_attach_requires_at_and_a_known_adapter()
+    {
+        using var cli = new CliHarness();
+        cli.Api.AddMount("work");
+
+        Assert.Equal(ExitCodes.Usage, await cli.RunAsync("mount", "attach", "work"));
+        Assert.Equal(ExitCodes.Usage, await cli.RunAsync("mount", "attach", "work", "--at", "/x", "--adapter", "nfs"));
+    }
+
+    [Fact]
+    public async Task Mount_detach_asks_the_daemon()
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(0, await cli.RunAsync("mount", "detach", "work"));
+        Assert.Equal(["detach:work"], cli.Daemon.Calls);
+    }
+}

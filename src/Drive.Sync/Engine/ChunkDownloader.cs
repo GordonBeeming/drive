@@ -7,7 +7,7 @@ using Microsoft.Win32.SafeHandles;
 namespace Drive.Sync.Engine;
 
 /// <summary>Supplies chunk bytes the download can take from content already on disk instead of the network.</summary>
-internal interface ILocalChunkSource
+public interface ILocalChunkSource
 {
     /// <summary>The bytes of the chunk, or null when this source does not have it.</summary>
     ValueTask<byte[]?> TryGetAsync(ContentHash hash, int size, CancellationToken cancellationToken);
@@ -74,8 +74,21 @@ internal sealed class PreviousContentChunkSource : ILocalChunkSource, IDisposabl
 /// Downloads a version's chunks in parallel into a temp file, verifying every chunk against its hash and the
 /// whole file against the version's hash before anything is handed to an adapter.
 /// </summary>
-internal sealed class ChunkDownloader(IDriveApi api, int parallelism)
+/// <param name="api">The API client chunks are fetched with.</param>
+/// <param name="parallelism">Chunks fetched at once.</param>
+public sealed class ChunkDownloader(IDriveApi api, int parallelism)
 {
+    /// <summary>
+    /// Writes the version's content to <paramref name="tempPath"/>, replacing any file there. Chunks come from
+    /// <paramref name="local"/> when it has them and from the API otherwise; each is checked against its hash, and
+    /// the finished file against the version's hash.
+    /// </summary>
+    /// <param name="mountId">The mount the chunks belong to.</param>
+    /// <param name="list">The version's chunk list.</param>
+    /// <param name="tempPath">Where to assemble the file.</param>
+    /// <param name="local">An optional source of chunks already on disk, or null.</param>
+    /// <param name="cancellationToken">Cancels the download.</param>
+    /// <exception cref="ContentVerificationException">A chunk or the whole file does not match its hash or declared size.</exception>
     public async Task DownloadAsync(
         MountId mountId,
         VersionChunkList list,

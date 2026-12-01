@@ -1,7 +1,9 @@
 using System.Text.Json.Serialization;
+using Drive.Cli.Commands;
 using Drive.Contracts.Auth;
 using Drive.Contracts.Mounts;
 using Drive.Contracts.Nodes;
+using Drive.Sync.Rules;
 
 namespace Drive.Cli.Output;
 
@@ -19,6 +21,9 @@ namespace Drive.Cli.Output;
 [JsonSerializable(typeof(MemberList))]
 [JsonSerializable(typeof(IReadOnlyList<NodeInfo>))]
 [JsonSerializable(typeof(ServiceStatusReport))]
+[JsonSerializable(typeof(StatusReport))]
+[JsonSerializable(typeof(RuleSet))]
+[JsonSerializable(typeof(PutResult))]
 internal sealed partial class CliJsonContext : JsonSerializerContext
 {
 }

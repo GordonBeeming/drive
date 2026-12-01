@@ -22,7 +22,8 @@ internal static class ServiceCommand
         service.Subcommands.Add(CreateStop(context));
         service.Subcommands.Add(CreateStatus(context));
         service.Subcommands.Add(CreateLogs(context));
-        service.Subcommands.Add(CreateRun());
+        service.Subcommands.Add(CreateReset(context));
+        service.Subcommands.Add(CreateRun(context));
         return service;
     }
 
@@ -76,13 +77,51 @@ internal static class ServiceCommand
         return logs;
     }
 
-    private static Command CreateRun()
+    private static Command CreateReset(CliContext context)
+    {
+        var mount = new Argument<string?>("mount") { Description = "Mount name or id. Every attached mount when omitted.", Arity = ArgumentArity.ZeroOrOne };
+        var yes = new Option<bool>("--yes", "-y") { Description = "Do not ask for confirmation." };
+        var reset = new Command("reset", "Drop the local sync state and rebuild it from the server. Files in your folders are kept.") { mount, yes };
+        reset.SetHandler(context, (parse, ct) => ResetAsync(context, parse.GetValue(mount), parse.GetValue(yes), ct));
+        return reset;
+    }
+
+    internal static async Task<int> ResetAsync(CliContext context, string? mount, bool yes, CancellationToken cancellationToken)
+    {
+        if (!yes)
+        {
+            if (!context.Console.IsInputInteractive)
+            {
+                throw new UsageException("Resetting needs confirmation. Pass --yes to confirm without a prompt.");
+            }
+
+            var answer = context.Console.Prompt(
+                $"This forgets the local sync state of {(mount is null ? "every attached mount" : $"'{mount}'")} and rebuilds it from the server. Files in your folders stay. Continue? [y/N] ");
+            if (!string.Equals(answer?.Trim(), "y", StringComparison.OrdinalIgnoreCase) && !string.Equals(answer?.Trim(), "yes", StringComparison.OrdinalIgnoreCase))
+            {
+                context.Console.Out.WriteLine("Nothing was reset.");
+                return ExitCodes.Failure;
+            }
+        }
+
+        await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+        var mounts = await DaemonCommands.MountNamesAsync(daemon, mount, cancellationToken).ConfigureAwait(false);
+        foreach (var name in mounts)
+        {
+            await daemon.ResetAsync(name, cancellationToken).ConfigureAwait(false);
+        }
+
+        context.Console.Out.WriteLine(mounts.Count == 0 ? "No mounts are attached." : $"Reset {string.Join(", ", mounts)}.");
+        return ExitCodes.Success;
+    }
+
+    private static Command CreateRun(CliContext context)
     {
         var run = new Command("run", "Run the sync service in the foreground until stopped. The installed service runs this.");
-        run.SetAction(async (_, cancellationToken) =>
+        run.SetHandler(context, async (_, cancellationToken) =>
         {
             var builder = Host.CreateApplicationBuilder();
-            ServiceEngine.RegisterEngine(builder.Services);
+            ServiceEngine.RegisterEngine(builder.Services, context);
             using var host = builder.Build();
             await host.RunAsync(cancellationToken);
             return ExitCodes.Success;

@@ -53,7 +53,7 @@ public sealed class FolderAdapter : IPlatformAdapter
     // A rename can arrive as a delete and a create (the platform's watcher coalesces events, and a scan only sees
     // the before and after). A delete waits this long for a create of a file with the same size and modification
     // time, which a rename keeps and a copy does not, and is reported as a move when one shows up.
-    private static readonly TimeSpan RenamePairWindow = TimeSpan.FromMilliseconds(400);
+    private static readonly TimeSpan RenamePairWindow = TimeSpan.FromSeconds(2);
 
     private readonly string _root;
     private readonly FolderIndex _index;
@@ -108,10 +108,10 @@ public sealed class FolderAdapter : IPlatformAdapter
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size,
                 InternalBufferSize = 64 * 1024,
             };
-            watcher.Created += (_, e) => OnWatcher(LocalEventKind.Created, e.FullPath);
-            watcher.Changed += (_, e) => OnWatcher(LocalEventKind.Modified, e.FullPath);
-            watcher.Deleted += (_, e) => OnWatcher(LocalEventKind.Deleted, e.FullPath);
-            watcher.Renamed += (_, e) => OnRenamed(e.OldFullPath, e.FullPath);
+            watcher.Created += (_, e) => Guard(() => OnWatcher(LocalEventKind.Created, e.FullPath), e.FullPath);
+            watcher.Changed += (_, e) => Guard(() => OnWatcher(LocalEventKind.Modified, e.FullPath), e.FullPath);
+            watcher.Deleted += (_, e) => Guard(() => OnWatcher(LocalEventKind.Deleted, e.FullPath), e.FullPath);
+            watcher.Renamed += (_, e) => Guard(() => OnRenamed(e.OldFullPath, e.FullPath), e.FullPath);
             watcher.Error += (_, e) =>
             {
                 _log.LogWarning(e.GetException(), "The file watcher dropped events; scanning the folder.");
@@ -216,6 +216,22 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
 
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Watcher callbacks run on thread-pool threads, where an exception ends the process. A failure to note one event
+    /// is logged and the periodic scan finds the change instead.
+    /// </summary>
+    private void Guard(Action handler, string fullPath)
+    {
+        try
+        {
+            handler();
+        }
+        catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException)
+        {
+            _log.LogError(ex, "Could not handle a file system event for {Path}; the next scan will pick the change up.", fullPath);
+        }
     }
 
     private void OnWatcher(LocalEventKind kind, string fullPath)
@@ -331,7 +347,7 @@ public sealed class FolderAdapter : IPlatformAdapter
         return true;
     }
 
-    private void OnRenamed(string oldFullPath, string newFullPath)
+    internal void OnRenamed(string oldFullPath, string newFullPath)
     {
         var haveOld = TryRelative(oldFullPath, out var oldRel);
         var haveNew = TryRelative(newFullPath, out var newRel);
@@ -346,10 +362,16 @@ public sealed class FolderAdapter : IPlatformAdapter
             return;
         }
 
-        _index.MoveTree(oldRel, newRel);
-        lock (_snapshotLock)
+        // Watcher events arrive after the fact, and a rename the adapter made itself can be reported after it has
+        // put a placeholder back at the old name. Moving the old name's bookkeeping then would carry that new
+        // placeholder's mark onto the moved file, so the marks only follow a rename that still stands.
+        if (!File.Exists(oldFullPath) && !Directory.Exists(oldFullPath))
         {
-            RenameInSnapshot(oldRel, newRel);
+            _index.MoveTree(oldRel, newRel);
+            lock (_snapshotLock)
+            {
+                RenameInSnapshot(oldRel, newRel);
+            }
         }
 
         _events.Writer.TryWrite(new LocalEvent(LocalEventKind.Renamed, newRel, oldRel));

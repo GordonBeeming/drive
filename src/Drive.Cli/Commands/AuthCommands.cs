@@ -73,40 +73,7 @@ internal static class AuthCommands
             "The device name",
             DriveLimits.DeviceNameMaxLength);
 
-        // A device id belongs to the deployment that issued it.
-        var knownDevice = SameApi(config.ApiUrl, apiUrl) ? config.DeviceId : null;
-
-        // Registration needs the user-scoped tokens that login returns. Holding them in memory until the
-        // device-bound pair arrives means a failed registration leaves nothing signed in.
-        var scratch = new InMemoryTokenStore();
-        using var session = new ApiSession(context.CreateApi(apiUrl, scratch), config);
-
-        TokenResponse tokens;
-        try
-        {
-            tokens = await session.Api.LoginAsync(new LoginRequest(email, password, knownDevice), cancellationToken).ConfigureAwait(false);
-        }
-        catch (DriveApiException ex) when (knownDevice is not null && ex.Code == ErrorCodes.NotFound)
-        {
-            // The remembered device is gone from the server (or belongs to another account); start afresh.
-            knownDevice = null;
-            tokens = await session.Api.LoginAsync(new LoginRequest(email, password, null), cancellationToken).ConfigureAwait(false);
-        }
-
-        var deviceId = tokens.DeviceId;
-        if (deviceId is null)
-        {
-            scratch.Save(ToStored(tokens));
-            var registered = await session.Api.RegisterDeviceAsync(
-                new RegisterDeviceRequest(DeviceId.New(), deviceName, context.PlatformName),
-                cancellationToken).ConfigureAwait(false);
-            tokens = registered.Tokens;
-            deviceId = registered.Device.Id;
-        }
-
-        context.Tokens.Save(ToStored(tokens));
-        context.Config.Save(new DriveConfig(apiUrl.GetLeftPart(UriPartial.Authority), deviceId, deviceName));
-
+        var deviceId = await LoginFlow.SignInAsync(context, apiUrl, email, password, deviceName, cancellationToken).ConfigureAwait(false);
         context.Console.Out.WriteLine($"Signed in as {email} on device '{deviceName}' ({deviceId}).");
         return ExitCodes.Success;
     }
@@ -128,7 +95,7 @@ internal static class AuthCommands
         {
             try
             {
-                using var session = new ApiSession(context.CreateApi(ApiUrl.Parse(apiUrl), context.Tokens), config);
+                using var session = new ApiSession(context.CreateApi(ApiUrl.Parse(apiUrl), context.Tokens, null), config);
                 await session.Api.LogoutAsync(new LogoutRequest(tokens.RefreshToken), cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is DriveApiException or DriveConnectionException)
@@ -166,12 +133,4 @@ internal static class AuthCommands
         context.Console.Out.WriteLine($"API:    {context.Environment(DriveEnvironment.ApiUrl) ?? session.Config.ApiUrl}");
         return ExitCodes.Success;
     }
-
-    private static StoredTokens ToStored(TokenResponse tokens) =>
-        new(tokens.AccessToken, tokens.RefreshToken, tokens.AccessTokenExpiresAt);
-
-    private static bool SameApi(string? stored, Uri current) =>
-        stored is not null
-        && Uri.TryCreate(stored, UriKind.Absolute, out var storedUri)
-        && Uri.Compare(storedUri, current, UriComponents.SchemeAndServer, UriFormat.UriEscaped, StringComparison.OrdinalIgnoreCase) == 0;
 }

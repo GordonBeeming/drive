@@ -70,6 +70,7 @@ public sealed class ServiceCommandTests
                 Config = context.Config,
                 Environment = context.Environment,
                 CreateApi = context.CreateApi,
+                ConnectDaemon = context.ConnectDaemon,
                 CreateServiceInstaller = () => unsupported,
                 MachineName = context.MachineName,
                 PlatformName = context.PlatformName,
