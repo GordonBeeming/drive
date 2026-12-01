@@ -7,6 +7,8 @@
     <PublishAot>true</PublishAot>
     <InvariantGlobalization>true</InvariantGlobalization>
     <IsAotCompatible>true</IsAotCompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -15,10 +17,15 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Drive.Client\Drive.Client.csproj" />
     <ProjectReference Include="..\Drive.Contracts\Drive.Contracts.csproj" />
     <ProjectReference Include="..\Drive.Sync\Drive.Sync.csproj" />
     <ProjectReference Include="..\Drive.Sync.Folder\Drive.Sync.Folder.csproj" />
     <ProjectReference Include="..\Drive.Sync.FileProvider\Drive.Sync.FileProvider.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Drive.Cli.Tests" />
   </ItemGroup>
 
 </Project>

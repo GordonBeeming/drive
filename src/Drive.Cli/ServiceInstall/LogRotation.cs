@@ -1,0 +1,37 @@
+namespace Drive.Cli;
+
+/// <summary>
+/// Size-based rotation for the service log. launchd holds the log open while the service runs, so
+/// rotation happens only when the service is about to be (re)started: the full file becomes
+/// <c>.1</c>, the old <c>.1</c> becomes <c>.2</c>, and so on, dropping the oldest.
+/// </summary>
+internal static class LogRotation
+{
+    public const long DefaultMaxBytes = 5 * 1024 * 1024;
+    public const int DefaultKeep = 3;
+
+    /// <summary>Rotates <paramref name="path"/> when it is at least <paramref name="maxBytes"/>. Returns whether it did.</summary>
+    public static bool RotateIfNeeded(string path, long maxBytes = DefaultMaxBytes, int keep = DefaultKeep)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(keep, 1);
+
+        var info = new FileInfo(path);
+        if (!info.Exists || info.Length < maxBytes)
+        {
+            return false;
+        }
+
+        File.Delete($"{path}.{keep}");
+        for (var generation = keep - 1; generation >= 1; generation--)
+        {
+            var from = $"{path}.{generation}";
+            if (File.Exists(from))
+            {
+                File.Move(from, $"{path}.{generation + 1}");
+            }
+        }
+
+        File.Move(path, $"{path}.1");
+        return true;
+    }
+}
