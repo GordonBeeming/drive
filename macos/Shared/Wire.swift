@@ -60,6 +60,10 @@ public struct WireRequest: Codable, Sendable {
     public var baseContentVersion: String?
     public var baseMetaVersion: String?
     public var mtime: Double?
+    /// On create: the system may be replaying a create for something the daemon already has
+    /// (domain reset, interrupted upload). When set, an existing item with the same parent and
+    /// name is returned instead of failing with `exists`.
+    public var mayExist: Bool?
     /// Names of the fields a modify changes: "contents", "name", "parent", "mtime".
     public var fields: [String]?
     /// Number of raw bytes that follow the header.

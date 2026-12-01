@@ -309,7 +309,10 @@ final class Server {
             }
             let result: Result<Node, WireError> = store.withLock { s in
                 guard s.node(parent)?.kind == .dir else { return .failure(WireError(code: .notFound, message: "no such parent")) }
-                if s.child(of: parent, named: name) != nil { return .failure(WireError(code: .exists, message: "name taken")) }
+                if let existing = s.child(of: parent, named: name) {
+                    if request.mayExist == true && existing.kind == kind { return .success(existing) }
+                    return .failure(WireError(code: .exists, message: "name taken"))
+                }
                 return .success(s.add(parent: parent, name: name, kind: kind, content: body, mtime: request.mtime))
             }
             switch result {

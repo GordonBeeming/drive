@@ -5,8 +5,8 @@ one request to the daemon (non-sandboxed, .NET), and the reply is mapped back. A
 in the daemon. The Swift types are in `macos/Shared/Wire.swift` and `macos/Shared/Framing.swift`;
 this document is what a .NET implementation follows.
 
-Status: version 1, proven so far only for the sandbox-to-socket connect (see the spike report).
-The callbacks themselves have not yet been exercised by the system.
+Status: version 1, exercised end to end by the proof against the stub daemon in
+`spikes/fileprovider` (list, fetch, create, changes and the replayed-create case; see the spike report for what was not reached).
 
 ## Transport
 
@@ -124,9 +124,13 @@ Backs `fetchContents`.
 
 ### `create`
 
-Request: `parent`, `name`, `kind`, optional `mtime`. For `kind` `file`, `payload` = size followed
+Request: `parent`, `name`, `kind`, optional `mtime`, optional `mayExist`. For `kind` `file`, `payload` = size followed
 by the content bytes (an empty file has payload 0). Reply: `item` (with the daemon's id and
 versions). Errors: `not_found` (parent), `exists`.
+`mayExist` is set when the system is replaying a create (it passes `.mayAlreadyExist` after a
+domain reset or an interrupted upload). The daemon then returns the existing item with the same
+parent, name and kind instead of `exists`, and must not overwrite its content; the system compares
+versions and follows up with a `modify` if its copy differs.
 Symlinks are not representable in version 1; the extension refuses to create one.
 Backs `createItem`.
 

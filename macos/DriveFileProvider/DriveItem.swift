@@ -21,7 +21,8 @@ final class DriveItem: NSObject, NSFileProviderItem {
 
     var itemIdentifier: NSFileProviderItemIdentifier { Self.identifier(forWire: wire.id) }
     var parentItemIdentifier: NSFileProviderItemIdentifier { Self.identifier(forWire: wire.parent) }
-    var filename: String { wire.name }
+    // File Provider aborts the extension on an empty filename, and the root has none on the wire.
+    var filename: String { wire.name.isEmpty ? "Drive" : wire.name }
 
     var contentType: UTType {
         switch wire.kind {
@@ -41,6 +42,9 @@ final class DriveItem: NSObject, NSFileProviderItem {
             return [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsDeleting]
         }
     }
+
+    // Explicit so eviction is not refused by an inherited "keep downloaded" policy.
+    var contentPolicy: NSFileProviderContentPolicy { .downloadLazily }
 
     var documentSize: NSNumber? {
         wire.kind == .file ? NSNumber(value: wire.size) : nil

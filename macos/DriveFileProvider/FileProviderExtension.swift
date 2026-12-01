@@ -116,6 +116,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             wire.parent = DriveItem.wireID(for: itemTemplate.parentItemIdentifier)
             wire.name = itemTemplate.filename
             wire.mtime = (itemTemplate.contentModificationDate ?? nil)?.timeIntervalSince1970
+            wire.mayExist = options.contains(.mayAlreadyExist)
             if itemTemplate.contentType == .folder {
                 wire.kind = .dir
             } else if itemTemplate.contentType == .symbolicLink {
