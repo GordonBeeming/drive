@@ -8,6 +8,7 @@ using Drive.Contracts.Errors;
 using Drive.Contracts.Nodes;
 using Drive.Contracts.Sync;
 using Drive.Sync.Chunking;
+using Drive.Sync.Engine;
 
 namespace Drive.Cli.Commands;
 
@@ -26,6 +27,7 @@ internal static class TransferCommands
     public static IEnumerable<Command> Create(CliContext context)
     {
         yield return CreatePut(context);
+        yield return CreateCat(context);
     }
 
     private static Command CreatePut(CliContext context)
@@ -36,6 +38,83 @@ internal static class TransferCommands
         var put = new Command("put", "Upload a file. Only the chunks the server does not already have are sent.") { local, target, json };
         put.SetHandler(context, (parse, ct) => PutAsync(context, parse.GetRequiredValue(local), parse.GetRequiredValue(target), parse.GetValue(json), ct));
         return put;
+    }
+
+    private static Command CreateCat(CliContext context)
+    {
+        var source = new Argument<string>("path") { Description = "<mount>:/path of the file to read." };
+        var output = new Option<string?>("-o", "--output") { Description = "Write to this file instead of standard output." };
+        var cat = new Command("cat", "Download a file and write it to standard output, or to a file with -o. Every chunk and the whole file are verified.") { source, output };
+        cat.SetHandler(context, (parse, ct) => CatAsync(context, parse.GetRequiredValue(source), parse.GetValue(output), ct));
+        return cat;
+    }
+
+    private const int CatParallelism = 4;
+
+    internal static async Task<int> CatAsync(CliContext context, string sourceText, string? output, CancellationToken cancellationToken)
+    {
+        var source = MountPath.Parse(sourceText, requirePath: true);
+        using var session = ApiSession.Open(context);
+        var api = session.Api;
+        var mount = await MountResolver.ResolveAsync(api, source.Mount, cancellationToken).ConfigureAwait(false);
+        var node = await new PathResolver(api).ResolveAsync(mount, source, cancellationToken).ConfigureAwait(false);
+        if (node.Kind == NodeKind.Folder)
+        {
+            throw new CommandFailedException($"{source} is a folder.");
+        }
+
+        var version = node.Version ?? throw new CommandFailedException($"{source} has no content yet.");
+        var list = await api.GetVersionChunksAsync(version.Id, cancellationToken).ConfigureAwait(false);
+
+        // Assemble next to the destination so the final move is a rename, or in a private directory for stdout.
+        var directory = output is null ? PrivateTempDirectory(context) : Path.GetDirectoryName(Path.GetFullPath(output))!;
+        Directory.CreateDirectory(directory);
+        var temp = Path.Combine(directory, $".drive-cat-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            try
+            {
+                await new ChunkDownloader(api, CatParallelism).DownloadAsync(mount.Id, list, temp, null, cancellationToken).ConfigureAwait(false);
+            }
+            catch (ContentVerificationException ex)
+            {
+                throw new CommandFailedException($"The downloaded content of {source} failed verification: {ex.Message}", ex);
+            }
+
+            if (output is not null)
+            {
+                File.Move(temp, Path.GetFullPath(output), overwrite: true);
+                context.Console.Error.WriteLine($"Wrote {Formatting.Size(list.Size)} to {output}.");
+            }
+            else
+            {
+                await using var read = new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                await using var stdout = context.Console.OpenStandardOutput();
+                await read.CopyToAsync(stdout, cancellationToken).ConfigureAwait(false);
+                await stdout.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            File.Delete(temp);
+        }
+
+        return ExitCodes.Success;
+    }
+
+    private static string PrivateTempDirectory(CliContext context)
+    {
+        var directory = Path.Combine(context.Paths.StateDirectory, "tmp");
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(directory);
+        }
+        else
+        {
+            Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        return directory;
     }
 
     internal static async Task<int> PutAsync(CliContext context, string localFile, string targetText, bool json, CancellationToken cancellationToken)
