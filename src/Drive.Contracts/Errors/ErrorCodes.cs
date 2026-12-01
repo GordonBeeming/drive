@@ -31,7 +31,7 @@ public static class ErrorCodes
     /// </summary>
     public const string NotFound = "not_found";
 
-    /// <summary>409. The caller sees the mount but its role does not allow this action.</summary>
+    /// <summary>403. The caller is a member of the mount, so it already knows the mount exists, but its role does not allow this action.</summary>
     public const string InsufficientRole = "insufficient_role";
 
     /// <summary>
@@ -89,7 +89,7 @@ public static class ErrorCatalog
         [ErrorCodes.InvalidCredentials] = (401, "The credentials are not valid."),
         [ErrorCodes.Forbidden] = (403, "This action is not allowed."),
         [ErrorCodes.NotFound] = (404, "The resource was not found."),
-        [ErrorCodes.InsufficientRole] = (409, "Your role in this mount does not allow this."),
+        [ErrorCodes.InsufficientRole] = (403, "Your role in this mount does not allow this."),
         [ErrorCodes.PendingUpload] = (409, "Another device has an upload pending for this file."),
         [ErrorCodes.LeaseNotHeld] = (409, "This device does not hold the lease."),
         [ErrorCodes.VersionConflict] = (409, "The file changed since its base version."),

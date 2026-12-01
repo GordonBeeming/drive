@@ -213,7 +213,7 @@ public sealed class LeaseTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var s = await StartAsync();
         await s.A.LeaseAsync(s.File.Id);
 
-        await s.B.Client.ExpectAsync(HttpMethod.Post, Routes.NodeUnlock(s.File.Id), 409, ErrorCodes.InsufficientRole);
+        await s.B.Client.ExpectAsync(HttpMethod.Post, Routes.NodeUnlock(s.File.Id), 403, ErrorCodes.InsufficientRole);
         await s.A.Client.NoContentAsync(HttpMethod.Post, Routes.NodeUnlock(s.File.Id));
         var head = (await s.A.ChangesAsync(s.Mount.Id, 0)).HeadSeq;
         await s.A.Client.NoContentAsync(HttpMethod.Post, Routes.NodeUnlock(s.File.Id));
@@ -224,7 +224,7 @@ public sealed class LeaseTests(ApiFactory factory) : IClassFixture<ApiFactory>
     public async Task A_reader_cannot_take_a_lease()
     {
         var s = await StartAsync(MountRole.Reader);
-        await s.B.Client.ExpectAsync(HttpMethod.Put, Routes.NodeLease(s.File.Id), 409, ErrorCodes.InsufficientRole);
+        await s.B.Client.ExpectAsync(HttpMethod.Put, Routes.NodeLease(s.File.Id), 403, ErrorCodes.InsufficientRole);
     }
 
     [Fact]

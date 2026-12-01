@@ -42,7 +42,7 @@ public static class NodeEndpoints
             throw ApiException.Invalid("The kind is not valid.");
         }
 
-        var (node, created) = await work.RunAsync(mountId.Value, async txn =>
+        var (node, created) = await work.RunAsync(mountId.Value, caller, MountRole.Writer, async txn =>
         {
             var parent = await txn.Db.Nodes
                 .SingleOrDefaultAsync(n => n.Id == request.ParentId.Value && n.MountId == txn.MountId && n.DeletedAt == null, ct)
@@ -162,7 +162,7 @@ public static class NodeEndpoints
 
         var wantedName = request.Name is null ? null : NodeNames.Validate(request.Name);
 
-        var node = await work.RunAsync(visible.MountId, async txn =>
+        var node = await work.RunAsync(visible.MountId, caller, MountRole.Writer, async txn =>
         {
             var current = await txn.Db.Nodes.AsTracking()
                 .SingleOrDefaultAsync(n => n.Id == nodeId.Value && n.MountId == txn.MountId && n.DeletedAt == null, ct)
@@ -229,7 +229,7 @@ public static class NodeEndpoints
             return TypedResults.NoContent();
         }
 
-        await work.RunAsync(visible.MountId, async txn =>
+        await work.RunAsync(visible.MountId, caller, MountRole.Writer, async txn =>
         {
             var live = await txn.Db.Nodes
                 .AnyAsync(n => n.Id == nodeId.Value && n.MountId == txn.MountId && n.DeletedAt == null, ct)

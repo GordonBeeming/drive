@@ -54,7 +54,7 @@ caller cannot see is `404`, never `403`. Clients send `Drive-Client-Version`; th
 client_too_old` below its minimum.
 
 Limits (`DriveLimits`): pages of 500, chunks 256 KB minimum, 1 MB average, 4 MB maximum, requests at most
-8 MB, at most 100,000 chunks per version, at most 1,000 nodes per batch lease, long-poll 25 seconds. A breach
+8 MB, at most 50,000 chunks per version (about 50 GB a file at the average chunk size), at most 1,000 nodes per batch lease, long-poll 25 seconds. A breach
 is `400 limit_exceeded`.
 
 ## Leases

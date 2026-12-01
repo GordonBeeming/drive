@@ -485,7 +485,7 @@ public sealed class BatchTests(ApiFactory factory) : IClassFixture<ApiFactory>
         foreach (var (method, path, body, content) in requests)
         {
             await stranger.Client.ExpectAsync(method, path, 404, ErrorCodes.NotFound, body, content());
-            await reader.Client.ExpectAsync(method, path, 409, ErrorCodes.InsufficientRole, body, content());
+            await reader.Client.ExpectAsync(method, path, 403, ErrorCodes.InsufficientRole, body, content());
         }
 
         Assert.Equal(headBefore, (await owner.ChangesAsync(mount.Id, 0)).HeadSeq);

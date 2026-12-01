@@ -47,6 +47,8 @@ public sealed class DriveDbContext(DbContextOptions<DriveDbContext> options)
 
     public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
 
+    public DbSet<PendingBlobDelete> PendingBlobDeletes => Set<PendingBlobDelete>();
+
     protected override void OnModelCreating(ModelBuilder b)
     {
         base.OnModelCreating(b);
@@ -184,6 +186,12 @@ public sealed class DriveDbContext(DbContextOptions<DriveDbContext> options)
             e.Property(c => c.Name).HasMaxLength(Contracts.DriveLimits.NodeNameMaxLength);
             e.Property(c => c.VersionSha256).HasMaxLength(64).IsFixedLength().IsUnicode(false);
             e.HasOne<Mount>().WithMany().HasForeignKey(c => c.MountId).OnDelete(DeleteBehavior.Restrict);
+        });
+
+        b.Entity<PendingBlobDelete>(e =>
+        {
+            e.HasKey(p => p.Id);
+            e.Property(p => p.Sha256).HasMaxLength(64).IsFixedLength().IsUnicode(false);
         });
 
         b.Entity<RefreshToken>(e =>

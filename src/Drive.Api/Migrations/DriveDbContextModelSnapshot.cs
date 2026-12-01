@@ -16,7 +16,7 @@ partial class DriveDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261201135440_Initial";
+    public override string LastMigrationId => "20261201180949_PendingBlobDeletes";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -463,6 +463,32 @@ partial class DriveDbContextModelSnapshot : ModelSnapshot
                     .HasFilter("[DeletedAt] IS NULL");
 
                 b.ToTable("Nodes");
+            });
+
+        modelBuilder.Entity("Drive.Api.Data.PendingBlobDelete", b =>
+            {
+                var id = b.Property<long>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("bigint");
+
+                SqlServerPropertyBuilderExtensions.UseIdentityColumn(id);
+
+                b.Property<Guid>("MountId")
+                    .HasColumnType("uniqueidentifier");
+
+                b.Property<DateTimeOffset>("QueuedAt")
+                    .HasColumnType("datetimeoffset");
+
+                b.Property<string>("Sha256")
+                    .IsRequired()
+                    .HasMaxLength(64)
+                    .IsUnicode(false)
+                    .HasColumnType("char(64)")
+                    .IsFixedLength();
+
+                b.HasKey("Id");
+
+                b.ToTable("PendingBlobDeletes");
             });
 
         modelBuilder.Entity("Drive.Api.Data.RefreshToken", b =>

@@ -134,7 +134,7 @@ public sealed class ContractsTests
         Assert.Equal(1024 * 1024, DriveLimits.ChunkAverageBytes);
         Assert.Equal(4 * 1024 * 1024, DriveLimits.ChunkMaxBytes);
         Assert.Equal(8 * 1024 * 1024, DriveLimits.RequestMaxBytes);
-        Assert.Equal(100_000, DriveLimits.ChunkListMax);
+        Assert.Equal(50_000, DriveLimits.ChunkListMax);
         Assert.Equal(1_000, DriveLimits.LeaseBatchMax);
         Assert.Equal(25, DriveLimits.LongPollSeconds);
     }

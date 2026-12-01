@@ -81,44 +81,66 @@ public sealed class TokenService(
     /// <summary>
     /// Rotates a refresh token. Presenting one that was already rotated means two parties hold it, so
     /// the whole family is revoked and the caller has to sign in again.
+    /// <para>
+    /// Rotation and revocation of one family run under the same lock and in one transaction, and the
+    /// presented token is read again once the lock is held. A logout or a replay revocation that got there
+    /// first has already marked every row of the family revoked, including this one, so a refresh that was
+    /// waiting can no longer mint a live successor.
+    /// </para>
     /// </summary>
     public async Task<TokenResponse> RefreshAsync(string presented, CancellationToken ct)
     {
-        var now = clock.GetUtcNow();
         var hash = Hash(presented);
-        var token = await db.RefreshTokens.AsNoTracking().SingleOrDefaultAsync(t => t.TokenHash == hash, ct).ConfigureAwait(false)
+        var peek = await db.RefreshTokens.AsNoTracking()
+            .Where(t => t.TokenHash == hash)
+            .Select(t => new { t.Id, t.FamilyId })
+            .SingleOrDefaultAsync(ct)
+            .ConfigureAwait(false)
             ?? throw Unauthorized();
 
-        if (token.RevokedAt is not null || token.ExpiresAt <= now)
+        var issued = await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
-            throw Unauthorized();
-        }
+            db.ChangeTracker.Clear();
+            await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await SqlLocks.AcquireForTransactionAsync(db, FamilyLock(peek.FamilyId), ct).ConfigureAwait(false);
 
-        // The claim is one conditional update, so of two racing refreshes with the same token only one wins.
-        var claimed = await db.RefreshTokens
-            .Where(t => t.Id == token.Id && t.UsedAt == null && t.RevokedAt == null)
-            .ExecuteUpdateAsync(s => s.SetProperty(t => t.UsedAt, now), ct)
-            .ConfigureAwait(false);
+            var now = clock.GetUtcNow();
+            var token = await db.RefreshTokens.AsNoTracking().SingleOrDefaultAsync(t => t.Id == peek.Id, ct).ConfigureAwait(false);
+            if (token is null || token.RevokedAt is not null || token.ExpiresAt <= now)
+            {
+                return null;
+            }
 
-        if (token.UsedAt is not null || claimed == 0)
-        {
-            await RevokeFamilyAsync(token.FamilyId, now, ct).ConfigureAwait(false);
-            throw Unauthorized();
-        }
+            if (token.UsedAt is not null)
+            {
+                await RevokeFamilyAsync(token.FamilyId, now, ct).ConfigureAwait(false);
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return null;
+            }
 
-        var user = await users.FindByIdAsync(token.UserId.ToString("D")).ConfigureAwait(false);
-        if (user is null || await users.IsLockedOutAsync(user).ConfigureAwait(false))
-        {
-            await RevokeFamilyAsync(token.FamilyId, now, ct).ConfigureAwait(false);
-            throw Unauthorized();
-        }
+            var user = await users.FindByIdAsync(token.UserId.ToString("D")).ConfigureAwait(false);
+            if (user is null || await users.IsLockedOutAsync(user).ConfigureAwait(false))
+            {
+                await RevokeFamilyAsync(token.FamilyId, now, ct).ConfigureAwait(false);
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return null;
+            }
 
-        if (token.DeviceId is { } deviceId)
-        {
-            await TouchDeviceAsync(deviceId, now, ct).ConfigureAwait(false);
-        }
+            await db.RefreshTokens
+                .Where(t => t.Id == token.Id)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.UsedAt, now), ct)
+                .ConfigureAwait(false);
+            if (token.DeviceId is { } deviceId)
+            {
+                await TouchDeviceAsync(deviceId, now, ct).ConfigureAwait(false);
+            }
 
-        return await IssueAsync(user, token.DeviceId, token.FamilyId, ct).ConfigureAwait(false);
+            var response = await IssueAsync(user, token.DeviceId, token.FamilyId, ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return response;
+        }).ConfigureAwait(false);
+
+        return issued ?? throw Unauthorized();
     }
 
     /// <summary>Revokes the family of a refresh token. An unknown or already revoked token is not an error.</summary>
@@ -130,12 +152,21 @@ public sealed class TokenService(
             .Select(t => (Guid?)t.FamilyId)
             .SingleOrDefaultAsync(ct)
             .ConfigureAwait(false);
-
-        if (familyId is { } family)
+        if (familyId is not { } family)
         {
-            await RevokeFamilyAsync(family, clock.GetUtcNow(), ct).ConfigureAwait(false);
+            return;
         }
+
+        await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await SqlLocks.AcquireForTransactionAsync(db, FamilyLock(family), ct).ConfigureAwait(false);
+            await RevokeFamilyAsync(family, clock.GetUtcNow(), ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }).ConfigureAwait(false);
     }
+
+    private static string FamilyLock(Guid familyId) => $"refresh-family:{familyId:N}";
 
     public Task TouchDeviceAsync(Guid deviceId, DateTimeOffset now, CancellationToken ct) =>
         db.Devices.Where(d => d.Id == deviceId).ExecuteUpdateAsync(s => s.SetProperty(d => d.LastSeenAt, now), ct);

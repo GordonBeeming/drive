@@ -1,4 +1,6 @@
 using Drive.Api.Infrastructure;
+using Drive.Contracts.Errors;
+using Drive.Contracts.Mounts;
 using Drive.Contracts.Nodes;
 using Drive.Contracts.Sync;
 using Microsoft.EntityFrameworkCore;
@@ -51,7 +53,17 @@ public sealed class MountTxn(DriveDbContext db, Guid mountId, DateTimeOffset now
 /// </summary>
 public sealed class MountWork(DriveDbContext db, TimeProvider clock, ChangeSignal signal)
 {
-    public async Task<T> RunAsync<T>(Guid mountId, Func<MountTxn, Task<T>> work, CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs <paramref name="work"/> under the mount's lock. The caller's membership and role are read again
+    /// once the lock is held: the check made before queueing says nothing about a caller who was removed or
+    /// demoted while this request waited, and the same check re-runs if the execution strategy retries.
+    /// </summary>
+    public async Task<T> RunAsync<T>(
+        Guid mountId,
+        Caller caller,
+        MountRole minimum,
+        Func<MountTxn, Task<T>> work,
+        CancellationToken cancellationToken)
     {
         var strategy = db.Database.CreateExecutionStrategy();
 
@@ -70,22 +82,28 @@ public sealed class MountWork(DriveDbContext db, TimeProvider clock, ChangeSigna
                 throw ApiException.NotFound();
             }
 
+            var role = await db.MountMembers
+                .Where(m => m.MountId == mountId && m.UserId == caller.UserId)
+                .Select(m => (MountRole?)m.Role)
+                .SingleOrDefaultAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (role is not { } granted)
+            {
+                throw ApiException.NotFound();
+            }
+
+            if (granted < minimum)
+            {
+                throw new ApiException(ErrorCodes.InsufficientRole, "Your role in this mount does not allow this.");
+            }
+
             var txn = new MountTxn(db, mountId, clock.GetUtcNow(), heads[0]);
             var value = await work(txn).ConfigureAwait(false);
 
             var count = txn.Pending.Count;
             if (count > 0)
             {
-                var seq = txn.Head;
-                foreach (var spec in txn.Pending)
-                {
-                    seq++;
-                    db.Changes.Add(ToRow(mountId, seq, txn.Now, spec));
-                }
-
-                await db.Database
-                    .ExecuteSqlAsync($"UPDATE Mounts SET HeadSeq = {seq} WHERE Id = {mountId}", cancellationToken)
-                    .ConfigureAwait(false);
+                await ChangeWriter.AppendAsync(db, mountId, txn.Head, txn.Now, txn.Pending, cancellationToken).ConfigureAwait(false);
             }
 
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
@@ -99,6 +117,33 @@ public sealed class MountWork(DriveDbContext db, TimeProvider clock, ChangeSigna
         }
 
         return result.value;
+    }
+}
+
+/// <summary>
+/// Turns queued changes into feed rows with the next sequence numbers. The caller must already hold the mount
+/// row's update lock, which is what makes the numbers gapless; see <see cref="MountWork"/>.
+/// </summary>
+public static class ChangeWriter
+{
+    public static async Task AppendAsync(
+        DriveDbContext db,
+        Guid mountId,
+        long head,
+        DateTimeOffset at,
+        IReadOnlyList<ChangeSpec> specs,
+        CancellationToken ct)
+    {
+        var seq = head;
+        foreach (var spec in specs)
+        {
+            seq++;
+            db.Changes.Add(ToRow(mountId, seq, at, spec));
+        }
+
+        await db.Database
+            .ExecuteSqlAsync($"UPDATE Mounts SET HeadSeq = {seq} WHERE Id = {mountId}", ct)
+            .ConfigureAwait(false);
     }
 
     private static ChangeRow ToRow(Guid mountId, long seq, DateTimeOffset at, ChangeSpec spec) => new()

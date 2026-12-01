@@ -286,3 +286,19 @@ public sealed class RefreshToken
 
     public DateTimeOffset? RevokedAt { get; set; }
 }
+
+/// <summary>
+/// A blob whose chunk row has been deleted and which still has to go. It is written in the transaction that
+/// deletes the row, so a failure between the two steps cannot lose track of the blob; the sweep drains the table
+/// and a drained row is deleted only after its blob is.
+/// </summary>
+public sealed class PendingBlobDelete
+{
+    public long Id { get; set; }
+
+    public Guid MountId { get; set; }
+
+    public string Sha256 { get; set; } = string.Empty;
+
+    public DateTimeOffset QueuedAt { get; set; }
+}
