@@ -8,23 +8,24 @@ Three workflows do the work: `ci.yml` on every pull request and push to main, `r
 2. Tag and push: `git tag v1.2.3 && git push origin v1.2.3`. Versions are `MAJOR.MINOR.PATCH` with no suffix, because the cask version is the tag.
    Alternatively run the Release workflow from `main` with the version as input; it creates the tag on that commit.
 3. `release.yml` then runs these jobs:
-   - `images` builds and pushes `ghcr.io/<owner>/drive-api` and `ghcr.io/<owner>/drive-migrator`, each tagged `1.2.3` and `latest`, with a signed provenance attestation.
+   - `version` binds the version to the commit: the tag `v1.2.3` must not exist or must already point at this commit, and a dispatched release creates the tag before anything is published. Tags are never moved, so a version can't be released from two different commits.
+   - `images` builds and pushes `ghcr.io/<owner>/drive-api` and `ghcr.io/<owner>/drive-migrator`, each tagged `1.2.3` and `latest`, with a signed provenance attestation. If the `1.2.3` tag already exists (a re-run for the same commit), the existing image is reused instead of pushed again. `latest` only points at the newest build for people who want to try it; nothing in the deploy path reads it.
    - `cli` publishes the Native AOT `drive` binary for osx-arm64 and osx-x64.
    - `macos` joins the two into one universal binary, builds `Drive.app`, embeds the binary, signs, notarizes, staples, wraps it in a DMG, notarizes the DMG, and verifies it.
-   - `release` creates the GitHub release with `Drive-1.2.3.dmg` and `SHA256SUMS`.
+   - `release` creates the GitHub release with `Drive-1.2.3.dmg` and `SHA256SUMS`. If the release already exists it only accepts a DMG with identical bytes; assets are never replaced.
    - `cask` checks that the published DMG matches the notarized one, renders `packaging/drive.rb.in` and pushes `Casks/drive.rb` to the tap.
 4. Deploy to Azure separately (below). Releasing never touches Azure.
 
-If a job fails part way, fix the cause and re-run the failed jobs. Release creation and the tap push are safe to repeat: an existing release gets its assets replaced, and an unchanged cask pushes nothing.
+If a job fails part way, fix the cause and re-run the failed jobs. The tap push is safe to repeat (an unchanged cask pushes nothing). Rebuilding a version whose release already exists fails at the `release` job, because a notarized rebuild never has identical bytes; cut a new version instead.
 
 ## Deploy
 
 Run the Deploy workflow, pick the environment and give a released version. Leave `set_secrets` off for a routine deploy: no secret parameters are sent and Key Vault is untouched. Tick it to write or rotate the Key Vault secrets: the five secrets above that have a value are passed to Bicep (each becomes the parameter named in camelCase, for example `JWT_SIGNING_KEY_CURRENT` to `jwtSigningKeyCurrent`), the others are left alone, and the run fails if none is set. The what-if summary lists only the change type and resource id of each resource, never parameter values. The job:
 
-1. Checks the version's two images exist on ghcr.io.
+1. Resolves the version tag of each image to a digest once, verifies the digest's provenance attestation was signed by `release.yml` of this repository, and writes both digests to the job summary. Everything after this step uses digests (`name@sha256:...`), never tags.
 2. Logs in to Azure with OIDC. The federated credential's subject is `repo:<owner>/drive:environment:<environment>`.
-3. Runs `az deployment sub what-if` and writes the changes to the job summary, then `az deployment sub create`. Bicep is given the image tags that are already running, so it never rolls the API.
-4. Runs `scripts/deploy-migrate-and-roll.sh`: points the `migrate` job at the new migrator image, starts it, and polls the execution until it ends or `MIGRATE_TIMEOUT_SECONDS` (900) passes. On failure it prints the job's logs from Log Analytics and exits non-zero without touching the API. On success it updates the API container app and waits for the new revision to be provisioned, running and healthy.
+3. Runs `az deployment sub what-if` and writes the changes to the job summary, then `az deployment sub create`. Bicep is given the digests that are already running, so it never rolls the API. The migrator digest it keeps is the sweep job's, because the rollout script only moves the sweep job after a successful migration.
+4. Runs `scripts/deploy-migrate-and-roll.sh`: points the `migrate` job at the new migrator image, starts it, and polls the execution until it ends or `MIGRATE_TIMEOUT_SECONDS` (900) passes. On failure it prints the job's logs from Log Analytics and exits non-zero without touching the API. On success it moves the nightly `sweep` job to the same image, then updates the API container app and waits for the new revision to be provisioned, running and healthy.
 5. Calls `https://<API_PUBLIC_HOSTNAME>/health` through the public hostname, retrying for about a minute.
 
 A timeout leaves the execution running. Check it in the portal before deploying again, because two executions at once is exactly what the concurrency group is there to avoid.
@@ -58,9 +59,9 @@ One environment per deploy target (`dev`, `uat`, `prod`; the name you pick is wh
 | `API_PUBLIC_HOSTNAME` | variable | Cloudflare route hostname for the smoke check, no scheme (created by hand, not by Bicep) |
 | `BICEP_PARAMETERS_FILE` | variable | Repo path to a JSON parameters file with the non-secret parameters: `environmentName`, `sqlAdminObjectId`, `sqlAdminLogin`, `cloudflaredImageDigest` |
 
-The resource group, API app, migrate job and Log Analytics workspace id are read from the deployment outputs (`resourceGroupName`, `apiAppName`, `migrateJobName`, `logAnalyticsWorkspaceCustomerId`), so none is configured here.
+The resource group, API app, migrate job and Log Analytics workspace id are read from the deployment outputs (`resourceGroupName`, `apiAppName`, `migrateJobName`, `sweepJobName`, `logAnalyticsWorkspaceCustomerId`), so none is configured here.
 
-`main.bicep` must also accept `imageOwner`, `apiImageTag` and `migratorImageTag`, which the workflow supplies. The secure parameters are written to a private temporary file, never the command line, and the file is deleted after the deployment.
+`main.bicep` must also accept `imageOwner`, `apiImageDigest` and `migratorImageDigest`, which the workflow supplies. The secure parameters are written to a private temporary file, never the command line, and the file is deleted after the deployment.
 
 CI uses no secrets and runs safely on fork pull requests.
 
