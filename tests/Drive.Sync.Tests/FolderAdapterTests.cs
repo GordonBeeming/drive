@@ -270,6 +270,37 @@ public sealed class FolderAdapterTests : IDisposable
     }
 
     [Fact]
+    public async Task A_placeholder_carries_its_stamp_from_the_moment_it_appears()
+    {
+        var stop = false;
+        var sawUnstamped = false;
+        var watcher = Task.Run(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                foreach (var file in Directory.GetFiles(_root, "p*.txt"))
+                {
+                    // A moved file keeps its modification time, so a placeholder seen at its creation time is one that
+                    // could be moved without its identity.
+                    if (Math.Abs((DateTime.UtcNow - new FileInfo(file).LastWriteTimeUtc).TotalMinutes) < 5)
+                    {
+                        sawUnstamped = true;
+                    }
+                }
+            }
+        });
+
+        for (var i = 0; i < 300; i++)
+        {
+            await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec($"p{i}.txt", NodeKind.File, 1, 1), default);
+        }
+
+        Volatile.Write(ref stop, true);
+        await watcher;
+        Assert.False(sawUnstamped, "a placeholder was visible before it was stamped");
+    }
+
+    [Fact]
     public async Task Every_placeholder_gets_its_own_stamp()
     {
         for (var i = 0; i < 300; i++)

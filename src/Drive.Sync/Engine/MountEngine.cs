@@ -34,6 +34,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private readonly HashSet<NodeId> _busy = [];
     private readonly ConcurrentDictionary<NodeId, byte> _revokedWhileBusy = new();
     private readonly ConcurrentDictionary<NodeId, SemaphoreSlim> _hydrationGates = new();
+    private readonly ConcurrentDictionary<ContentHash, Task> _sending = new();
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ChunkDownloader _downloader;
 

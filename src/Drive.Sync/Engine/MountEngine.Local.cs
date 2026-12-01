@@ -437,18 +437,22 @@ internal sealed partial class MountEngine
             return;
         }
 
-        var row = FindByPath(oldPath);
-        if (row is null)
-        {
-            await ReconcilePathAsync(newPath, ct).ConfigureAwait(false);
-            return;
-        }
-
         if ((await _adapter.GetStateAsync(oldPath, ct).ConfigureAwait(false)).Exists)
         {
             // The report is stale: something is at the old name again (the engine's own placeholder, usually), so
             // nothing was moved from the node's point of view. Look at each path as it is now.
             await ReconcilePathAsync(oldPath, ct).ConfigureAwait(false);
+            await ReconcilePathAsync(newPath, ct).ConfigureAwait(false);
+            return;
+        }
+
+        // The file really is gone from the old name. Let the adapter carry its marks to the new one now, so what it
+        // reports about the new path no longer says "moved" once the node has followed.
+        await _adapter.MoveAsync(oldPath, newPath, ct).ConfigureAwait(false);
+
+        var row = FindByPath(oldPath);
+        if (row is null)
+        {
             await ReconcilePathAsync(newPath, ct).ConfigureAwait(false);
             return;
         }

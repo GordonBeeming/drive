@@ -171,7 +171,18 @@ internal sealed partial class MountEngine
         WithTreeLockAsync(async () =>
         {
             var cursor = Cursor;
-            foreach (var change in page.Changes.OrderBy(c => c.Seq))
+            var ordered = page.Changes.OrderBy(c => c.Seq).ToList();
+
+            // Sequences have no gaps, so a page that does not pick up where the cursor left off, or skips inside
+            // itself, is missing changes. Applying it would lose them for good; listing the tree again recovers.
+            if (ordered.Count > 0 && (ordered[0].Seq != cursor + 1
+                || ordered.Zip(ordered.Skip(1), (a, b) => b.Seq != a.Seq + 1).Any(gap => gap)))
+            {
+                throw new FeedGapException(
+                    $"The change feed jumped from {cursor} to {ordered[0].Seq}, or skipped inside a page; listing the tree again.");
+            }
+
+            foreach (var change in ordered)
             {
                 if (change.Seq <= cursor)
                 {
@@ -434,9 +445,11 @@ internal sealed partial class MountEngine
                 return;
             }
 
+            // A placeholder still there gets the new size and version. The adapter never creates one here, so a move or
+            // delete that lands after the look above is not undone either.
             try
             {
-                await _adapter.MaterializePlaceholderAsync(
+                await _adapter.UpdatePlaceholderAsync(
                     new PlaceholderSpec(path, NodeKind.File, version.Size, version.Number, row.NodeId), ct).ConfigureAwait(false);
             }
             catch (ConcurrentEditException)

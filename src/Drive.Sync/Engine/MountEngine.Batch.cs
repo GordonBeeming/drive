@@ -28,6 +28,15 @@ internal sealed partial class MountEngine
 
     private const int ChunksMissingRounds = 2;
 
+    // Every request body is capped at 8 MiB. Items are sized generously (JSON escaping can turn a character of a name
+    // into six bytes) and a batch stops growing well short of the cap; if the server still says it is too large the
+    // batch is halved.
+    private const long RequestBudgetBytes = 6L * 1024 * 1024;
+
+    private static long EstimateBytes(string name, int chunks) => 400 + (6L * name.Length) + (130L * chunks);
+
+    private static bool IsTooLarge(DriveApiException ex) => ex.Code == ErrorCodes.LimitExceeded || ex.Status == 413;
+
     private sealed class UploadItem(TransferRow transfer, NodeRow node, string path, FileChunks chunks, LocalState snapshot, UploadPlan plan)
     {
         public TransferRow Transfer { get; } = transfer;
@@ -44,6 +53,9 @@ internal sealed partial class MountEngine
 
         /// <summary>Whether this device held the file's lease: it had synced content for it before the edit.</summary>
         public bool HeldLease { get; init; }
+
+        /// <summary>The journal says this edit's lease was taken from another device, so it goes to conflict recovery.</summary>
+        public bool LeaseLost => Plan.LeaseLost;
     }
 
     /// <summary>The transfers of one batch that have reached a final answer, so a batch-wide failure can settle the rest.</summary>
@@ -120,6 +132,13 @@ internal sealed partial class MountEngine
         var folderTransfers = transfers.Where(t => t.Kind == TransferKind.CreateFolder).ToList();
         var items = await PrepareUploadsAsync(transfers.Where(t => t.Kind == TransferKind.Upload).ToList(), state, ct).ConfigureAwait(false);
 
+        foreach (var lost in items.Where(i => i.LeaseLost).ToList())
+        {
+            // A restart found the journal entry written before the conflict copy was made: finish that first.
+            await GiveUpLostLeaseAsync(lost, state, ct).ConfigureAwait(false);
+            items.Remove(lost);
+        }
+
         items = await CreateFoldersAsync(folderTransfers, items, state, ct).ConfigureAwait(false);
 
         foreach (var group in GroupForUpload(items))
@@ -145,6 +164,7 @@ internal sealed partial class MountEngine
 
     private void FinishFailed(BatchState state, TransferRow transfer, string reason)
     {
+        _log.LogError("Upload of node {Node} failed for good: {Reason}.", transfer.NodeId, reason);
         Store.Fail(transfer, reason);
         RestoreIdleState(transfer);
         state.Mark(transfer);
@@ -297,14 +317,12 @@ internal sealed partial class MountEngine
                 .Select(x => x.Row ?? throw new InvalidOperationException())
                 .ToList();
             needed.Clear();
-            foreach (var slice in ordered.Chunk(DriveLimits.BatchNodesMax))
+            foreach (var slice in SliceByBytes(ordered))
             {
-                var request = new BatchCreateNodesRequest(
-                    slice.Select(n => new CreateNodeRequest(n.NodeId, n.ParentId ?? RootId, n.Name, n.Kind)).ToList());
-                var response = await Api.CreateNodesAsync(MountId, request, ct).ConfigureAwait(false);
+                var results = await CreateNodesSplitAsync(slice, ct).ConfigureAwait(false);
                 for (var i = 0; i < slice.Length; i++)
                 {
-                    var result = response.Items[i];
+                    var result = results[i];
                     if (result.ErrorCode is null)
                     {
                         Store.SetRemoteCreated(MountId, slice[i].NodeId);
@@ -370,6 +388,53 @@ internal sealed partial class MountEngine
         return usable;
     }
 
+    private static IEnumerable<NodeRow[]> SliceByBytes(IReadOnlyList<NodeRow> nodes)
+    {
+        var slice = new List<NodeRow>();
+        var bytes = 0L;
+        foreach (var node in nodes)
+        {
+            var size = EstimateBytes(node.Name, 0);
+            if (slice.Count > 0 && (slice.Count >= DriveLimits.BatchNodesMax || bytes + size > RequestBudgetBytes))
+            {
+                yield return [.. slice];
+                slice.Clear();
+                bytes = 0;
+            }
+
+            slice.Add(node);
+            bytes += size;
+        }
+
+        if (slice.Count > 0)
+        {
+            yield return [.. slice];
+        }
+    }
+
+    /// <summary>Creates the nodes in one call, or in halves when the server says the request is too large.</summary>
+    private async Task<List<BatchCreateNodeItem>> CreateNodesSplitAsync(NodeRow[] slice, CancellationToken ct)
+    {
+        try
+        {
+            var request = new BatchCreateNodesRequest(
+                slice.Select(n => new CreateNodeRequest(n.NodeId, n.ParentId ?? RootId, n.Name, n.Kind)).ToList());
+            return [.. (await Api.CreateNodesAsync(MountId, request, ct).ConfigureAwait(false)).Items];
+        }
+        catch (DriveApiException ex) when (IsTooLarge(ex))
+        {
+            if (slice.Length == 1)
+            {
+                return [new BatchCreateNodeItem(slice[0].NodeId, null, ErrorCodes.LimitExceeded)];
+            }
+
+            var half = slice.Length / 2;
+            var left = await CreateNodesSplitAsync(slice[..half], ct).ConfigureAwait(false);
+            left.AddRange(await CreateNodesSplitAsync(slice[half..], ct).ConfigureAwait(false));
+            return left;
+        }
+    }
+
     // ---- declare, send, commit ----
 
     private static IEnumerable<List<UploadItem>> GroupForUpload(IReadOnlyList<UploadItem> items)
@@ -377,29 +442,35 @@ internal sealed partial class MountEngine
         var group = new List<UploadItem>();
         var refs = 0;
         var bytes = 0L;
+        var body = 0L;
         foreach (var item in items)
         {
             var big = item.Chunks.Size >= LargeFileBytes;
+            var itemBody = EstimateBytes(item.Node.Name, item.Plan.Chunks.Count);
             var wouldOverflow = group.Count >= DriveLimits.BatchIntentsMax
                 || refs + item.Plan.Chunks.Count > DriveLimits.BatchChunkRefsMax
-                || bytes + item.Chunks.Size > BatchContentBytes;
+                || bytes + item.Chunks.Size > BatchContentBytes
+                || body + itemBody > RequestBudgetBytes;
             if (group.Count > 0 && (big || wouldOverflow))
             {
                 yield return group;
                 group = [];
                 refs = 0;
                 bytes = 0;
+                body = 0;
             }
 
             group.Add(item);
             refs += item.Plan.Chunks.Count;
             bytes += item.Chunks.Size;
+            body += itemBody;
             if (big)
             {
                 yield return group;
                 group = [];
                 refs = 0;
                 bytes = 0;
+                body = 0;
             }
         }
 
@@ -420,7 +491,25 @@ internal sealed partial class MountEngine
                 i.Plan.Hash,
                 i.Plan.Size,
                 i.Plan.Chunks)).ToList());
-        var response = await Api.DeclareIntentsAsync(MountId, request, ct).ConfigureAwait(false);
+        BatchDeclareIntentsResponse response;
+        try
+        {
+            response = await Api.DeclareIntentsAsync(MountId, request, ct).ConfigureAwait(false);
+        }
+        catch (DriveApiException ex) when (IsTooLarge(ex))
+        {
+            if (group.Count == 1)
+            {
+                FinishFailed(state, group[0].Transfer, ex.Code);
+                return;
+            }
+
+            // Too much for one request: the same files go in two, each judged on its own as before.
+            var half = group.Count / 2;
+            await UploadGroupAsync(group.GetRange(0, half), state, ct).ConfigureAwait(false);
+            await UploadGroupAsync(group.GetRange(half, group.Count - half), state, ct).ConfigureAwait(false);
+            return;
+        }
 
         var accepted = new List<UploadItem>();
         for (var i = 0; i < group.Count; i++)
@@ -463,6 +552,10 @@ internal sealed partial class MountEngine
 
     private async Task GiveUpLostLeaseAsync(UploadItem item, BatchState state, CancellationToken ct)
     {
+        // Written down before anything is done about it, so a restart finishes the conflict copy instead of declaring
+        // again, which would no longer say the lease had been taken.
+        item.Plan = item.Plan with { LeaseLost = true };
+        SavePlan(item.Transfer.Id, item.Plan);
         try
         {
             await Api.AbortUploadAsync(item.Plan.SessionId, ct).ConfigureAwait(false);
@@ -529,7 +622,8 @@ internal sealed partial class MountEngine
                 FinishRetry(state, transfer, _ctx.NowMs, false, code);
                 break;
 
-            case ErrorCodes.LimitExceeded or ErrorCodes.InvalidRequest:
+            case ErrorCodes.LimitExceeded or ErrorCodes.InvalidRequest or ErrorCodes.InsufficientRole or ErrorCodes.Forbidden:
+                // Nothing a retry changes: the request is refused for what it is, or the role no longer allows writing.
                 FinishFailed(state, transfer, code);
                 break;
 
@@ -563,81 +657,143 @@ internal sealed partial class MountEngine
         }
 
         var writer = new ChunkPackWriter();
-        foreach (var item in items)
+        var claimed = new List<(ContentHash Hash, TaskCompletionSource Done)>();
+        var waits = new List<Task>();
+
+        // A chunk another batch is already sending is not sent twice; this batch waits for that pack to finish
+        // before it commits, and a pack that failed only means the commit asks for the chunk again.
+        async Task FlushClaimedAsync()
         {
-            if (needed.Count == 0)
-            {
-                break;
-            }
-
-            var wanted = item.Chunks.Chunks.Where(c => needed.Contains(c.Hash)).ToList();
-            if (wanted.Count == 0)
-            {
-                continue;
-            }
-
             try
             {
-                await using var stream = await _adapter.OpenReadAsync(item.Path, ct).ConfigureAwait(false);
-                var position = 0L;
-                foreach (var span in wanted)
+                if (writer.Count > 0)
                 {
-                    if (!needed.Contains(span.Hash))
-                    {
-                        continue;
-                    }
-
-                    var bytes = new byte[span.Length];
-                    if (stream.CanSeek)
-                    {
-                        stream.Seek(span.Offset, SeekOrigin.Begin);
-                    }
-                    else
-                    {
-                        await SkipAsync(stream, span.Offset - position, ct).ConfigureAwait(false);
-                    }
-
-                    await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
-                    position = span.Offset + span.Length;
-                    if (ContentHash.Compute(bytes) != span.Hash)
-                    {
-                        throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
-                    }
-
-                    if (!writer.TryAdd(span.Hash, bytes))
-                    {
-                        await FlushPackAsync(writer, ct).ConfigureAwait(false);
-                        writer = new ChunkPackWriter();
-                        if (!writer.TryAdd(span.Hash, bytes))
-                        {
-                            throw new InvalidOperationException("A chunk does not fit an empty pack.");
-                        }
-                    }
-
-                    needed.Remove(span.Hash);
+                    await FlushPackAsync(writer, ct).ConfigureAwait(false);
                 }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            finally
             {
-                throw;
-            }
-            catch (RescheduleException reschedule)
-            {
-                unreadable.Add(item);
-                FinishRetry(state, item.Transfer, reschedule.NotBeforeMs, false, null);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                unreadable.Add(item);
-                FinishException(state, item.Transfer, ex);
+                foreach (var (hash, done) in claimed)
+                {
+                    _sending.TryRemove(hash, out _);
+                    done.TrySetResult();
+                }
+
+                claimed.Clear();
+                writer = new ChunkPackWriter();
             }
         }
 
-        if (writer.Count > 0)
+        try
         {
-            await FlushPackAsync(writer, ct).ConfigureAwait(false);
+            foreach (var item in items)
+            {
+                if (needed.Count == 0)
+                {
+                    break;
+                }
+
+                var wanted = item.Chunks.Chunks.Where(c => needed.Contains(c.Hash)).ToList();
+                if (wanted.Count == 0)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    await using var stream = await _adapter.OpenReadAsync(item.Path, ct).ConfigureAwait(false);
+                    var position = 0L;
+                    foreach (var span in wanted)
+                    {
+                        if (!needed.Contains(span.Hash))
+                        {
+                            continue;
+                        }
+
+                        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        if (!_sending.TryAdd(span.Hash, done.Task))
+                        {
+                            if (_sending.TryGetValue(span.Hash, out var other))
+                            {
+                                waits.Add(other);
+                            }
+
+                            needed.Remove(span.Hash);
+                            continue;
+                        }
+
+                        var added = false;
+                        try
+                        {
+                            var bytes = new byte[span.Length];
+                            if (stream.CanSeek)
+                            {
+                                stream.Seek(span.Offset, SeekOrigin.Begin);
+                            }
+                            else
+                            {
+                                await SkipAsync(stream, span.Offset - position, ct).ConfigureAwait(false);
+                            }
+
+                            await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+                            position = span.Offset + span.Length;
+                            if (ContentHash.Compute(bytes) != span.Hash)
+                            {
+                                throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
+                            }
+
+                            if (writer.Count > 0 && writer.EncodedLength + ChunkPack.EncodedSize(bytes.Length) > DriveLimits.RequestMaxBytes)
+                            {
+                                await FlushClaimedAsync().ConfigureAwait(false);
+                            }
+
+                            if (!writer.TryAdd(span.Hash, bytes))
+                            {
+                                throw new InvalidOperationException("A chunk does not fit an empty pack.");
+                            }
+
+                            claimed.Add((span.Hash, done));
+                            added = true;
+                            needed.Remove(span.Hash);
+                        }
+                        finally
+                        {
+                            if (!added)
+                            {
+                                _sending.TryRemove(span.Hash, out _);
+                                done.TrySetResult();
+                            }
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (RescheduleException reschedule)
+                {
+                    unreadable.Add(item);
+                    FinishRetry(state, item.Transfer, reschedule.NotBeforeMs, false, null);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    unreadable.Add(item);
+                    FinishException(state, item.Transfer, ex);
+                }
+            }
+
+            await FlushClaimedAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            foreach (var (hash, done) in claimed)
+            {
+                _sending.TryRemove(hash, out _);
+                done.TrySetResult();
+            }
         }
 
+        await Task.WhenAll(waits).ConfigureAwait(false);
         return unreadable;
     }
 
@@ -699,6 +855,10 @@ internal sealed partial class MountEngine
             case ErrorCodes.VersionConflict:
                 await ResolveUploadConflictAsync(item.Node.NodeId, ct).ConfigureAwait(false);
                 FinishDone(state, transfer);
+                break;
+
+            case ErrorCodes.InsufficientRole or ErrorCodes.Forbidden:
+                FinishFailed(state, transfer, code);
                 break;
 
             case ErrorCodes.LeaseNotHeld or ErrorCodes.UploadExpired or ErrorCodes.NotFound:

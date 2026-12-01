@@ -214,8 +214,7 @@ public sealed class BatchUploadTests
             device.Write($"c/f{i}.bin", data);
         }
 
-        await TestDevice.EventuallyAsync(() => Volatile.Read(ref reached) > 0, "the batch to reach its commit");
-        Assert.Equal(total, server.ChunkBytesReceived);
+        await TestDevice.EventuallyAsync(() => Volatile.Read(ref reached) > 0, "a batch to reach its commit");
         await device.StopDaemonAsync();
         server.Hook = null;
         await device.StartDaemonAsync();
