@@ -583,48 +583,80 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
         await _refreshGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var current = _tokens.Load();
-            if (current is null)
-            {
-                return false;
-            }
-
-            if (!string.Equals(current.AccessToken, staleAccessToken, StringComparison.Ordinal))
-            {
-                return true;
-            }
-
+            // The in-process gate stops this process's own calls refreshing twice; the store's lock stops the
+            // other process, which shares the same session, from refreshing at the same moment.
+            IAsyncDisposable crossProcess;
             try
             {
-                var fresh = await JsonAsync(
-                    HttpMethod.Post,
-                    Routes.Refresh,
-                    Body(new RefreshRequest(current.RefreshToken), DriveJsonContext.Default.RefreshRequest),
-                    DriveJsonContext.Default.TokenResponse,
-                    Calls.Once(RequestTimeout),
-                    authenticated: false,
-                    cancellationToken).ConfigureAwait(false);
-
-                _tokens.Save(new StoredTokens(fresh.AccessToken, fresh.RefreshToken, fresh.AccessTokenExpiresAt));
-                return true;
+                crossProcess = await _tokens.LockRefreshAsync(_options.RefreshLockTimeout, cancellationToken).ConfigureAwait(false);
             }
-            catch (DriveApiException ex) when (ex.Code == ErrorCodes.Unauthorized)
+            catch (TimeoutException)
             {
-                // Another process sharing this store (the CLI and the daemon) may have rotated the
-                // refresh token first. If so its tokens are good; only a store that did not change is a dead session.
-                var latest = _tokens.Load();
-                if (latest is not null && !string.Equals(latest.AccessToken, staleAccessToken, StringComparison.Ordinal))
+                // The holder may have finished just now; its tokens are as good as a refresh of our own.
+                var landed = _tokens.Load();
+                if (landed is not null && !string.Equals(landed.AccessToken, staleAccessToken, StringComparison.Ordinal))
                 {
                     return true;
                 }
 
-                ReportSession(SessionState.Expired, ex.Problem.Detail ?? ex.Problem.Title);
-                throw;
+                throw new DriveConnectionException("Another drive process is refreshing the session and did not finish in time. Try again.")
+                {
+                    IsTimeout = true,
+                };
+            }
+
+            await using (crossProcess.ConfigureAwait(false))
+            {
+                return await RefreshLockedAsync(staleAccessToken, cancellationToken).ConfigureAwait(false);
             }
         }
         finally
         {
             _refreshGate.Release();
+        }
+    }
+
+    private async Task<bool> RefreshLockedAsync(string staleAccessToken, CancellationToken cancellationToken)
+    {
+        // Read after taking the locks: if the other process refreshed while this one waited, use its tokens.
+        var current = _tokens.Load();
+        if (current is null)
+        {
+            return false;
+        }
+
+        if (!string.Equals(current.AccessToken, staleAccessToken, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        try
+        {
+            var fresh = await JsonAsync(
+                HttpMethod.Post,
+                Routes.Refresh,
+                Body(new RefreshRequest(current.RefreshToken), DriveJsonContext.Default.RefreshRequest),
+                DriveJsonContext.Default.TokenResponse,
+                Calls.Once(RequestTimeout),
+                authenticated: false,
+                cancellationToken).ConfigureAwait(false);
+
+            _tokens.Save(new StoredTokens(fresh.AccessToken, fresh.RefreshToken, fresh.AccessTokenExpiresAt));
+            return true;
+        }
+        catch (DriveApiException ex) when (ex.Code == ErrorCodes.Unauthorized)
+        {
+            // A store with no cross-process lock can still lose a race: the other process refreshed first and
+            // this one presented the spent token. If the store now holds different tokens, they are the
+            // winner's and the session is fine; only an unchanged store means it is really over.
+            var latest = _tokens.Load();
+            if (latest is not null && !string.Equals(latest.AccessToken, staleAccessToken, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            ReportSession(SessionState.Expired, ex.Problem.Detail ?? ex.Problem.Title);
+            throw;
         }
     }
 

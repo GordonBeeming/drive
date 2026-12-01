@@ -94,7 +94,7 @@ public sealed class TokenStoreTests
     public void Keychain_store_round_trips_and_cleans_up_after_itself()
     {
         var service = $"dev.drivesync.test.{Guid.NewGuid():N}";
-        var store = new KeychainTokenStore(service);
+        var store = new KeychainTokenStore(service, Path.Combine(Path.GetTempPath(), service + ".lock"));
         try
         {
             Assert.Null(store.Load());

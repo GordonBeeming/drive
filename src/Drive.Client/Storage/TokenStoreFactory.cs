@@ -14,7 +14,7 @@ public static class TokenStoreFactory
     {
         ArgumentNullException.ThrowIfNull(paths);
         return paths.Platform == HostPlatform.MacOs && !paths.StateDirectoryOverridden
-            ? new KeychainTokenStore(KeychainService)
+            ? new KeychainTokenStore(KeychainService, Path.Combine(paths.StateDirectory, "refresh.lock"))
             : new FileTokenStore(paths.TokenFile);
     }
 }

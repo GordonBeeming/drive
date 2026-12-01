@@ -177,6 +177,28 @@ public sealed class DriveApiClientTests
         Assert.Equal("Another device is uploading.", ex.Problem.Detail);
     }
 
+    [Theory]
+    [InlineData(409)]
+    [InlineData(403)]
+    public async Task An_insufficient_role_is_identified_by_its_code_not_its_status(int status)
+    {
+        var handler = new StubHttpHandler((_, _, _) => Task.FromResult(new HttpResponseMessage((HttpStatusCode)status)
+        {
+            Content = System.Net.Http.Json.JsonContent.Create(
+                ApiProblem.For(ErrorCodes.InsufficientRole, "Not allowed.") with { Status = status },
+                DriveJsonContext.Default.ApiProblem,
+                new System.Net.Http.Headers.MediaTypeHeaderValue(DriveMediaTypes.ProblemJson)),
+        }));
+        var (client, _) = Create(handler);
+
+        var ex = await Assert.ThrowsAsync<DriveApiException>(
+            () => client.ShareMountAsync(MountId.New(), new ShareMountRequest("a@b.c", MountRole.Reader), CancellationToken.None));
+
+        Assert.Equal(ErrorCodes.InsufficientRole, ex.Code);
+        Assert.Equal(status, ex.Status);
+        Assert.Equal(1, handler.Count);
+    }
+
     [Fact]
     public async Task A_non_problem_error_page_becomes_a_synthesised_problem()
     {
