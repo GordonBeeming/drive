@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Verifies a release DMG the way a user's Mac will treat it: mounted, copied out, quarantined, assessed.
+# usage: macos-verify.sh <Drive.dmg>
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+  echo "usage: $0 <Drive.dmg>" >&2
+  exit 64
+fi
+dmg="$1"
+
+work="$(mktemp -d)"
+mount_point="$work/mount"
+mkdir -p "$mount_point"
+cleanup() {
+  hdiutil detach "$mount_point" -force > /dev/null 2>&1 || true
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+
+codesign --verify --strict --verbose=2 "$dmg"
+xcrun stapler validate "$dmg"
+spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+
+hdiutil attach "$dmg" -nobrowse -noautoopen -mountpoint "$mount_point" > /dev/null
+ditto "$mount_point/Drive.app" "$work/Drive.app"
+app="$work/Drive.app"
+
+# Quarantine is what makes Gatekeeper evaluate the app as a download.
+xattr -r -w com.apple.quarantine "0081;$(printf '%x' "$(date +%s)");;$(uuidgen)" "$app"
+
+codesign --verify --deep --strict --verbose=2 "$app"
+xcrun stapler validate "$app"
+spctl --assess --type execute --verbose=2 "$app"
+
+cli="$app/Contents/Helpers/drive"
+archs="$(lipo -archs "$cli")"
+for want in arm64 x86_64; do
+  [[ " $archs " == *" $want "* ]] || { echo "verify: $cli is missing $want (has: $archs)" >&2; exit 1; }
+done
+codesign -dv "$cli" 2>&1 | grep -q 'flags=.*runtime' || { echo "verify: $cli lacks the hardened runtime flag" >&2; exit 1; }
+codesign -dv "$app/Contents/PlugIns/"*.appex 2>&1 | grep -q 'flags=.*runtime' || { echo "verify: extension lacks the hardened runtime flag" >&2; exit 1; }
+
+echo "verify: $dmg ok ($archs)"

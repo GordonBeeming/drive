@@ -1,0 +1,110 @@
+# Releasing drive
+
+Three workflows do the work: `ci.yml` on every pull request and push to main, `release.yml` when a version tag is pushed, and `deploy.yml` when you start it by hand.
+
+## Cut a release
+
+1. Make sure `main` is green.
+2. Tag and push: `git tag v1.2.3 && git push origin v1.2.3`. Versions are `MAJOR.MINOR.PATCH` with no suffix, because the cask version is the tag.
+   Alternatively run the Release workflow from `main` with the version as input; it creates the tag on that commit.
+3. `release.yml` then runs these jobs:
+   - `images` builds and pushes `ghcr.io/<owner>/drive-api` and `ghcr.io/<owner>/drive-migrator`, each tagged `1.2.3` and `latest`, with a signed provenance attestation.
+   - `cli` publishes the Native AOT `drive` binary for osx-arm64 and osx-x64.
+   - `macos` joins the two into one universal binary, builds `Drive.app`, embeds the binary, signs, notarizes, staples, wraps it in a DMG, notarizes the DMG, and verifies it.
+   - `release` creates the GitHub release with `Drive-1.2.3.dmg` and `SHA256SUMS`.
+   - `cask` checks that the published DMG matches the notarized one, renders `packaging/drive.rb.in` and pushes `Casks/drive.rb` to the tap.
+4. Deploy to Azure separately (below). Releasing never touches Azure.
+
+If a job fails part way, fix the cause and re-run the failed jobs. Release creation and the tap push are safe to repeat: an existing release gets its assets replaced, and an unchanged cask pushes nothing.
+
+## Deploy
+
+Run the Deploy workflow, pick the environment and give a released version. The job:
+
+1. Checks the version's two images exist on ghcr.io.
+2. Logs in to Azure with OIDC. The federated credential's subject is `repo:<owner>/drive:environment:<environment>`.
+3. Runs `az deployment sub what-if` and writes the changes to the job summary, then `az deployment sub create`. Bicep is given the image tags that are already running, so it never rolls the API.
+4. Runs `scripts/deploy-migrate-and-roll.sh`: points the `migrate` job at the new migrator image, starts it, and polls the execution until it ends or `MIGRATE_TIMEOUT_SECONDS` (900) passes. On failure it prints the job's logs from Log Analytics and exits non-zero without touching the API. On success it updates the API container app and waits for the new revision to be provisioned, running and healthy.
+5. Calls `https://<API_PUBLIC_HOSTNAME>/health` through the public hostname, retrying for about a minute.
+
+A timeout leaves the execution running. Check it in the portal before deploying again, because two executions at once is exactly what the concurrency group is there to avoid.
+
+## Secrets and variables
+
+Names only. Values live in the password manager and are set by hand.
+
+Repository environment `release` (signing and tap jobs run in it, so a protection rule there gates every release):
+
+| Secret | What it is |
+| --- | --- |
+| `DEVELOPER_ID_CERTIFICATE` | Base64 of the Developer ID Application certificate and key exported as `.p12` |
+| `DEVELOPER_ID_PASSWORD` | Password set on that `.p12` |
+| `APPLE_ID` | Apple ID used for notarization |
+| `APPLE_TEAM_ID` | 10 character team id; also written into `macos/Local.xcconfig` for the build |
+| `APPLE_APP_PASSWORD` | App-specific password for that Apple ID |
+| `HOMEBREW_TAP_DEPLOY_KEY` | Private half of the tap deploy key, see below |
+
+| Variable | What it is |
+| --- | --- |
+| `CASK_MIN_MACOS` | Optional. Minimum macOS as a Homebrew symbol name, default `sonoma` |
+
+One environment per deploy target (`dev`, `uat`, `prod`; the name you pick is what the OIDC subject carries):
+
+| Name | Kind | What it is |
+| --- | --- | --- |
+| `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | secret | The app registration and subscription the federated credential belongs to |
+| `AZURE_LOCATION` | variable | Region for the subscription-scope deployment |
+| `AZURE_RESOURCE_GROUP` | variable | Resource group holding the container apps |
+| `API_APP_NAME` | variable | API container app name |
+| `MIGRATE_JOB_NAME` | variable | Container Apps job that runs the migrator |
+| `LOG_ANALYTICS_WORKSPACE_ID` | variable | Workspace customer id (a GUID), used to fetch failed migration logs |
+| `API_PUBLIC_HOSTNAME` | variable | Public hostname for the smoke check, no scheme |
+| `BICEP_PARAMETERS_FILE` | variable | Optional repo path to a JSON parameters file merged with the image parameters |
+
+`main.bicep` must accept `imageOwner`, `apiImageTag` and `migratorImageTag`.
+
+CI uses no secrets and runs safely on fork pull requests.
+
+## The tap deploy key
+
+The cask is pushed to `GordonBeeming/homebrew-tap` with a key that can write to that one repository and nothing else.
+
+1. Generate a key pair for this repository only: `ssh-keygen -t ed25519 -N "" -C "drive release" -f drive-tap-deploy-key`.
+2. Store the private file in the password manager, and paste its whole contents into the `HOMEBREW_TAP_DEPLOY_KEY` secret of the `release` environment.
+3. In the tap repository's Settings, Deploy keys, add `drive-tap-deploy-key.pub` with "Allow write access" ticked.
+4. Delete both local files.
+
+`scripts/publish-cask.sh` writes the key to a temporary file, connects with `StrictHostKeyChecking=yes` against `packaging/github-known-hosts` (GitHub's published host keys), and removes the file when it exits. If GitHub rotates its keys, update that file from <https://api.github.com/meta>.
+
+## Decisions
+
+- **Universal binary.** One `drive` built for both architectures with `lipo`, so there is one app, one DMG, one notarization and one cask with no architecture branches. The cost is a larger download. The Xcode build also targets both architectures.
+- **CLI location.** `Drive.app/Contents/Helpers/drive`. `Contents/MacOS` is for the bundle's main executable; Helpers is where extra executables belong. The script signs it first with its own identifier, then the extension, then the app, so the app's seal covers it. The cask links it onto the PATH with `binary`.
+- **DMG.** It matches the other casks in the tap and gives non-Homebrew installs a drag target. The app is notarized and stapled before it goes in the DMG, and the DMG is notarized and stapled too.
+- **Unsigned Xcode build, signed afterwards.** `xcodebuild` runs with signing off so the app is signed once, after the CLI is in. Entitlements come from each target's `CODE_SIGN_ENTITLEMENTS`; set `APP_ENTITLEMENTS` or `EXTENSION_ENTITLEMENTS` to override.
+- **Provenance.** Images carry a GitHub build provenance attestation (`gh attestation verify oci://ghcr.io/<owner>/drive-api:1.2.3 --owner <owner>`). Buildx's own provenance is off so the tags stay plain single-platform manifests.
+
+## Verify an installed build
+
+```sh
+app=/Applications/Drive.app
+codesign --verify --deep --strict --verbose=2 "$app"
+spctl --assess --type execute --verbose=2 "$app"
+xcrun stapler validate "$app"
+codesign -dv --verbose=4 "$app" 2>&1 | grep -E 'Authority|TeamIdentifier|flags'
+lipo -archs "$app/Contents/Helpers/drive"      # arm64 x86_64
+"$(command -v drive)" --version                # resolves into the app bundle
+readlink "$(command -v drive)"
+```
+
+`spctl` should say `accepted` with `source=Notarized Developer ID`. The `flags` line should include `runtime`.
+
+To check the download itself: `shasum -a 256 -c SHA256SUMS` next to the DMG, and compare with the `sha256` in the tap's `Casks/drive.rb`.
+
+## Test the scripts locally
+
+`scripts/tests/run.sh` runs the deploy script against a fake `az` (success, failed migration, timeout, unhealthy revision), renders the cask and checks it with `ruby -c`, `brew style` and `brew audit` (skipped without Homebrew), and pushes to a local bare repository standing in for the tap. `actionlint` and `shellcheck -x scripts/*.sh scripts/tests/*` cover the rest, and CI runs all three.
+
+## Only provable once the repository is on GitHub
+
+The signing, notarization, stapling, DMG and Gatekeeper steps need a macOS runner and the Apple secrets. The image push, attestation, GitHub release, tap push over SSH and the OIDC login need GitHub. Cut the first release as a throwaway version such as 0.0.1 and delete its release and the tap commit afterwards, and check the entitlement paths and the Xcode scheme name (`Drive`) against `macos/project.yml`.
