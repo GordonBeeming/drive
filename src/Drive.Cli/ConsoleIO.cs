@@ -11,6 +11,9 @@ internal interface IConsoleIO
     /// <summary>Errors and prompts, kept off <see cref="Out"/> so redirecting output never swallows a prompt.</summary>
     TextWriter Error { get; }
 
+    /// <summary>Raw standard output, for commands that write file bytes.</summary>
+    Stream OpenStandardOutput();
+
     /// <summary>True when a person is typing at a terminal rather than input being piped in.</summary>
     bool IsInputInteractive { get; }
 
@@ -29,6 +32,8 @@ internal sealed class SystemConsoleIO : IConsoleIO
     public TextWriter Out => Console.Out;
 
     public TextWriter Error => Console.Error;
+
+    public Stream OpenStandardOutput() => Console.OpenStandardOutput();
 
     public bool IsInputInteractive => !Console.IsInputRedirected;
 

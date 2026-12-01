@@ -166,4 +166,76 @@ public sealed class PutTests
 
         Assert.Equal(ContentHash.Compute(bytes), chunks.Hash);
     }
+
+    [Fact]
+    public async Task Cat_round_trips_a_file_to_stdout_byte_for_byte()
+    {
+        using var cli = new CliHarness();
+        using var dir = new TempDirectory();
+        cli.Api.AddMount("work");
+        var file = await WriteFileAsync(dir, "a.bin", 5_000_000, seed: 7);
+        await cli.RunAsync("put", file, "work:/a.bin");
+
+        Assert.Equal(0, await cli.RunAsync("cat", "work:/a.bin"));
+
+        Assert.Equal(await File.ReadAllBytesAsync(file), cli.Console.RawOut.ToArray());
+        Assert.Empty(Directory.GetFiles(Path.Combine(cli.Paths.StateDirectory, "tmp")));
+    }
+
+    [Fact]
+    public async Task Cat_with_output_writes_the_file_and_replaces_an_existing_one()
+    {
+        using var cli = new CliHarness();
+        using var dir = new TempDirectory();
+        cli.Api.AddMount("work");
+        var file = await WriteFileAsync(dir, "a.bin", 700_000, seed: 3);
+        await cli.RunAsync("put", file, "work:/a.bin");
+        var target = dir.Combine("out", "copy.bin");
+        Directory.CreateDirectory(dir.Combine("out"));
+        await File.WriteAllTextAsync(target, "old");
+
+        Assert.Equal(0, await cli.RunAsync("cat", "work:/a.bin", "-o", target));
+
+        Assert.Equal(await File.ReadAllBytesAsync(file), await File.ReadAllBytesAsync(target));
+        Assert.Single(Directory.GetFiles(dir.Combine("out")));
+        Assert.Empty(cli.Console.RawOut.ToArray());
+    }
+
+    [Fact]
+    public async Task Cat_rejects_a_corrupted_chunk_and_leaves_no_output_or_temp_file()
+    {
+        using var cli = new CliHarness();
+        using var dir = new TempDirectory();
+        cli.Api.AddMount("work");
+        var file = await WriteFileAsync(dir, "a.bin", 300_000);
+        await cli.RunAsync("put", file, "work:/a.bin");
+        cli.Api.CorruptChunk = (_, bytes) =>
+        {
+            var bad = bytes.ToArray();
+            bad[0] ^= 0xFF;
+            return bad;
+        };
+        var target = dir.Combine("copy.bin");
+
+        var code = await cli.RunAsync("cat", "work:/a.bin", "-o", target);
+
+        Assert.Equal(ExitCodes.Failure, code);
+        Assert.Contains("failed verification", cli.Console.StdErr);
+        Assert.False(File.Exists(target));
+        Assert.DoesNotContain(Directory.GetFiles(dir.Root), f => Path.GetFileName(f).StartsWith(".drive-cat-", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Cat_refuses_a_folder_a_missing_path_and_a_file_without_content()
+    {
+        using var cli = new CliHarness();
+        var mount = cli.Api.AddMount("work");
+        cli.Api.AddFolder(mount, cli.Api.Root(mount), "docs");
+        await cli.Api.CreateNodeAsync(mount.Id, new Drive.Contracts.Nodes.CreateNodeRequest(NodeId.New(), mount.RootNodeId, "empty-new", Drive.Contracts.Nodes.NodeKind.File), CancellationToken.None);
+
+        Assert.Equal(ExitCodes.Failure, await cli.RunAsync("cat", "work:/docs"));
+        Assert.Equal(ExitCodes.Failure, await cli.RunAsync("cat", "work:/nope"));
+        Assert.Equal(ExitCodes.Failure, await cli.RunAsync("cat", "work:/empty-new"));
+        Assert.Empty(cli.Console.RawOut.ToArray());
+    }
 }

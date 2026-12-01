@@ -209,6 +209,13 @@ public sealed class FakeDriveApi : IDriveApi, IDisposable
 
     public bool FailCommit { get; set; }
 
+    public Dictionary<ContentHash, byte[]> ChunkData { get; } = [];
+
+    public Dictionary<VersionId, VersionChunkList> VersionChunks { get; } = [];
+
+    /// <summary>Changes the bytes a download returns for a chunk, to simulate corruption.</summary>
+    public Func<ContentHash, byte[], byte[]>? CorruptChunk { get; set; }
+
     public List<NodeId> HeldLeases { get; } = [];
 
     private readonly Dictionary<UploadSessionId, (NodeId Node, DeclareIntentRequest Request)> _sessions = [];
@@ -246,6 +253,7 @@ public sealed class FakeDriveApi : IDriveApi, IDisposable
             {
                 stored.Add(entry.Hash);
                 UploadedPayloadSizes[entry.Hash] = entry.Payload.Length;
+                ChunkData[entry.Hash] = entry.Payload.ToArray();
             }
 
             count++;
@@ -267,6 +275,7 @@ public sealed class FakeDriveApi : IDriveApi, IDisposable
         var number = (Nodes[node].Version?.Number ?? 0) + 1;
         var version = new VersionInfo(VersionId.New(), node, number, request.Hash, request.Size, DeviceId.New(), Samples.Now);
         Nodes[node] = Nodes[node] with { Version = version };
+        VersionChunks[version.Id] = new VersionChunkList(version.Id, node, Nodes[node].MountId, request.Hash, request.Size, request.Chunks);
         return Task.FromResult(new CommitUploadResponse(Nodes[node], version));
     }
 
@@ -291,7 +300,16 @@ public sealed class FakeDriveApi : IDriveApi, IDisposable
 
     public Task<UploadStatus> GetUploadAsync(UploadSessionId uploadSessionId, CancellationToken cancellationToken) => throw new NotSupportedException();
 
-    public Task<VersionChunkList> GetVersionChunksAsync(VersionId versionId, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<VersionChunkList> GetVersionChunksAsync(VersionId versionId, CancellationToken cancellationToken)
+    {
+        Record(nameof(GetVersionChunksAsync));
+        return Task.FromResult(VersionChunks[versionId]);
+    }
 
-    public Task<Stream> OpenChunkAsync(MountId mountId, ContentHash hash, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<Stream> OpenChunkAsync(MountId mountId, ContentHash hash, CancellationToken cancellationToken)
+    {
+        Record(nameof(OpenChunkAsync));
+        var data = ChunkData[hash];
+        return Task.FromResult<Stream>(new MemoryStream(CorruptChunk?.Invoke(hash, data) ?? data));
+    }
 }

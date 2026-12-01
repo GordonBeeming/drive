@@ -231,4 +231,35 @@ public sealed class DaemonHostTests : IDisposable
 
         await harness.WaitForAsync(() => host.Mode == "signed-out");
     }
+
+    [Fact]
+    public async Task A_signed_out_service_never_sends_a_request_with_its_placeholder_device()
+    {
+        using var harness = NewHarness(signedIn: false);
+        var requests = new StubHttpHandler((_, _, _) => throw new InvalidOperationException("The signed-out service made an HTTP request."));
+        Drive.Client.DriveApiClient? client = null;
+        harness.UseRealClient(requests, created => client = created);
+        await using var host = harness.Start();
+        await harness.WaitForAsync(() => host.Mode == "signed-out");
+
+        Assert.NotNull(client);
+        var ex = await Assert.ThrowsAsync<Drive.Contracts.Errors.DriveApiException>(() => client.WhoAmIAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<Drive.Contracts.Errors.DriveApiException>(() => client.ListMountsAsync(CancellationToken.None));
+
+        Assert.Equal(Drive.Contracts.Errors.ErrorCodes.Unauthorized, ex.Code);
+        Assert.Equal(0, requests.Count);
+    }
+
+    [Fact]
+    public async Task The_signed_out_client_is_given_a_store_that_cannot_hold_credentials_from_elsewhere()
+    {
+        using var harness = NewHarness(signedIn: false);
+        ITokenStore? given = null;
+        harness.OnCreateApi = (_, store) => given = store;
+        await using var host = harness.Start();
+        await harness.WaitForAsync(() => host.Mode == "signed-out");
+
+        Assert.IsType<InMemoryTokenStore>(given);
+        Assert.NotSame(harness.Tokens, given);
+    }
 }

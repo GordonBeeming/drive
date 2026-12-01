@@ -35,6 +35,18 @@ internal sealed class CliHarnessForHost : IDisposable
 
     public FakeDriveApi Api { get; } = new();
 
+    public Action<Uri, ITokenStore>? OnCreateApi { get; set; }
+
+    private StubHttpHandler? _realHandler;
+    private Action<Drive.Client.DriveApiClient>? _onRealClient;
+
+    /// <summary>Makes the host build real <see cref="Drive.Client.DriveApiClient"/>s over a handler, so a test can count the requests they make.</summary>
+    public void UseRealClient(StubHttpHandler handler, Action<Drive.Client.DriveApiClient> created)
+    {
+        _realHandler = handler;
+        _onRealClient = created;
+    }
+
     public DeviceId DeviceId { get; } = DeviceId.New();
 
     public void SignIn()
@@ -54,8 +66,17 @@ internal sealed class CliHarnessForHost : IDisposable
             Tokens = Tokens,
             Config = Config,
             Environment = _ => null,
-            CreateApi = (_, _, observer) =>
+            CreateApi = (address, store, observer) =>
             {
+                OnCreateApi?.Invoke(address, store);
+                if (_realHandler is not null)
+                {
+                    var http = new HttpClient(_realHandler) { BaseAddress = address };
+                    var real = new Drive.Client.DriveApiClient(http, store, new Drive.Client.DriveClientOptions { SessionObserver = observer });
+                    _onRealClient?.Invoke(real);
+                    return real;
+                }
+
                 observer?.Invoke(Tokens.Load() is null ? Drive.Client.SessionState.SignedOut : Drive.Client.SessionState.Active, null);
                 return Api;
             },
