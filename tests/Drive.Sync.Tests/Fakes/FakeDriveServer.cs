@@ -1,0 +1,954 @@
+using System.Security.Cryptography;
+using Drive.Contracts;
+using Drive.Contracts.Auth;
+using Drive.Contracts.Client;
+using Drive.Contracts.Errors;
+using Drive.Contracts.Mounts;
+using Drive.Contracts.Nodes;
+using Drive.Contracts.Sync;
+using Drive.Sync.Chunking;
+
+namespace Drive.Sync.Tests.Fakes;
+
+/// <summary>
+/// An in-memory stand-in for the API that enforces the rules the engine depends on: one lease holder per file,
+/// intents that block other devices, version numbers checked on intent and commit, a missing-chunk answer per
+/// intent, a numbered change feed with a prunable start, and the request size limits. It counts the bytes it receives
+/// so tests can assert how much a change cost.
+/// </summary>
+public sealed class FakeDriveServer
+{
+    private readonly object _gate = new();
+    private readonly Dictionary<MountId, FakeMount> _mounts = [];
+
+    /// <summary>Called at the start of every API call with the call's name; may delay or fail it.</summary>
+    public Func<DeviceId, string, CancellationToken, Task>? Hook { get; set; }
+
+    /// <summary>When set, every call fails as if the network were down.</summary>
+    public bool Offline { get; set; }
+
+    /// <summary>How long an empty change feed request is held open.</summary>
+    public int LongPollMilliseconds { get; set; } = 100;
+
+    /// <summary>When set, chunk downloads return bytes flipped in one place.</summary>
+    public bool CorruptChunkDownloads { get; set; }
+
+    /// <summary>When set, the next commit succeeds on the server but the response never reaches the client.</summary>
+    public bool LoseNextCommitResponse { get; set; }
+
+    internal bool TakeLoseCommitResponse()
+    {
+        lock (_gate)
+        {
+            var lose = LoseNextCommitResponse;
+            LoseNextCommitResponse = false;
+            return lose;
+        }
+    }
+
+    public long ChunkBytesReceived { get; private set; }
+
+    public int ChunkUploadRequests { get; private set; }
+
+    public int LargestChunkRequestBytes { get; private set; }
+
+    public int ChunkFetches { get; private set; }
+
+    public int IntentsDeclared { get; private set; }
+
+    public int Commits { get; private set; }
+
+    public int BatchLeaseCalls { get; private set; }
+
+    public int LargestBatchLease { get; private set; }
+
+    public MountInfo CreateMount(string name)
+    {
+        lock (_gate)
+        {
+            var mount = new FakeMount(MountId.New(), name);
+            _mounts[mount.Id] = mount;
+            return mount.Info();
+        }
+    }
+
+    public IReadOnlyList<MountInfo> AllMounts()
+    {
+        lock (_gate)
+        {
+            return _mounts.Values.Select(m => m.Info()).ToList();
+        }
+    }
+
+    public FakeDriveApi CreateClient(DeviceId device) => new(this, device);
+
+    internal T WithMount<T>(MountId id, Func<FakeMount, T> work)
+    {
+        lock (_gate)
+        {
+            return work(_mounts.TryGetValue(id, out var mount) ? mount : throw Problem(ErrorCodes.NotFound));
+        }
+    }
+
+    internal T WithNode<T>(NodeId id, Func<FakeMount, FakeNode, T> work)
+    {
+        lock (_gate)
+        {
+            foreach (var mount in _mounts.Values)
+            {
+                if (mount.Nodes.TryGetValue(id, out var node))
+                {
+                    return work(mount, node);
+                }
+            }
+
+            throw Problem(ErrorCodes.NotFound);
+        }
+    }
+
+    internal T WithSession<T>(UploadSessionId id, Func<FakeMount, FakeSession, T> work)
+    {
+        lock (_gate)
+        {
+            foreach (var mount in _mounts.Values)
+            {
+                if (mount.Sessions.TryGetValue(id, out var session))
+                {
+                    return work(mount, session);
+                }
+            }
+
+            throw Problem(ErrorCodes.NotFound);
+        }
+    }
+
+    internal T WithVersion<T>(VersionId id, Func<FakeMount, FakeVersion, T> work)
+    {
+        lock (_gate)
+        {
+            foreach (var mount in _mounts.Values)
+            {
+                var version = mount.Nodes.Values.SelectMany(n => n.Versions).FirstOrDefault(v => v.Info.Id == id);
+                if (version is not null)
+                {
+                    return work(mount, version);
+                }
+            }
+
+            throw Problem(ErrorCodes.NotFound);
+        }
+    }
+
+    internal void Count(Action<FakeDriveServer> update)
+    {
+        lock (_gate)
+        {
+            update(this);
+        }
+    }
+
+    internal void AddChunkBytes(long bytes, int requestBytes)
+    {
+        ChunkBytesReceived += bytes;
+        ChunkUploadRequests++;
+        LargestChunkRequestBytes = Math.Max(LargestChunkRequestBytes, requestBytes);
+    }
+
+    internal void NoteIntent() => IntentsDeclared++;
+
+    internal void NoteCommit() => Commits++;
+
+    internal void NoteFetch() => ChunkFetches++;
+
+    internal void NoteBatch(int size)
+    {
+        BatchLeaseCalls++;
+        LargestBatchLease = Math.Max(LargestBatchLease, size);
+    }
+
+    internal static DriveApiException Problem(string code, string? detail = null) => new(ApiProblem.For(code, detail));
+
+    // ---- test helpers that look at the server directly ----
+
+    public NodeInfo? Find(MountId mount, string path)
+    {
+        lock (_gate)
+        {
+            var m = _mounts[mount];
+            var current = m.Nodes[m.RootId];
+            if (path.Length > 0)
+            {
+                foreach (var segment in path.Split('/'))
+                {
+                    current = m.Nodes.Values.FirstOrDefault(n => n.ParentId == current.Id && n.Name == segment);
+                    if (current is null)
+                    {
+                        return null;
+                    }
+                }
+            }
+
+            return current.Info(mount);
+        }
+    }
+
+    public byte[]? ReadFile(MountId mount, string path)
+    {
+        lock (_gate)
+        {
+            var m = _mounts[mount];
+            var info = Find(mount, path);
+            if (info is null || info.Kind != NodeKind.File)
+            {
+                return null;
+            }
+
+            var node = m.Nodes[info.Id];
+            if (node.Versions.Count == 0)
+            {
+                return [];
+            }
+
+            using var stream = new MemoryStream();
+            foreach (var chunk in node.Versions[^1].Chunks)
+            {
+                stream.Write(m.Chunks[chunk.Hash]);
+            }
+
+            return stream.ToArray();
+        }
+    }
+
+    public IReadOnlyList<string> AllPaths(MountId mount)
+    {
+        lock (_gate)
+        {
+            var m = _mounts[mount];
+            string PathOf(FakeNode node)
+            {
+                if (node.ParentId is null)
+                {
+                    return string.Empty;
+                }
+
+                var parent = PathOf(m.Nodes[node.ParentId.Value]);
+                return parent.Length == 0 ? node.Name : parent + "/" + node.Name;
+            }
+
+            return m.Nodes.Values.Where(n => n.ParentId is not null).Select(PathOf).OrderBy(p => p, StringComparer.Ordinal).ToList();
+        }
+    }
+
+    public DeviceId? LeaseHolder(MountId mount, string path)
+    {
+        lock (_gate)
+        {
+            var info = Find(mount, path);
+            return info is not null && _mounts[mount].Leases.TryGetValue(info.Id, out var lease) ? lease.Device : null;
+        }
+    }
+
+    public int OpenSessions()
+    {
+        lock (_gate)
+        {
+            return _mounts.Values.SelectMany(m => m.Sessions.Values).Count(s => s.State == UploadState.Open);
+        }
+    }
+
+    public long HeadSeq(MountId mount)
+    {
+        lock (_gate)
+        {
+            return _mounts[mount].Changes.Count == 0 ? 0 : _mounts[mount].Changes[^1].Seq;
+        }
+    }
+
+    /// <summary>Forgets feed entries up to <paramref name="seq"/>, so clients behind it must list again.</summary>
+    public void PruneChanges(MountId mount, long seq)
+    {
+        lock (_gate)
+        {
+            _mounts[mount].PrunedThrough = seq;
+        }
+    }
+
+    /// <summary>Creates or replaces a file as if another client had uploaded it.</summary>
+    public async Task SeedFileAsync(MountId mount, string path, byte[] content, DeviceId? device = null)
+    {
+        var chunks = await new FastCdcChunker().ChunkAsync(new MemoryStream(content), CancellationToken.None);
+        lock (_gate)
+        {
+            var m = _mounts[mount];
+            var actor = device ?? DeviceId.From(Guid.Empty);
+            var parent = m.Nodes[m.RootId];
+            var segments = path.Split('/');
+            for (var i = 0; i < segments.Length - 1; i++)
+            {
+                parent = m.EnsureFolder(parent, segments[i], actor);
+            }
+
+            var name = segments[^1];
+            var node = m.Nodes.Values.FirstOrDefault(n => n.ParentId == parent.Id && n.Name == name);
+            if (node is null)
+            {
+                node = new FakeNode(NodeId.New(), parent.Id, name, NodeKind.File);
+                m.Nodes[node.Id] = node;
+                m.Append(ChangeKind.NodeCreated, actor, node.Id, parent.Id, name, NodeKind.File, null, null);
+            }
+
+            foreach (var span in chunks.Chunks)
+            {
+                m.Chunks[span.Hash] = content.AsSpan((int)span.Offset, span.Length).ToArray();
+            }
+
+            var version = new VersionInfo(
+                VersionId.New(), node.Id, node.Versions.Count + 1, chunks.Hash, chunks.Size, actor, DateTimeOffset.UtcNow);
+            node.Versions.Add(new FakeVersion(version, chunks.Chunks.Select(c => new ChunkRef(c.Hash, c.Length)).ToList()));
+            m.Append(ChangeKind.VersionCommitted, actor, node.Id, null, null, null, version, null);
+        }
+    }
+}
+
+public sealed class FakeNode(NodeId id, NodeId? parentId, string name, NodeKind kind)
+{
+    public NodeId Id { get; } = id;
+
+    public NodeId? ParentId { get; set; } = parentId;
+
+    public string Name { get; set; } = name;
+
+    public NodeKind Kind { get; } = kind;
+
+    public List<FakeVersion> Versions { get; } = [];
+
+    public NodeInfo Info(MountId mount) =>
+        new(Id, mount, ParentId, Name, Kind, Versions.Count == 0 ? null : Versions[^1].Info, DateTimeOffset.UtcNow);
+}
+
+public sealed record FakeVersion(VersionInfo Info, List<ChunkRef> Chunks);
+
+public sealed class FakeLease
+{
+    public DeviceId Device { get; set; }
+
+    public LeaseState State { get; set; }
+
+    public DateTimeOffset ExpiresAt { get; set; }
+}
+
+public sealed class FakeSession
+{
+    public UploadSessionId Id { get; init; }
+
+    public NodeId NodeId { get; init; }
+
+    public DeviceId Device { get; init; }
+
+    public DeclareIntentRequest Request { get; init; } = null!;
+
+    public UploadState State { get; set; }
+
+    public VersionInfo? Committed { get; set; }
+}
+
+public sealed class FakeMount(MountId id, string name)
+{
+    private readonly List<TaskCompletionSource> _waiters = [];
+
+    public MountId Id { get; } = id;
+
+    public string Name { get; } = name;
+
+    public NodeId RootId { get; } = NodeId.New();
+
+    public Dictionary<NodeId, FakeNode> Nodes { get; } = new() { };
+
+    public Dictionary<ContentHash, byte[]> Chunks { get; } = [];
+
+    public Dictionary<NodeId, FakeLease> Leases { get; } = [];
+
+    public Dictionary<UploadSessionId, FakeSession> Sessions { get; } = [];
+
+    public List<Change> Changes { get; } = [];
+
+    public long PrunedThrough { get; set; }
+
+    public FakeNode Root
+    {
+        get
+        {
+            if (!Nodes.TryGetValue(RootId, out var root))
+            {
+                root = new FakeNode(RootId, null, string.Empty, NodeKind.Folder);
+                Nodes[RootId] = root;
+            }
+
+            return root;
+        }
+    }
+
+    public MountInfo Info() =>
+        new(Id, Name, Root.Id, MountRole.Owner, Changes.Count == 0 ? 0 : Changes[^1].Seq, DateTimeOffset.UtcNow);
+
+    public FakeNode EnsureFolder(FakeNode parent, string name, DeviceId actor)
+    {
+        var existing = Nodes.Values.FirstOrDefault(n => n.ParentId == parent.Id && n.Name == name);
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        var node = new FakeNode(NodeId.New(), parent.Id, name, NodeKind.Folder);
+        Nodes[node.Id] = node;
+        Append(ChangeKind.NodeCreated, actor, node.Id, parent.Id, name, NodeKind.Folder, null, null);
+        return node;
+    }
+
+    public void Append(
+        ChangeKind kind, DeviceId origin, NodeId? node, NodeId? parent, string? name, NodeKind? nodeKind, VersionInfo? version, DeviceId? target)
+    {
+        var seq = Changes.Count == 0 ? 1 : Changes[^1].Seq + 1;
+        Changes.Add(new Change(seq, kind, node, parent, name, nodeKind, version, origin, target, DateTimeOffset.UtcNow));
+        foreach (var waiter in _waiters.ToList())
+        {
+            waiter.TrySetResult();
+        }
+
+        _waiters.Clear();
+    }
+
+    public Task WaitForChangeAsync()
+    {
+        var waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _waiters.Add(waiter);
+        return waiter.Task;
+    }
+}
+
+/// <summary>One device's view of a <see cref="FakeDriveServer"/>.</summary>
+public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDriveApi
+{
+    private static readonly TimeSpan LeaseLength = TimeSpan.FromMinutes(10);
+
+    public DeviceId Device { get; } = device;
+
+    private async Task EnterAsync(string call, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (server.Offline)
+        {
+            throw new HttpRequestException("The fake server is offline.");
+        }
+
+        if (server.Hook is { } hook)
+        {
+            await hook(Device, call, ct).ConfigureAwait(false);
+        }
+    }
+
+    public async Task<WhoAmIResponse> WhoAmIAsync(CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(WhoAmIAsync), cancellationToken);
+        return new WhoAmIResponse(UserId.New(), "user@example.test", false, Device);
+    }
+
+    public async Task<MountInfo> GetMountAsync(MountId mountId, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(GetMountAsync), cancellationToken);
+        return server.WithMount(mountId, m => m.Info());
+    }
+
+    public async Task<MountList> ListMountsAsync(CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(ListMountsAsync), cancellationToken);
+        return new MountList(server.AllMounts());
+    }
+
+    public async Task<NodeInfo> CreateNodeAsync(MountId mountId, CreateNodeRequest request, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(CreateNodeAsync), cancellationToken);
+        return server.WithMount(mountId, m =>
+        {
+            if (!m.Nodes.TryGetValue(request.ParentId, out var parent) || parent.Kind != NodeKind.Folder)
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.NotFound);
+            }
+
+            if (m.Nodes.TryGetValue(request.Id, out var existing))
+            {
+                if (existing.ParentId == request.ParentId && existing.Name == request.Name && existing.Kind == request.Kind)
+                {
+                    return existing.Info(mountId);
+                }
+
+                throw FakeDriveServer.Problem(ErrorCodes.AlreadyExists);
+            }
+
+            if (m.Nodes.Values.Any(n => n.ParentId == request.ParentId && n.Name == request.Name))
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.NameConflict);
+            }
+
+            var node = new FakeNode(request.Id, request.ParentId, request.Name, request.Kind);
+            m.Nodes[node.Id] = node;
+            m.Append(ChangeKind.NodeCreated, Device, node.Id, node.ParentId, node.Name, node.Kind, null, null);
+            return node.Info(mountId);
+        });
+    }
+
+    public async Task<NodeInfo> GetNodeAsync(NodeId nodeId, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(GetNodeAsync), cancellationToken);
+        return server.WithNode(nodeId, (m, n) => n.Info(m.Id));
+    }
+
+    public async Task<NodePage> ListChildrenAsync(NodeId nodeId, string? cursor, int? limit, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(ListChildrenAsync), cancellationToken);
+        return server.WithNode(nodeId, (m, n) =>
+        {
+            var size = Math.Min(limit ?? DriveLimits.PageSize, DriveLimits.PageSize);
+            var all = m.Nodes.Values.Where(c => c.ParentId == n.Id).OrderBy(c => c.Name, StringComparer.Ordinal).ToList();
+            var start = cursor is null ? 0 : int.Parse(cursor, System.Globalization.CultureInfo.InvariantCulture);
+            var items = all.Skip(start).Take(size).Select(c => c.Info(m.Id)).ToList();
+            var next = start + items.Count < all.Count ? (start + items.Count).ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
+            return new NodePage(items, next);
+        });
+    }
+
+    public async Task<NodeInfo> UpdateNodeAsync(NodeId nodeId, UpdateNodeRequest request, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(UpdateNodeAsync), cancellationToken);
+        return server.WithNode(nodeId, (m, n) =>
+        {
+            var parent = request.ParentId ?? n.ParentId;
+            var name = request.Name ?? n.Name;
+            if (m.Nodes.Values.Any(c => c.Id != n.Id && c.ParentId == parent && c.Name == name))
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.NameConflict);
+            }
+
+            if (parent != n.ParentId || name != n.Name)
+            {
+                n.ParentId = parent;
+                n.Name = name;
+                m.Append(ChangeKind.NodeUpdated, Device, n.Id, parent, name, null, null, null);
+            }
+
+            return n.Info(m.Id);
+        });
+    }
+
+    public async Task DeleteNodeAsync(NodeId nodeId, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(DeleteNodeAsync), cancellationToken);
+        try
+        {
+            server.WithNode(nodeId, (m, n) =>
+            {
+                var doomed = new List<NodeId>();
+                void Collect(NodeId id)
+                {
+                    doomed.Add(id);
+                    foreach (var child in m.Nodes.Values.Where(c => c.ParentId == id).ToList())
+                    {
+                        Collect(child.Id);
+                    }
+                }
+
+                Collect(n.Id);
+                foreach (var id in doomed)
+                {
+                    m.Nodes.Remove(id);
+                    m.Leases.Remove(id);
+                }
+
+                m.Append(ChangeKind.NodeDeleted, Device, n.Id, null, null, null, null, null);
+                return 0;
+            });
+        }
+        catch (DriveApiException ex) when (ex.Code == ErrorCodes.NotFound)
+        {
+            // Deleting what is already gone succeeds.
+        }
+    }
+
+    public async Task<ChangePage> GetChangesAsync(MountId mountId, long since, int? limit, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(GetChangesAsync), cancellationToken);
+        Task? wait = null;
+        var page = server.WithMount(mountId, m =>
+        {
+            if (since < m.PrunedThrough)
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.CursorTooOld);
+            }
+
+            var size = Math.Min(limit ?? DriveLimits.PageSize, DriveLimits.PageSize);
+            var items = m.Changes.Where(c => c.Seq > since).Take(size).ToList();
+            var head = m.Changes.Count == 0 ? 0 : m.Changes[^1].Seq;
+            if (items.Count == 0)
+            {
+                wait = m.WaitForChangeAsync();
+                return new ChangePage([], since, head, false);
+            }
+
+            return new ChangePage(items, items[^1].Seq, head, items[^1].Seq < head);
+        });
+
+        if (wait is null)
+        {
+            return page;
+        }
+
+        try
+        {
+            await wait.WaitAsync(TimeSpan.FromMilliseconds(server.LongPollMilliseconds), cancellationToken);
+        }
+        catch (TimeoutException)
+        {
+            // Nothing arrived while the request was held open.
+        }
+
+        return server.WithMount(mountId, m =>
+        {
+            var items = m.Changes.Where(c => c.Seq > since).Take(DriveLimits.PageSize).ToList();
+            var head = m.Changes.Count == 0 ? 0 : m.Changes[^1].Seq;
+            return items.Count == 0
+                ? new ChangePage([], since, head, false)
+                : new ChangePage(items, items[^1].Seq, head, items[^1].Seq < head);
+        });
+    }
+
+    public async Task<LeaseInfo> RequestLeaseAsync(NodeId nodeId, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(RequestLeaseAsync), cancellationToken);
+        return server.WithNode(nodeId, (m, n) => GrantLease(m, n));
+    }
+
+    private LeaseInfo GrantLease(FakeMount m, FakeNode n)
+    {
+        if (n.Kind != NodeKind.File)
+        {
+            throw FakeDriveServer.Problem(ErrorCodes.InvalidRequest, "Only files have leases.");
+        }
+
+        DeviceId? previous = null;
+        if (m.Leases.TryGetValue(n.Id, out var held) && held.Device != Device)
+        {
+            if (held.State == LeaseState.Declared && held.ExpiresAt > DateTimeOffset.UtcNow)
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.PendingUpload);
+            }
+
+            previous = held.Device;
+            m.Append(ChangeKind.LeaseRevoked, Device, n.Id, null, null, null, null, held.Device);
+            m.Leases.Remove(n.Id);
+        }
+
+        if (!m.Leases.TryGetValue(n.Id, out var lease))
+        {
+            lease = new FakeLease { Device = Device, State = LeaseState.Held };
+            m.Leases[n.Id] = lease;
+        }
+
+        lease.ExpiresAt = DateTimeOffset.UtcNow + LeaseLength;
+        return new LeaseInfo(n.Id, Device, lease.State, lease.ExpiresAt, n.Versions.Count == 0 ? null : n.Versions[^1].Info, previous);
+    }
+
+    public async Task<BatchLeaseResponse> RequestLeasesAsync(MountId mountId, BatchLeaseRequest request, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(RequestLeasesAsync), cancellationToken);
+        if (request.NodeIds.Count > DriveLimits.LeaseBatchMax)
+        {
+            throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
+        }
+
+        server.Count(s => s.NoteBatch(request.NodeIds.Count));
+        return server.WithMount(mountId, m =>
+        {
+            var items = new List<BatchLeaseItem>();
+            foreach (var id in request.NodeIds)
+            {
+                try
+                {
+                    if (!m.Nodes.TryGetValue(id, out var node))
+                    {
+                        throw FakeDriveServer.Problem(ErrorCodes.NotFound);
+                    }
+
+                    items.Add(new BatchLeaseItem(id, GrantLease(m, node), null));
+                }
+                catch (DriveApiException ex)
+                {
+                    items.Add(new BatchLeaseItem(id, null, ex.Code));
+                }
+            }
+
+            return new BatchLeaseResponse(items);
+        });
+    }
+
+    public async Task ReleaseLeaseAsync(NodeId nodeId, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(ReleaseLeaseAsync), cancellationToken);
+        server.WithNode(nodeId, (m, n) =>
+        {
+            if (m.Leases.TryGetValue(n.Id, out var lease) && lease.Device == Device && lease.State == LeaseState.Held)
+            {
+                m.Leases.Remove(n.Id);
+            }
+
+            return 0;
+        });
+    }
+
+    public async Task UnlockAsync(NodeId nodeId, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(UnlockAsync), cancellationToken);
+        throw new NotSupportedException();
+    }
+
+    public async Task<DeclareIntentResponse> DeclareIntentAsync(NodeId nodeId, DeclareIntentRequest request, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(DeclareIntentAsync), cancellationToken);
+        return server.WithNode(nodeId, (m, n) =>
+        {
+            if (!m.Leases.TryGetValue(n.Id, out var lease) || lease.Device != Device)
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.LeaseNotHeld);
+            }
+
+            if (m.Sessions.TryGetValue(request.UploadSessionId, out var existing))
+            {
+                if (existing.NodeId != n.Id || existing.Device != Device)
+                {
+                    throw FakeDriveServer.Problem(ErrorCodes.AlreadyExists);
+                }
+
+                return new DeclareIntentResponse(
+                    existing.Id, DateTimeOffset.UtcNow.AddHours(DriveLimits.IntentExpiryHours), Missing(m, existing));
+            }
+
+            var current = n.Versions.Count == 0 ? 0 : n.Versions[^1].Info.Number;
+            if (request.BaseVersion != current)
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.VersionConflict);
+            }
+
+            if (request.Chunks.Count > DriveLimits.ChunkListMax
+                || request.Chunks.Any(c => c.Size is < 1 or > DriveLimits.ChunkMaxBytes)
+                || request.Chunks.Sum(c => (long)c.Size) != request.Size)
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
+            }
+
+            foreach (var stale in m.Sessions.Values.Where(s => s.NodeId == n.Id && s.State == UploadState.Open))
+            {
+                stale.State = UploadState.Aborted;
+            }
+
+            var session = new FakeSession
+            {
+                Id = request.UploadSessionId,
+                NodeId = n.Id,
+                Device = Device,
+                Request = request,
+                State = UploadState.Open,
+            };
+            m.Sessions[session.Id] = session;
+            lease.State = LeaseState.Declared;
+            lease.ExpiresAt = DateTimeOffset.UtcNow.AddHours(DriveLimits.IntentExpiryHours);
+            server.Count(s => s.NoteIntent());
+            return new DeclareIntentResponse(session.Id, lease.ExpiresAt, Missing(m, session));
+        });
+    }
+
+    private static List<ContentHash> Missing(FakeMount m, FakeSession session) =>
+        session.Request.Chunks.Select(c => c.Hash).Distinct().Where(h => !m.Chunks.ContainsKey(h)).ToList();
+
+    public async Task<UploadStatus> GetUploadAsync(UploadSessionId uploadSessionId, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(GetUploadAsync), cancellationToken);
+        return server.WithSession(uploadSessionId, (m, s) =>
+            new UploadStatus(s.Id, s.NodeId, s.State, DateTimeOffset.UtcNow.AddHours(1), s.State == UploadState.Open ? Missing(m, s) : [], s.Committed));
+    }
+
+    public async Task<ChunkUploadResponse> UploadChunksAsync(UploadSessionId uploadSessionId, Stream pack, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(UploadChunksAsync), cancellationToken);
+        using var buffered = new MemoryStream();
+        await pack.CopyToAsync(buffered, cancellationToken);
+        if (buffered.Length > DriveLimits.RequestMaxBytes)
+        {
+            throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
+        }
+
+        buffered.Position = 0;
+        var entries = new List<ChunkPackEntry>();
+        try
+        {
+            await foreach (var entry in ChunkPackReader.ReadAsync(buffered, cancellationToken))
+            {
+                entries.Add(entry);
+            }
+        }
+        catch (ChunkPackException ex)
+        {
+            throw FakeDriveServer.Problem(ex.ErrorCode, ex.Message);
+        }
+
+        return server.WithSession(uploadSessionId, (m, s) =>
+        {
+            if (s.State != UploadState.Open)
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.UploadExpired);
+            }
+
+            var declared = s.Request.Chunks.Select(c => c.Hash).ToHashSet();
+            var stored = new List<ContentHash>();
+            var present = new List<ContentHash>();
+            foreach (var entry in entries)
+            {
+                if (!declared.Contains(entry.Hash))
+                {
+                    throw FakeDriveServer.Problem(ErrorCodes.InvalidRequest, "A chunk is not part of this upload.");
+                }
+
+                if (m.Chunks.ContainsKey(entry.Hash))
+                {
+                    present.Add(entry.Hash);
+                }
+                else
+                {
+                    m.Chunks[entry.Hash] = entry.Payload.ToArray();
+                    stored.Add(entry.Hash);
+                }
+            }
+
+            server.Count(x => x.AddChunkBytes(entries.Sum(e => (long)e.Payload.Length), (int)buffered.Length));
+            return new ChunkUploadResponse(stored, present, Missing(m, s));
+        });
+    }
+
+    public async Task<CommitUploadResponse> CommitUploadAsync(UploadSessionId uploadSessionId, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(CommitUploadAsync), cancellationToken);
+        var committed = server.WithSession(uploadSessionId, (m, s) =>
+        {
+            var node = m.Nodes[s.NodeId];
+            if (s.State == UploadState.Committed && s.Committed is { } done)
+            {
+                return new CommitUploadResponse(node.Info(m.Id), done);
+            }
+
+            if (s.State != UploadState.Open)
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.UploadExpired);
+            }
+
+            var missing = Missing(m, s);
+            if (missing.Count > 0)
+            {
+                throw new DriveApiException(ApiProblem.For(ErrorCodes.ChunksMissing) with { MissingChunks = missing });
+            }
+
+            var current = node.Versions.Count == 0 ? 0 : node.Versions[^1].Info.Number;
+            if (s.Request.BaseVersion != current)
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.VersionConflict);
+            }
+
+            using var whole = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            foreach (var chunk in s.Request.Chunks)
+            {
+                whole.AppendData(m.Chunks[chunk.Hash]);
+            }
+
+            if (ContentHash.FromBytes(whole.GetHashAndReset()) != s.Request.Hash)
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.ChunkHashMismatch);
+            }
+
+            var version = new VersionInfo(VersionId.New(), node.Id, current + 1, s.Request.Hash, s.Request.Size, Device, DateTimeOffset.UtcNow);
+            node.Versions.Add(new FakeVersion(version, [.. s.Request.Chunks]));
+            s.State = UploadState.Committed;
+            s.Committed = version;
+            if (m.Leases.TryGetValue(node.Id, out var lease))
+            {
+                lease.State = LeaseState.Held;
+            }
+
+            m.Append(ChangeKind.VersionCommitted, Device, node.Id, null, null, null, version, null);
+            server.Count(x => x.NoteCommit());
+            return new CommitUploadResponse(node.Info(m.Id), version);
+        });
+        if (server.TakeLoseCommitResponse())
+        {
+            throw new HttpRequestException("The response was lost.");
+        }
+
+        return committed;
+    }
+
+    public async Task AbortUploadAsync(UploadSessionId uploadSessionId, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(AbortUploadAsync), cancellationToken);
+        server.WithSession(uploadSessionId, (m, s) =>
+        {
+            if (s.State == UploadState.Open)
+            {
+                s.State = UploadState.Aborted;
+                if (m.Leases.TryGetValue(s.NodeId, out var lease))
+                {
+                    lease.State = LeaseState.Held;
+                }
+            }
+
+            return 0;
+        });
+    }
+
+    public async Task<VersionChunkList> GetVersionChunksAsync(VersionId versionId, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(GetVersionChunksAsync), cancellationToken);
+        return server.WithVersion(versionId, (m, v) =>
+            new VersionChunkList(v.Info.Id, v.Info.NodeId, m.Id, v.Info.Hash, v.Info.Size, v.Chunks));
+    }
+
+    public async Task<Stream> OpenChunkAsync(MountId mountId, ContentHash hash, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(OpenChunkAsync), cancellationToken);
+        var bytes = server.WithMount(mountId, m => m.Chunks.TryGetValue(hash, out var data) ? data.ToArray() : throw FakeDriveServer.Problem(ErrorCodes.NotFound));
+        server.Count(s => s.NoteFetch());
+        if (server.CorruptChunkDownloads)
+        {
+            bytes[bytes.Length / 2] ^= 0xFF;
+        }
+
+        return new MemoryStream(bytes);
+    }
+
+    // ---- not needed by the engine ----
+
+    public Task<TokenResponse> LoginAsync(LoginRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task<TokenResponse> RefreshAsync(RefreshRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task LogoutAsync(LogoutRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task<UserInfo> CreateUserAsync(CreateUserRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task<RegisterDeviceResponse> RegisterDeviceAsync(RegisterDeviceRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task<DeviceList> ListDevicesAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task<MountInfo> CreateMountAsync(CreateMountRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task<MemberList> ListMembersAsync(MountId mountId, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task<MemberInfo> ShareMountAsync(MountId mountId, ShareMountRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task RemoveMemberAsync(MountId mountId, UserId userId, CancellationToken cancellationToken) => throw new NotSupportedException();
+}

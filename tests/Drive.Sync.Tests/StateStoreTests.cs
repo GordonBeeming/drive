@@ -1,0 +1,114 @@
+using Drive.Contracts;
+using Drive.Contracts.Nodes;
+using Drive.Sync.Rules;
+using Drive.Sync.State;
+using Microsoft.Data.Sqlite;
+
+namespace Drive.Sync.Tests;
+
+public sealed class StateStoreTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "ss" + Guid.NewGuid().ToString("N")[..8]);
+
+    public StateStoreTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose() => Directory.Delete(_dir, recursive: true);
+
+    private string DbPath => Path.Combine(_dir, "state.db");
+
+    [Fact]
+    public void A_new_database_is_migrated_to_the_current_version_and_reopens_unchanged()
+    {
+        using (var store = StateStore.Open(DbPath))
+        {
+            Assert.Equal(StateStore.CurrentSchemaVersion, store.SchemaVersion);
+            store.SetMeta("k", "v");
+        }
+
+        using var reopened = StateStore.Open(DbPath);
+
+        Assert.Equal(StateStore.CurrentSchemaVersion, reopened.SchemaVersion);
+        Assert.Equal("v", reopened.GetMeta("k"));
+    }
+
+    [Fact]
+    public void A_database_from_a_newer_build_is_refused()
+    {
+        using (var store = StateStore.Open(DbPath))
+        {
+            store.SetMeta("k", "v");
+        }
+
+        using (var raw = new SqliteConnection($"Data Source={DbPath};Pooling=False"))
+        {
+            raw.Open();
+            using var cmd = raw.CreateCommand();
+            cmd.CommandText = $"PRAGMA user_version = {StateStore.CurrentSchemaVersion + 1}";
+            cmd.ExecuteNonQuery();
+        }
+
+        Assert.Throws<StateSchemaTooNewException>(() => StateStore.Open(DbPath));
+    }
+
+    [Fact]
+    public void A_transaction_that_throws_leaves_nothing_behind()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+
+        Assert.Throws<InvalidOperationException>(() => store.InTransaction(() =>
+        {
+            store.UpsertAttachment(new AttachmentRow(mount, "m", "/x", NodeId.New(), 0, false, RuleSet.Defaults, 0));
+            throw new InvalidOperationException("boom");
+        }));
+
+        Assert.Null(store.GetAttachment(mount));
+    }
+
+    [Fact]
+    public void Queued_transfers_survive_a_restart_and_running_ones_are_queued_again()
+    {
+        var mount = MountId.New();
+        var node = NodeId.New();
+        using (var store = StateStore.Open(DbPath))
+        {
+            store.Enqueue(mount, TransferKind.Upload, node, 0, 0);
+            var claimed = Assert.Single(store.Claim(mount, 1, 10, new HashSet<NodeId>()));
+            Assert.Equal(TransferState.Running, claimed.State);
+        }
+
+        using var reopened = StateStore.Open(DbPath);
+        reopened.RecoverAfterRestart(mount);
+
+        var again = Assert.Single(reopened.Claim(mount, 1, 10, new HashSet<NodeId>()));
+        Assert.Equal(node, again.NodeId);
+    }
+
+    [Fact]
+    public void Queueing_a_running_transfer_again_runs_it_once_more_when_it_finishes()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+        var node = NodeId.New();
+        store.Enqueue(mount, TransferKind.Upload, node, 0, 0);
+        var running = Assert.Single(store.Claim(mount, 1, 10, new HashSet<NodeId>()));
+
+        store.Enqueue(mount, TransferKind.Upload, node, 0, 0);
+        store.Complete(running);
+
+        Assert.Single(store.Claim(mount, 1, 10, new HashSet<NodeId>()));
+    }
+
+    [Fact]
+    public void Chunk_lists_round_trip_in_order()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+        var node = NodeId.New();
+        var chunks = Enumerable.Range(0, 5).Select(i => new ChunkRef(ContentHash.Compute([(byte)i]), 100 + i)).ToList();
+
+        store.ReplaceChunks(mount, node, chunks);
+
+        Assert.Equal(chunks, store.GetChunks(mount, node));
+    }
+}

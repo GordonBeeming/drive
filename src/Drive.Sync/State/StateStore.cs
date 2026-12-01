@@ -1,0 +1,883 @@
+using System.Globalization;
+using System.Text.Json;
+using Drive.Contracts;
+using Drive.Contracts.Nodes;
+using Drive.Sync.Rules;
+using Microsoft.Data.Sqlite;
+
+namespace Drive.Sync.State;
+
+/// <summary>Raised when the state database was written by a newer build than this one.</summary>
+public sealed class StateSchemaTooNewException(int found, int supported)
+    : Exception($"The state database is schema version {found}; this build understands up to {supported}.");
+
+/// <summary>
+/// The daemon's local state in one SQLite file: attachments, the node tree with local state, the chunk lists of
+/// local content and the durable transfer queue. One connection, one writer: every method takes the same lock, and
+/// <see cref="InTransaction{T}"/> groups several into one atomic step. Nothing here awaits, so the lock is never
+/// held across a network call.
+/// </summary>
+internal sealed class StateStore : IDisposable
+{
+    private const string NodeColumns =
+        "mount_id, node_id, parent_id, name, kind, version_id, version_number, hash, size, state, remote_created, last_access, epoch, aux";
+
+    private const string TransferColumns =
+        "id, mount_id, kind, node_id, state, priority, attempts, not_before, payload, error, generation";
+
+    private readonly SqliteConnection _db;
+    private readonly object _gate = new();
+    private int _depth;
+
+    private StateStore(SqliteConnection db) => _db = db;
+
+    /// <summary>The schema version this build writes.</summary>
+    public static int CurrentSchemaVersion => Schema.Migrations.Count;
+
+    /// <summary>Opens or creates the database at <paramref name="path"/> and applies pending migrations.</summary>
+    public static StateStore Open(string path)
+    {
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Pooling = false,
+        };
+        var db = new SqliteConnection(builder.ToString());
+        db.Open();
+        var store = new StateStore(db);
+        try
+        {
+            store.Execute("PRAGMA journal_mode = WAL");
+            store.Execute("PRAGMA synchronous = NORMAL");
+            store.Execute("PRAGMA foreign_keys = OFF");
+            store.Migrate();
+            return store;
+        }
+        catch
+        {
+            store.Dispose();
+            throw;
+        }
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _db.Dispose();
+        }
+    }
+
+    /// <summary>Runs <paramref name="work"/> in one transaction; nested calls join the outer one.</summary>
+    public T InTransaction<T>(Func<T> work)
+    {
+        lock (_gate)
+        {
+            if (_depth > 0)
+            {
+                return work();
+            }
+
+            Execute("BEGIN IMMEDIATE");
+            _depth++;
+            try
+            {
+                var result = work();
+                Execute("COMMIT");
+                return result;
+            }
+            catch
+            {
+                Execute("ROLLBACK");
+                throw;
+            }
+            finally
+            {
+                _depth--;
+            }
+        }
+    }
+
+    /// <summary>Runs <paramref name="work"/> in one transaction.</summary>
+    public void InTransaction(Action work) => InTransaction(() =>
+    {
+        work();
+        return 0;
+    });
+
+    private void Migrate()
+    {
+        lock (_gate)
+        {
+            var version = (int)ScalarLong("PRAGMA user_version");
+            if (version > CurrentSchemaVersion)
+            {
+                throw new StateSchemaTooNewException(version, CurrentSchemaVersion);
+            }
+
+            for (var next = version; next < CurrentSchemaVersion; next++)
+            {
+                InTransaction(() =>
+                {
+                    Execute(Schema.Migrations[next]);
+                    Execute($"PRAGMA user_version = {next + 1}");
+                });
+            }
+        }
+    }
+
+    /// <summary>The schema version stored in the database.</summary>
+    public int SchemaVersion
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return (int)ScalarLong("PRAGMA user_version");
+            }
+        }
+    }
+
+    // ---- meta ----
+
+    public string? GetMeta(string key)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT value FROM meta WHERE key = @k", ("k", key));
+            return cmd.ExecuteScalar() as string;
+        }
+    }
+
+    public void SetMeta(string key, string value)
+    {
+        lock (_gate)
+        {
+            Execute("INSERT INTO meta (key, value) VALUES (@k, @v) ON CONFLICT(key) DO UPDATE SET value = @v", ("k", key), ("v", value));
+        }
+    }
+
+    // ---- attachments ----
+
+    public void UpsertAttachment(AttachmentRow row)
+    {
+        lock (_gate)
+        {
+            Execute(
+                """
+                INSERT INTO attachments (mount_id, mount_name, local_path, root_node_id, cursor, bootstrapped, rules_json, epoch)
+                VALUES (@m, @n, @p, @r, @c, @b, @j, @e)
+                ON CONFLICT(mount_id) DO UPDATE SET mount_name = @n, local_path = @p, root_node_id = @r,
+                    cursor = @c, bootstrapped = @b, rules_json = @j, epoch = @e
+                """,
+                ("m", row.MountId), ("n", row.MountName), ("p", row.LocalPath), ("r", row.RootNodeId),
+                ("c", row.Cursor), ("b", row.Bootstrapped), ("j", JsonSerializer.Serialize(row.Rules, SyncJsonContext.Default.RuleSet)),
+                ("e", row.Epoch));
+        }
+    }
+
+    public AttachmentRow? GetAttachment(MountId mountId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                "SELECT mount_id, mount_name, local_path, root_node_id, cursor, bootstrapped, rules_json, epoch FROM attachments WHERE mount_id = @m",
+                ("m", mountId));
+            using var reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadAttachment(reader) : null;
+        }
+    }
+
+    public IReadOnlyList<AttachmentRow> ListAttachments()
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                "SELECT mount_id, mount_name, local_path, root_node_id, cursor, bootstrapped, rules_json, epoch FROM attachments ORDER BY mount_name");
+            using var reader = cmd.ExecuteReader();
+            var rows = new List<AttachmentRow>();
+            while (reader.Read())
+            {
+                rows.Add(ReadAttachment(reader));
+            }
+
+            return rows;
+        }
+    }
+
+    public void SetCursor(MountId mountId, long cursor)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE attachments SET cursor = @c WHERE mount_id = @m", ("c", cursor), ("m", mountId));
+        }
+    }
+
+    public void SetBootstrapped(MountId mountId, long cursor)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE attachments SET bootstrapped = 1, cursor = @c WHERE mount_id = @m", ("c", cursor), ("m", mountId));
+        }
+    }
+
+    public void SetRules(MountId mountId, RuleSet rules)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "UPDATE attachments SET rules_json = @j WHERE mount_id = @m",
+                ("j", JsonSerializer.Serialize(rules, SyncJsonContext.Default.RuleSet)), ("m", mountId));
+        }
+    }
+
+    public long NextEpoch(MountId mountId)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE attachments SET epoch = epoch + 1 WHERE mount_id = @m", ("m", mountId));
+            using var cmd = Command("SELECT epoch FROM attachments WHERE mount_id = @m", ("m", mountId));
+            return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        }
+    }
+
+    /// <summary>Drops the mount's tree, chunk lists and transfers and marks it as not yet bootstrapped.</summary>
+    public void ResetMount(MountId mountId)
+    {
+        InTransaction(() =>
+        {
+            ClearMountData(mountId);
+            Execute("UPDATE attachments SET bootstrapped = 0, cursor = 0 WHERE mount_id = @m", ("m", mountId));
+        });
+    }
+
+    /// <summary>Removes the attachment and everything stored for it.</summary>
+    public void DeleteAttachment(MountId mountId)
+    {
+        InTransaction(() =>
+        {
+            ClearMountData(mountId);
+            Execute("DELETE FROM attachments WHERE mount_id = @m", ("m", mountId));
+        });
+    }
+
+    private void ClearMountData(MountId mountId)
+    {
+        Execute("DELETE FROM nodes WHERE mount_id = @m", ("m", mountId));
+        Execute("DELETE FROM node_chunks WHERE mount_id = @m", ("m", mountId));
+        Execute("DELETE FROM transfers WHERE mount_id = @m", ("m", mountId));
+    }
+
+    // ---- nodes ----
+
+    public NodeRow? GetNode(MountId mountId, NodeId nodeId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND node_id = @n", ("m", mountId), ("n", nodeId));
+            using var reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadNode(reader) : null;
+        }
+    }
+
+    public NodeRow? FindChild(MountId mountId, NodeId parentId, string name)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND parent_id = @p AND name = @name",
+                ("m", mountId), ("p", parentId), ("name", name));
+            using var reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadNode(reader) : null;
+        }
+    }
+
+    public IReadOnlyList<NodeRow> ListChildren(MountId mountId, NodeId parentId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND parent_id = @p ORDER BY name",
+                ("m", mountId), ("p", parentId));
+            using var reader = cmd.ExecuteReader();
+            var rows = new List<NodeRow>();
+            while (reader.Read())
+            {
+                rows.Add(ReadNode(reader));
+            }
+
+            return rows;
+        }
+    }
+
+    /// <summary>Resolves a mount-relative path to its node by walking down from the root.</summary>
+    public NodeRow? FindByPath(MountId mountId, NodeId rootId, string path)
+    {
+        lock (_gate)
+        {
+            var current = GetNode(mountId, rootId);
+            if (path.Length == 0)
+            {
+                return current;
+            }
+
+            foreach (var segment in path.Split('/'))
+            {
+                if (current is null)
+                {
+                    return null;
+                }
+
+                current = FindChild(mountId, current.NodeId, segment);
+            }
+
+            return current;
+        }
+    }
+
+    /// <summary>The mount-relative path of a node, built from its parent chain. Null when the chain is broken.</summary>
+    public string? GetPath(MountId mountId, NodeId nodeId)
+    {
+        lock (_gate)
+        {
+            var segments = new List<string>();
+            var current = GetNode(mountId, nodeId);
+            while (current is not null)
+            {
+                if (current.ParentId is null)
+                {
+                    segments.Reverse();
+                    return string.Join('/', segments);
+                }
+
+                segments.Add(current.Name);
+                if (segments.Count > 4096)
+                {
+                    throw new InvalidOperationException("The node tree has a cycle.");
+                }
+
+                current = GetNode(mountId, current.ParentId.Value);
+            }
+
+            return null;
+        }
+    }
+
+    public void UpsertNode(NodeRow row)
+    {
+        lock (_gate)
+        {
+            Execute(
+                """
+                INSERT INTO nodes (mount_id, node_id, parent_id, name, kind, version_id, version_number, hash, size, state,
+                                   remote_created, last_access, epoch, aux)
+                VALUES (@m, @n, @p, @name, @k, @vi, @vn, @h, @s, @st, @rc, @la, @e, @aux)
+                ON CONFLICT(mount_id, node_id) DO UPDATE SET parent_id = @p, name = @name, kind = @k, version_id = @vi,
+                    version_number = @vn, hash = @h, size = @s, state = @st, remote_created = @rc, last_access = @la,
+                    epoch = @e, aux = @aux
+                """,
+                ("m", row.MountId), ("n", row.NodeId), ("p", row.ParentId), ("name", row.Name), ("k", (long)row.Kind),
+                ("vi", row.VersionId), ("vn", row.VersionNumber), ("h", row.Hash), ("s", row.Size), ("st", (long)row.State),
+                ("rc", row.RemoteCreated), ("la", row.LastAccessMs), ("e", row.Epoch), ("aux", row.Aux));
+        }
+    }
+
+    public void SetState(MountId mountId, NodeId nodeId, NodeState state, string? aux = null)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "UPDATE nodes SET state = @s, aux = @aux WHERE mount_id = @m AND node_id = @n",
+                ("s", (long)state), ("aux", aux), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    public void SetContent(MountId mountId, NodeId nodeId, NodeState state, VersionId? versionId, long versionNumber, ContentHash hash, long size, long lastAccessMs)
+    {
+        lock (_gate)
+        {
+            Execute(
+                """
+                UPDATE nodes SET state = @s, version_id = @vi, version_number = @vn, hash = @h, size = @sz, last_access = @la, aux = NULL
+                WHERE mount_id = @m AND node_id = @n
+                """,
+                ("s", (long)state), ("vi", versionId), ("vn", versionNumber), ("h", hash), ("sz", size), ("la", lastAccessMs),
+                ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    public void SetServerVersion(MountId mountId, NodeId nodeId, VersionId? versionId, long versionNumber, ContentHash hash, long size)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "UPDATE nodes SET version_id = @vi, version_number = @vn, hash = @h, size = @sz WHERE mount_id = @m AND node_id = @n",
+                ("vi", versionId), ("vn", versionNumber), ("h", hash), ("sz", size), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    public void Touch(MountId mountId, NodeId nodeId, long ms)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE nodes SET last_access = @t WHERE mount_id = @m AND node_id = @n", ("t", ms), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    public void SetRemoteCreated(MountId mountId, NodeId nodeId)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE nodes SET remote_created = 1 WHERE mount_id = @m AND node_id = @n", ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    public void SetParentAndName(MountId mountId, NodeId nodeId, NodeId parentId, string name)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "UPDATE nodes SET parent_id = @p, name = @name WHERE mount_id = @m AND node_id = @n",
+                ("p", parentId), ("name", name), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    public void SetEpoch(MountId mountId, NodeId nodeId, long epoch)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE nodes SET epoch = @e WHERE mount_id = @m AND node_id = @n", ("e", epoch), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    /// <summary>Rows the server has that a re-list at <paramref name="epoch"/> did not see.</summary>
+    public IReadOnlyList<NodeRow> ListUnseen(MountId mountId, long epoch)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND epoch <> @e AND remote_created = 1 AND parent_id IS NOT NULL",
+                ("m", mountId), ("e", epoch));
+            return ReadNodes(cmd);
+        }
+    }
+
+    public IReadOnlyList<NodeRow> ListByState(MountId mountId, NodeState state)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND state = @s", ("m", mountId), ("s", (long)state));
+            return ReadNodes(cmd);
+        }
+    }
+
+    public IReadOnlyList<NodeRow> ListHotFilesOlderThan(MountId mountId, long cutoffMs, int limit)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND kind = 0 AND state = 2 AND last_access < @t ORDER BY last_access LIMIT @l",
+                ("m", mountId), ("t", cutoffMs), ("l", (long)limit));
+            return ReadNodes(cmd);
+        }
+    }
+
+    public IReadOnlyDictionary<NodeState, long> CountByState(MountId mountId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                "SELECT state, COUNT(*) FROM nodes WHERE mount_id = @m AND kind = 0 GROUP BY state", ("m", mountId));
+            using var reader = cmd.ExecuteReader();
+            var counts = new Dictionary<NodeState, long>();
+            while (reader.Read())
+            {
+                counts[(NodeState)reader.GetInt64(0)] = reader.GetInt64(1);
+            }
+
+            return counts;
+        }
+    }
+
+    /// <summary>The node and everything under it, deepest first, so a caller can remove children before parents.</summary>
+    public IReadOnlyList<NodeRow> GetSubtree(MountId mountId, NodeId nodeId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                $"""
+                WITH RECURSIVE tree(mount_id, node_id, depth) AS (
+                    SELECT mount_id, node_id, 0 FROM nodes WHERE mount_id = @m AND node_id = @n
+                    UNION ALL
+                    SELECT c.mount_id, c.node_id, tree.depth + 1
+                    FROM nodes c JOIN tree ON c.mount_id = tree.mount_id AND c.parent_id = tree.node_id
+                )
+                SELECT {string.Join(", ", NodeColumns.Split(", ").Select(c => "n." + c))}
+                FROM nodes n JOIN tree ON n.mount_id = tree.mount_id AND n.node_id = tree.node_id
+                ORDER BY tree.depth DESC
+                """,
+                ("m", mountId), ("n", nodeId));
+            return ReadNodes(cmd);
+        }
+    }
+
+    /// <summary>Deletes the given nodes with their chunk lists and queued transfers.</summary>
+    public void DeleteNodes(MountId mountId, IEnumerable<NodeId> nodeIds)
+    {
+        InTransaction(() =>
+        {
+            foreach (var id in nodeIds)
+            {
+                Execute("DELETE FROM nodes WHERE mount_id = @m AND node_id = @n", ("m", mountId), ("n", id));
+                Execute("DELETE FROM node_chunks WHERE mount_id = @m AND node_id = @n", ("m", mountId), ("n", id));
+                Execute("DELETE FROM transfers WHERE mount_id = @m AND node_id = @n AND state <> 1", ("m", mountId), ("n", id));
+            }
+        });
+    }
+
+    // ---- local chunk lists ----
+
+    public IReadOnlyList<ChunkRef> GetChunks(MountId mountId, NodeId nodeId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                "SELECT hash, size FROM node_chunks WHERE mount_id = @m AND node_id = @n ORDER BY ordinal", ("m", mountId), ("n", nodeId));
+            using var reader = cmd.ExecuteReader();
+            var chunks = new List<ChunkRef>();
+            while (reader.Read())
+            {
+                chunks.Add(new ChunkRef(ContentHash.FromHex(reader.GetString(0)), (int)reader.GetInt64(1)));
+            }
+
+            return chunks;
+        }
+    }
+
+    public void ReplaceChunks(MountId mountId, NodeId nodeId, IReadOnlyList<ChunkRef> chunks)
+    {
+        InTransaction(() =>
+        {
+            Execute("DELETE FROM node_chunks WHERE mount_id = @m AND node_id = @n", ("m", mountId), ("n", nodeId));
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = "INSERT INTO node_chunks (mount_id, node_id, ordinal, hash, size) VALUES (@m, @n, @o, @h, @s)";
+            var pm = cmd.Parameters.Add("@m", SqliteType.Text);
+            var pn = cmd.Parameters.Add("@n", SqliteType.Text);
+            var po = cmd.Parameters.Add("@o", SqliteType.Integer);
+            var ph = cmd.Parameters.Add("@h", SqliteType.Text);
+            var ps = cmd.Parameters.Add("@s", SqliteType.Integer);
+            pm.Value = mountId.ToString();
+            pn.Value = nodeId.ToString();
+            for (var i = 0; i < chunks.Count; i++)
+            {
+                po.Value = (long)i;
+                ph.Value = chunks[i].Hash.Hex;
+                ps.Value = (long)chunks[i].Size;
+                cmd.ExecuteNonQuery();
+            }
+        });
+    }
+
+    // ---- transfers ----
+
+    /// <summary>
+    /// Queues a transfer. For uploads, downloads and folder creation there is at most one per node: queueing again
+    /// resets a failed one, bumps the generation of a running one (so it runs once more when it finishes) and keeps
+    /// the earlier of the two due times.
+    /// </summary>
+    public void Enqueue(MountId mountId, TransferKind kind, NodeId nodeId, int priority, long notBeforeMs, string? payload = null)
+    {
+        lock (_gate)
+        {
+            Execute(
+                """
+                INSERT INTO transfers (mount_id, kind, node_id, state, priority, attempts, not_before, payload, error, generation)
+                VALUES (@m, @k, @n, 0, @p, 0, @nb, @pl, NULL, 0)
+                ON CONFLICT(mount_id, node_id, kind) WHERE kind IN (0, 1, 2) DO UPDATE SET
+                    state = CASE WHEN state = 1 THEN 1 ELSE 0 END,
+                    attempts = CASE WHEN state = 2 THEN 0 ELSE attempts END,
+                    error = CASE WHEN state = 2 THEN NULL ELSE error END,
+                    priority = MAX(priority, @p),
+                    not_before = CASE WHEN state = 2 THEN @nb ELSE MIN(not_before, @nb) END,
+                    payload = COALESCE(@pl, payload),
+                    generation = generation + 1
+                """,
+                ("m", mountId), ("k", (long)kind), ("n", nodeId), ("p", (long)priority), ("nb", notBeforeMs), ("pl", payload));
+        }
+    }
+
+    /// <summary>Claims up to <paramref name="max"/> due transfers, skipping nodes in <paramref name="busy"/>.</summary>
+    public IReadOnlyList<TransferRow> Claim(MountId mountId, long nowMs, int max, ISet<NodeId> busy)
+    {
+        return InTransaction(() =>
+        {
+            using var cmd = Command(
+                $"""
+                SELECT {TransferColumns} FROM transfers
+                WHERE mount_id = @m AND state = 0 AND not_before <= @now
+                ORDER BY priority DESC, id
+                LIMIT @l
+                """,
+                ("m", mountId), ("now", nowMs), ("l", (long)(max + busy.Count)));
+            var candidates = new List<TransferRow>();
+            using (var reader = cmd.ExecuteReader())
+            {
+                while (reader.Read())
+                {
+                    candidates.Add(ReadTransfer(reader));
+                }
+            }
+
+            var claimed = new List<TransferRow>();
+            var seen = new HashSet<NodeId>();
+            foreach (var candidate in candidates)
+            {
+                if (claimed.Count >= max)
+                {
+                    break;
+                }
+
+                if (busy.Contains(candidate.NodeId) || !seen.Add(candidate.NodeId))
+                {
+                    continue;
+                }
+
+                Execute("UPDATE transfers SET state = 1 WHERE id = @i", ("i", candidate.Id));
+                claimed.Add(candidate with { State = TransferState.Running });
+            }
+
+            return (IReadOnlyList<TransferRow>)claimed;
+        });
+    }
+
+    /// <summary>Finishes a transfer. When it was queued again while running it goes back to the queue instead.</summary>
+    public void Complete(TransferRow transfer)
+    {
+        lock (_gate)
+        {
+            Execute(
+                """
+                DELETE FROM transfers WHERE id = @i AND generation = @g;
+                UPDATE transfers SET state = 0, attempts = 0 WHERE id = @i AND state = 1;
+                """,
+                ("i", transfer.Id), ("g", transfer.Generation));
+        }
+    }
+
+    /// <summary>Puts a transfer back in the queue to run again at <paramref name="notBeforeMs"/>.</summary>
+    public void Retry(TransferRow transfer, long notBeforeMs, bool countAttempt, string? error)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "UPDATE transfers SET state = 0, not_before = @nb, attempts = attempts + @a, error = @e WHERE id = @i",
+                ("nb", notBeforeMs), ("a", countAttempt ? 1L : 0L), ("e", error), ("i", transfer.Id));
+        }
+    }
+
+    public void Fail(TransferRow transfer, string error)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE transfers SET state = 2, attempts = attempts + 1, error = @e WHERE id = @i", ("e", error), ("i", transfer.Id));
+        }
+    }
+
+    public void SetPayload(long transferId, string? payload)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE transfers SET payload = @p WHERE id = @i", ("p", payload), ("i", transferId));
+        }
+    }
+
+    public string? GetPayload(long transferId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT payload FROM transfers WHERE id = @i", ("i", transferId));
+            return cmd.ExecuteScalar() as string;
+        }
+    }
+
+    /// <summary>Re-queues transfers a previous run left running, and any left hydrating or uploading.</summary>
+    public void RecoverAfterRestart(MountId mountId)
+    {
+        InTransaction(() =>
+        {
+            Execute("UPDATE transfers SET state = 0 WHERE mount_id = @m AND state = 1", ("m", mountId));
+            Execute("UPDATE nodes SET state = 0 WHERE mount_id = @m AND state = 1", ("m", mountId));
+        });
+    }
+
+    public void DeleteQueuedTransfers(MountId mountId, NodeId nodeId, TransferKind kind)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "DELETE FROM transfers WHERE mount_id = @m AND node_id = @n AND kind = @k AND state <> 1",
+                ("m", mountId), ("n", nodeId), ("k", (long)kind));
+        }
+    }
+
+    public long CountTransfers(MountId mountId, TransferState state)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                "SELECT COUNT(*) FROM transfers WHERE mount_id = @m AND state = @s", ("m", mountId), ("s", (long)state));
+            return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        }
+    }
+
+    public IReadOnlyList<TransferRow> ListTransfers(MountId mountId, TransferState state, int limit)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                $"SELECT {TransferColumns} FROM transfers WHERE mount_id = @m AND state = @s ORDER BY id LIMIT @l",
+                ("m", mountId), ("s", (long)state), ("l", (long)limit));
+            using var reader = cmd.ExecuteReader();
+            var rows = new List<TransferRow>();
+            while (reader.Read())
+            {
+                rows.Add(ReadTransfer(reader));
+            }
+
+            return rows;
+        }
+    }
+
+    public IReadOnlyList<TransferRow> ListTransfersForNode(MountId mountId, NodeId nodeId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                $"SELECT {TransferColumns} FROM transfers WHERE mount_id = @m AND node_id = @n ORDER BY id", ("m", mountId), ("n", nodeId));
+            using var reader = cmd.ExecuteReader();
+            var rows = new List<TransferRow>();
+            while (reader.Read())
+            {
+                rows.Add(ReadTransfer(reader));
+            }
+
+            return rows;
+        }
+    }
+
+    /// <summary>Re-queues every failed transfer of the mount, for an explicit retry.</summary>
+    public int RequeueFailed(MountId mountId, long notBeforeMs)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                "UPDATE transfers SET state = 0, attempts = 0, error = NULL, not_before = @nb WHERE mount_id = @m AND state = 2",
+                ("nb", notBeforeMs), ("m", mountId));
+            return cmd.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>The earliest time a queued transfer becomes due, or null when none is queued.</summary>
+    public long? NextDue(MountId mountId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT MIN(not_before) FROM transfers WHERE mount_id = @m AND state = 0", ("m", mountId));
+            var value = cmd.ExecuteScalar();
+            return value is null or DBNull ? null : Convert.ToInt64(value, CultureInfo.InvariantCulture);
+        }
+    }
+
+    // ---- plumbing ----
+
+    private List<NodeRow> ReadNodes(SqliteCommand cmd)
+    {
+        using var reader = cmd.ExecuteReader();
+        var rows = new List<NodeRow>();
+        while (reader.Read())
+        {
+            rows.Add(ReadNode(reader));
+        }
+
+        return rows;
+    }
+
+    private static NodeRow ReadNode(SqliteDataReader r) => new(
+        MountId.Parse(r.GetString(0), null),
+        NodeId.Parse(r.GetString(1), null),
+        r.IsDBNull(2) ? null : NodeId.Parse(r.GetString(2), null),
+        r.GetString(3),
+        (NodeKind)r.GetInt64(4),
+        r.IsDBNull(5) ? null : VersionId.Parse(r.GetString(5), null),
+        r.GetInt64(6),
+        r.IsDBNull(7) ? default : ContentHash.FromHex(r.GetString(7)),
+        r.GetInt64(8),
+        (NodeState)r.GetInt64(9),
+        r.GetInt64(10) != 0,
+        r.GetInt64(11),
+        r.GetInt64(12),
+        r.IsDBNull(13) ? null : r.GetString(13));
+
+    private static TransferRow ReadTransfer(SqliteDataReader r) => new(
+        r.GetInt64(0),
+        MountId.Parse(r.GetString(1), null),
+        (TransferKind)r.GetInt64(2),
+        NodeId.Parse(r.GetString(3), null),
+        (TransferState)r.GetInt64(4),
+        (int)r.GetInt64(5),
+        (int)r.GetInt64(6),
+        r.GetInt64(7),
+        r.IsDBNull(8) ? null : r.GetString(8),
+        r.IsDBNull(9) ? null : r.GetString(9),
+        r.GetInt64(10));
+
+    private static AttachmentRow ReadAttachment(SqliteDataReader r) => new(
+        MountId.Parse(r.GetString(0), null),
+        r.GetString(1),
+        r.GetString(2),
+        NodeId.Parse(r.GetString(3), null),
+        r.GetInt64(4),
+        r.GetInt64(5) != 0,
+        JsonSerializer.Deserialize(r.GetString(6), SyncJsonContext.Default.RuleSet) ?? RuleSet.Defaults,
+        r.GetInt64(7));
+
+    private SqliteCommand Command(string sql, params (string Name, object? Value)[] args)
+    {
+        var cmd = _db.CreateCommand();
+        cmd.CommandText = sql;
+        foreach (var (name, value) in args)
+        {
+            cmd.Parameters.AddWithValue("@" + name, ToDb(value));
+        }
+
+        return cmd;
+    }
+
+    private void Execute(string sql, params (string Name, object? Value)[] args)
+    {
+        using var cmd = Command(sql, args);
+        cmd.ExecuteNonQuery();
+    }
+
+    private long ScalarLong(string sql)
+    {
+        using var cmd = Command(sql);
+        return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    private static object ToDb(object? value) => value switch
+    {
+        null => DBNull.Value,
+        MountId id => id.ToString(),
+        NodeId id => id.ToString(),
+        VersionId id => id.ToString(),
+        ContentHash hash => hash.HasValue ? hash.Hex : DBNull.Value,
+        bool flag => flag ? 1L : 0L,
+        int number => (long)number,
+        _ => value,
+    };
+}

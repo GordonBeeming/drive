@@ -1,0 +1,154 @@
+using System.Globalization;
+using Microsoft.Data.Sqlite;
+
+namespace Drive.Sync.Folder;
+
+/// <summary>
+/// The folder adapter's own bookkeeping in a small SQLite file: which zero-byte files are placeholders, and the
+/// size and time each hydrated file had when it was last known to match the server.
+/// </summary>
+/// <remarks>
+/// Placeholders are recorded here instead of in an extended attribute. An attribute travels with copies: a file
+/// copied with <c>cp -p</c> or restored by a backup would carry the "cold" mark onto a real file, and an editor that
+/// saves by writing a new file drops it, so a real empty file could be mistaken for a placeholder or the reverse.
+/// Extended attributes are also missing on tmpfs, FAT and some network shares. A row keyed by path has neither
+/// problem, and a placeholder only counts while the file is still zero bytes.
+/// </remarks>
+internal sealed class FolderIndex : IDisposable
+{
+    private readonly SqliteConnection _db;
+    private readonly object _gate = new();
+
+    public FolderIndex(string path)
+    {
+        _db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Pooling = false,
+        }.ToString());
+        _db.Open();
+        Execute("PRAGMA journal_mode = WAL");
+        Execute("PRAGMA synchronous = NORMAL");
+        Execute(
+            """
+            CREATE TABLE IF NOT EXISTS placeholders (path TEXT NOT NULL PRIMARY KEY, size INTEGER NOT NULL, version INTEGER NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS clean (path TEXT NOT NULL PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL) WITHOUT ROWID;
+            """);
+    }
+
+    public (long Size, long Version)? GetPlaceholder(string path)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT size, version FROM placeholders WHERE path = @p", ("p", path));
+            using var reader = cmd.ExecuteReader();
+            return reader.Read() ? (reader.GetInt64(0), reader.GetInt64(1)) : null;
+        }
+    }
+
+    public void SetPlaceholder(string path, long size, long version)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "INSERT INTO placeholders (path, size, version) VALUES (@p, @s, @v) ON CONFLICT(path) DO UPDATE SET size = @s, version = @v",
+                ("p", path), ("s", size), ("v", version));
+        }
+    }
+
+    public void RemovePlaceholder(string path)
+    {
+        lock (_gate)
+        {
+            Execute("DELETE FROM placeholders WHERE path = @p", ("p", path));
+        }
+    }
+
+    public (long Size, long MTimeTicks)? GetClean(string path)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT size, mtime FROM clean WHERE path = @p", ("p", path));
+            using var reader = cmd.ExecuteReader();
+            return reader.Read() ? (reader.GetInt64(0), reader.GetInt64(1)) : null;
+        }
+    }
+
+    public void SetClean(string path, long size, long mtimeTicks)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "INSERT INTO clean (path, size, mtime) VALUES (@p, @s, @m) ON CONFLICT(path) DO UPDATE SET size = @s, mtime = @m",
+                ("p", path), ("s", size), ("m", mtimeTicks));
+        }
+    }
+
+    public void RemoveClean(string path)
+    {
+        lock (_gate)
+        {
+            Execute("DELETE FROM clean WHERE path = @p", ("p", path));
+        }
+    }
+
+    /// <summary>Forgets a path and everything under it.</summary>
+    public void RemoveTree(string path)
+    {
+        lock (_gate)
+        {
+            var like = EscapeLike(path) + "/%";
+            Execute("DELETE FROM placeholders WHERE path = @p OR path LIKE @l ESCAPE '\\'", ("p", path), ("l", like));
+            Execute("DELETE FROM clean WHERE path = @p OR path LIKE @l ESCAPE '\\'", ("p", path), ("l", like));
+        }
+    }
+
+    /// <summary>Re-keys a path and everything under it after a move.</summary>
+    public void MoveTree(string from, string to)
+    {
+        lock (_gate)
+        {
+            foreach (var table in new[] { "placeholders", "clean" })
+            {
+                Execute(
+                    $"""
+                    UPDATE {table} SET path = @to || substr(path, @len + 1)
+                    WHERE path = @from OR path LIKE @like ESCAPE '\'
+                    """,
+                    ("to", to), ("len", (long)from.Length), ("from", from), ("like", EscapeLike(from) + "/%"));
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _db.Dispose();
+        }
+    }
+
+    private static string EscapeLike(string text) =>
+        text.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("%", "\\%", StringComparison.Ordinal).Replace("_", "\\_", StringComparison.Ordinal);
+
+    private SqliteCommand Command(string sql, params (string Name, object Value)[] args)
+    {
+        var cmd = _db.CreateCommand();
+        cmd.CommandText = sql;
+        foreach (var (name, value) in args)
+        {
+            cmd.Parameters.AddWithValue("@" + name, value);
+        }
+
+        return cmd;
+    }
+
+    private void Execute(string sql, params (string Name, object Value)[] args)
+    {
+        using var cmd = Command(sql, args);
+        cmd.ExecuteNonQuery();
+    }
+
+    internal static string Describe(long ticks) => ticks.ToString(CultureInfo.InvariantCulture);
+}

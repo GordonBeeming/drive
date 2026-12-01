@@ -1,0 +1,259 @@
+using System.Collections.Concurrent;
+using Drive.Contracts;
+using Drive.Contracts.Client;
+using Drive.Contracts.Errors;
+using Drive.Contracts.Mounts;
+using Drive.Contracts.Nodes;
+using Drive.Sync.Chunking;
+using Drive.Sync.Platform;
+using Drive.Sync.Rules;
+using Drive.Sync.State;
+using Microsoft.Extensions.Logging;
+
+namespace Drive.Sync.Engine;
+
+/// <summary>
+/// The sync engine for one attached mount. It owns the mount's slice of the state store, drives one adapter, and
+/// runs four loops: the change feed, the debounced local events, the transfer dispatcher and the cold-after pass.
+/// Everything that changes the tree (applying a feed page, reconciling a local path, a rename) holds
+/// <c>_treeLock</c>, so the adapter and the node rows never disagree about a path for longer than one step.
+/// Network transfers run outside the lock.
+/// </summary>
+internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
+{
+    private readonly SyncContext _ctx;
+    private readonly IPlatformAdapter _adapter;
+    private readonly ILogger _log;
+    private readonly FastCdcChunker _chunker = new();
+    private readonly SemaphoreSlim _treeLock = new(1, 1);
+    private readonly SemaphoreSlim _slots;
+    private readonly Signal _eventSignal = new();
+    private readonly Signal _workSignal = new();
+    private readonly Signal _doneSignal = new();
+    private readonly object _busyLock = new();
+    private readonly HashSet<NodeId> _busy = [];
+    private readonly ConcurrentDictionary<NodeId, byte> _revokedWhileBusy = new();
+    private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly ChunkDownloader _downloader;
+
+    private CancellationTokenSource? _cts;
+    private Task? _run;
+    private volatile RuleMatcher _rules;
+    private RuleSet _ruleSet;
+    private volatile string _state = "starting";
+    private volatile string? _error;
+
+    public MountEngine(SyncContext ctx, AttachmentRow attachment, IPlatformAdapter adapter)
+    {
+        _ctx = ctx;
+        _adapter = adapter;
+        MountId = attachment.MountId;
+        MountName = attachment.MountName;
+        LocalPath = attachment.LocalPath;
+        RootId = attachment.RootNodeId;
+        _ruleSet = attachment.Rules.WithDefaults();
+        _rules = new RuleMatcher(_ruleSet);
+        _log = ctx.LoggerFactory.CreateLogger($"Drive.Sync.Mount.{attachment.MountName}");
+        _slots = new SemaphoreSlim(ctx.Options.TransferConcurrency);
+        _downloader = new ChunkDownloader(ctx.Api, ctx.Options.DownloadParallelism);
+    }
+
+    public MountId MountId { get; }
+
+    public string MountName { get; }
+
+    public string LocalPath { get; }
+
+    public NodeId RootId { get; }
+
+    /// <summary>Completes once the mount has caught up with the server and scanned the local tree.</summary>
+    public Task Ready => _ready.Task;
+
+    public string State => _state;
+
+    public string? Error => _error;
+
+    private StateStore Store => _ctx.Store;
+
+    private IDriveApi Api => _ctx.Api;
+
+    /// <summary>Starts the mount's background work.</summary>
+    public void Start()
+    {
+        if (_cts is not null)
+        {
+            throw new InvalidOperationException("The mount is already started.");
+        }
+
+        _cts = new CancellationTokenSource();
+        _run = Task.Run(() => RunAsync(_cts.Token));
+    }
+
+    /// <summary>Stops everything gracefully. Queued transfers stay in the state store for the next start.</summary>
+    public async Task StopAsync()
+    {
+        _state = "stopping";
+        if (_cts is not null)
+        {
+            await _cts.CancelAsync().ConfigureAwait(false);
+        }
+
+        if (_run is not null)
+        {
+            await _run.ConfigureAwait(false);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+        await _adapter.DisposeAsync().ConfigureAwait(false);
+        _cts?.Dispose();
+    }
+
+    // ---- ILocalEventSink ----
+
+    public bool IsIgnored(string path) => _rules.IsIgnored(path);
+
+    public async Task ReportAsync(LocalEvent localEvent, CancellationToken cancellationToken)
+    {
+        switch (localEvent.Kind)
+        {
+            case LocalEventKind.OpenedCold:
+                await PullAsync(localEvent.Path, wait: true, cancellationToken).ConfigureAwait(false);
+                break;
+
+            case LocalEventKind.Accessed:
+                {
+                    var node = Store.FindByPath(MountId, RootId, localEvent.Path);
+                    if (node is not null)
+                    {
+                        Store.Touch(MountId, node.NodeId, _ctx.NowMs);
+                    }
+
+                    break;
+                }
+
+            case LocalEventKind.Renamed when localEvent.OldPath is not null:
+                lock (_eventLock)
+                {
+                    _pendingRenames.Enqueue((localEvent.OldPath, localEvent.Path));
+                }
+
+                _eventSignal.Set();
+                break;
+
+            default:
+                QueuePath(localEvent.Path);
+                break;
+        }
+    }
+
+    // ---- lifecycle ----
+
+    private async Task RunAsync(CancellationToken ct)
+    {
+        try
+        {
+            Store.RecoverAfterRestart(MountId);
+            await RetryForeverAsync("catch up", EnsureBootstrappedAsync, ct).ConfigureAwait(false);
+            await RetryForeverAsync("resume conflicts", ResumeConflictsAsync, ct).ConfigureAwait(false);
+            await _adapter.StartAsync(this, ct).ConfigureAwait(false);
+            await RetryForeverAsync("scan local tree", ReconcileTreeAsync, ct).ConfigureAwait(false);
+
+            _state = "ready";
+            _ready.TrySetResult();
+
+            await Task.WhenAll(
+                Task.Run(() => FeedLoopAsync(ct), ct),
+                Task.Run(() => EventLoopAsync(ct), ct),
+                Task.Run(() => DispatchLoopAsync(ct), ct),
+                Task.Run(() => MaintenanceLoopAsync(ct), ct)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            _ready.TrySetCanceled(ct);
+        }
+        catch (Exception ex)
+        {
+            _state = "error";
+            _error = Failure.Describe(ex);
+            _log.LogError(ex, "The mount stopped working.");
+            _ready.TrySetException(ex);
+        }
+    }
+
+    /// <summary>Runs a startup step, retrying with backoff while the server is unreachable.</summary>
+    private async Task RetryForeverAsync(string what, Func<CancellationToken, Task> step, CancellationToken ct)
+    {
+        var attempt = 0;
+        while (true)
+        {
+            try
+            {
+                await step(ct).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && !Failure.IsPermanent(ex))
+            {
+                var delay = Backoff.Delay(attempt++, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap);
+                _log.LogWarning(ex, "Could not {Step}; retrying in {Delay}.", what, delay);
+                await Task.Delay(delay, _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    // ---- rules ----
+
+    public RuleSet GetRules() => _ruleSet;
+
+    public RuleSet SetRules(RuleSet update)
+    {
+        var merged = _ruleSet.Merge(update);
+        Store.SetRules(MountId, merged);
+        _ruleSet = merged;
+        _rules = new RuleMatcher(merged);
+        return merged;
+    }
+
+    // ---- helpers shared by the partial files ----
+
+    private string PathOf(NodeRow node) =>
+        Store.GetPath(MountId, node.NodeId) ?? throw new InvalidOperationException($"Node {node.NodeId} has no path.");
+
+    private NodeRow? FindByPath(string path) => Store.FindByPath(MountId, RootId, path);
+
+    private static PlaceholderSpec SpecFor(string path, NodeRow node) =>
+        new(path, node.Kind, node.Size, node.VersionNumber);
+
+    private async Task<FileChunks> HashLocalAsync(string path, CancellationToken ct)
+    {
+        await using var stream = await _adapter.OpenReadAsync(path, ct).ConfigureAwait(false);
+        return await _chunker.ChunkAsync(stream, ct).ConfigureAwait(false);
+    }
+
+    private static IReadOnlyList<ChunkRef> ToRefs(FileChunks chunks) =>
+        chunks.Chunks.Select(c => new ChunkRef(c.Hash, c.Length)).ToList();
+
+    private async Task<T> WithTreeLockAsync<T>(Func<Task<T>> work, CancellationToken ct)
+    {
+        await _treeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await work().ConfigureAwait(false);
+        }
+        finally
+        {
+            _treeLock.Release();
+        }
+    }
+
+    private Task WithTreeLockAsync(Func<Task> work, CancellationToken ct) =>
+        WithTreeLockAsync(async () =>
+        {
+            await work().ConfigureAwait(false);
+            return 0;
+        }, ct);
+
+    private static DriveApiException ApiError(string code) => new(ApiProblem.For(code));
+}

@@ -16,6 +16,9 @@
     <PackageVersion Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
     <PackageVersion Include="System.CommandLine" Version="3.0.0" />
 
+    <!-- Client state store -->
+    <PackageVersion Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+
     <!-- Service defaults -->
     <PackageVersion Include="Microsoft.Extensions.Http.Resilience" Version="11.0.1" />
     <PackageVersion Include="Microsoft.Extensions.ServiceDiscovery" Version="11.0.1" />

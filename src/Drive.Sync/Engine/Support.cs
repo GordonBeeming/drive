@@ -1,0 +1,107 @@
+using System.Net.Sockets;
+using Drive.Sync.Chunking;
+using Drive.Contracts.Errors;
+
+namespace Drive.Sync.Engine;
+
+/// <summary>Exponential backoff with jitter and a cap.</summary>
+internal static class Backoff
+{
+    /// <summary>The delay before retry number <paramref name="attempt"/> (0 for the first retry).</summary>
+    public static TimeSpan Delay(int attempt, TimeSpan initial, TimeSpan cap)
+    {
+        var exponent = Math.Min(Math.Max(attempt, 0), 30);
+        var ticks = Math.Min(initial.Ticks * Math.Pow(2, exponent), cap.Ticks);
+        // Spread retries over the upper half of the window so devices that failed together do not retry together.
+        var jittered = ticks * (0.5 + (Random.Shared.NextDouble() * 0.5));
+        return TimeSpan.FromTicks((long)jittered);
+    }
+}
+
+/// <summary>How an exception from a transfer should be handled.</summary>
+internal static class Failure
+{
+    /// <summary>The network or the server is unreachable. Retried forever without using up attempts.</summary>
+    public static bool IsOffline(Exception ex) => ex switch
+    {
+        HttpRequestException => true,
+        SocketException => true,
+        TimeoutException => true,
+        IOException { InnerException: SocketException } => true,
+        DriveApiException api => api.Status is 502 or 503 or 504 || api.Code == ErrorCodes.StorageUnavailable,
+        _ => false,
+    };
+
+    /// <summary>A retry cannot help: the request itself is wrong.</summary>
+    public static bool IsPermanent(Exception ex) => ex switch
+    {
+        FileTooLargeException => true,
+        DriveApiException api => api.Status is >= 400 and < 500
+            && api.Code is not (ErrorCodes.PendingUpload or ErrorCodes.RateLimited or ErrorCodes.Unauthorized
+                or ErrorCodes.LeaseNotHeld or ErrorCodes.UploadExpired),
+        _ => false,
+    };
+
+    /// <summary>A short reason for the failed-items list. Never includes file content.</summary>
+    public static string Describe(Exception ex) => ex is DriveApiException api ? $"{api.Code}: {api.Message}" : $"{ex.GetType().Name}: {ex.Message}";
+}
+
+/// <summary>A wake-up call for a loop that sleeps until there is work.</summary>
+internal sealed class Signal
+{
+    private readonly SemaphoreSlim _gate = new(0, 1);
+
+    public void Set()
+    {
+        try
+        {
+            _gate.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+            // Already signalled; the waiter will see the work.
+        }
+    }
+
+    /// <summary>Waits for <see cref="Set"/> or the timeout. Cancellation throws.</summary>
+    public async Task WaitAsync(TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        if (timeout < TimeSpan.Zero)
+        {
+            timeout = TimeSpan.Zero;
+        }
+
+        await _gate.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+    }
+}
+
+/// <summary>Raised when downloaded bytes do not hash to what the server said they would.</summary>
+public sealed class ContentVerificationException(string message) : Exception(message);
+
+/// <summary>An error the engine raises for a request it cannot honour; <see cref="Code"/> maps to a control error code.</summary>
+public sealed class SyncRequestException(string code, string message) : Exception(message)
+{
+    /// <summary>One of <c>ControlErrors</c>.</summary>
+    public string Code { get; } = code;
+}
+
+/// <summary>Mount-relative path helpers. Paths use '/' and have no leading or trailing slash.</summary>
+internal static class RelPath
+{
+    public static string Combine(string parent, string name) => parent.Length == 0 ? name : parent + "/" + name;
+
+    public static string Parent(string path)
+    {
+        var slash = path.LastIndexOf('/');
+        return slash < 0 ? string.Empty : path[..slash];
+    }
+
+    public static string Name(string path)
+    {
+        var slash = path.LastIndexOf('/');
+        return slash < 0 ? path : path[(slash + 1)..];
+    }
+
+    public static bool IsUnder(string path, string folder) =>
+        folder.Length == 0 || path.StartsWith(folder + "/", StringComparison.Ordinal);
+}

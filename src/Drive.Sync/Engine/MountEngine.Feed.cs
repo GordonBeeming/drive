@@ -1,0 +1,564 @@
+using System.Diagnostics;
+using Drive.Contracts;
+using Drive.Contracts.Errors;
+using Drive.Contracts.Nodes;
+using Drive.Contracts.Sync;
+using Drive.Sync.Platform;
+using Drive.Sync.State;
+using Microsoft.Extensions.Logging;
+
+namespace Drive.Sync.Engine;
+
+/// <summary>Raised when a change refers to a node the engine has never seen, so the tree must be listed again.</summary>
+internal sealed class FeedGapException(string message) : Exception(message);
+
+internal sealed partial class MountEngine
+{
+    private sealed record ServerNode(NodeId Id, NodeId? ParentId, string Name, NodeKind Kind, VersionInfo? Version);
+
+    private long Cursor => Store.GetAttachment(MountId)?.Cursor ?? 0;
+
+    // ---- bootstrap and catch-up ----
+
+    private async Task EnsureBootstrappedAsync(CancellationToken ct)
+    {
+        var attachment = Store.GetAttachment(MountId) ?? throw new InvalidOperationException("The mount is not attached.");
+        if (!attachment.Bootstrapped)
+        {
+            await ReListAsync(first: true, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await CatchUpAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Reads the feed up to the mount's current head without waiting for new changes.</summary>
+    private async Task CatchUpAsync(CancellationToken ct)
+    {
+        try
+        {
+            var head = (await Api.GetMountAsync(MountId, ct).ConfigureAwait(false)).HeadSeq;
+            while (Cursor < head)
+            {
+                var page = await Api.GetChangesAsync(MountId, Cursor, DriveLimits.PageSize, ct).ConfigureAwait(false);
+                await ApplyPageAsync(page, ct).ConfigureAwait(false);
+                if (page.Changes.Count == 0)
+                {
+                    break;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is FeedGapException || ex is DriveApiException { Code: ErrorCodes.CursorTooOld })
+        {
+            await ReListAsync(first: false, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Lists the whole tree from the server and brings the local rows and placeholders in line with it, then restarts
+    /// the feed from the head the mount had when listing began, so changes made while listing are replayed.
+    /// </summary>
+    private async Task ReListAsync(bool first, CancellationToken ct)
+    {
+        var head = (await Api.GetMountAsync(MountId, ct).ConfigureAwait(false)).HeadSeq;
+        var epoch = Store.NextEpoch(MountId);
+        EnsureRootRow(epoch);
+
+        var folders = new Stack<NodeId>();
+        folders.Push(RootId);
+        while (folders.TryPop(out var folderId))
+        {
+            string? pageCursor = null;
+            do
+            {
+                var page = await Api.ListChildrenAsync(folderId, pageCursor, DriveLimits.PageSize, ct).ConfigureAwait(false);
+                await WithTreeLockAsync(async () =>
+                {
+                    foreach (var item in page.Items)
+                    {
+                        await ApplyServerNodeAsync(FromInfo(item), epoch, ct).ConfigureAwait(false);
+                    }
+                }, ct).ConfigureAwait(false);
+
+                foreach (var item in page.Items.Where(i => i.Kind == NodeKind.Folder))
+                {
+                    folders.Push(item.Id);
+                }
+
+                pageCursor = page.NextCursor;
+            }
+            while (pageCursor is not null);
+        }
+
+        if (!first)
+        {
+            foreach (var unseen in Store.ListUnseen(MountId, epoch))
+            {
+                await WithTreeLockAsync(() => ApplyRemoteDeleteAsync(unseen.NodeId, ct), ct).ConfigureAwait(false);
+            }
+        }
+
+        Store.SetBootstrapped(MountId, head);
+    }
+
+    private void EnsureRootRow(long epoch)
+    {
+        if (Store.GetNode(MountId, RootId) is null)
+        {
+            Store.UpsertNode(new NodeRow(
+                MountId, RootId, null, string.Empty, NodeKind.Folder, null, 0, default, 0, NodeState.Hot, true, _ctx.NowMs, epoch, null));
+        }
+    }
+
+    private static ServerNode FromInfo(NodeInfo info) => new(info.Id, info.ParentId, info.Name, info.Kind, info.Version);
+
+    // ---- the feed ----
+
+    private async Task FeedLoopAsync(CancellationToken ct)
+    {
+        var failures = 0;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var started = Stopwatch.GetTimestamp();
+                var page = await Api.GetChangesAsync(MountId, Cursor, DriveLimits.PageSize, ct).ConfigureAwait(false);
+                await ApplyPageAsync(page, ct).ConfigureAwait(false);
+                failures = 0;
+                if (page.Changes.Count == 0 && !page.HasMore && Stopwatch.GetElapsedTime(started) < TimeSpan.FromMilliseconds(100))
+                {
+                    // A server that answers an empty page at once would otherwise be polled in a tight loop.
+                    await Task.Delay(TimeSpan.FromMilliseconds(100), ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex) when (ex is FeedGapException || ex is DriveApiException { Code: ErrorCodes.CursorTooOld })
+            {
+                _log.LogInformation("The change feed cannot continue from the stored position; listing the tree again.");
+                await RelistWithBackoffAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var delay = Backoff.Delay(failures++, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap);
+                _log.LogWarning(ex, "The change feed failed; retrying in {Delay}.", delay);
+                await Task.Delay(delay, _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private Task RelistWithBackoffAsync(CancellationToken ct) =>
+        RetryForeverAsync("list the tree", token => ReListAsync(first: false, token), ct);
+
+    private Task ApplyPageAsync(ChangePage page, CancellationToken ct) =>
+        WithTreeLockAsync(async () =>
+        {
+            var cursor = Cursor;
+            foreach (var change in page.Changes.OrderBy(c => c.Seq))
+            {
+                if (change.Seq <= cursor)
+                {
+                    continue;
+                }
+
+                await ApplyChangeAsync(change, ct).ConfigureAwait(false);
+            }
+
+            if (page.NextSeq > cursor)
+            {
+                Store.SetCursor(MountId, page.NextSeq);
+            }
+        }, ct);
+
+    private async Task ApplyChangeAsync(Change change, CancellationToken ct)
+    {
+        switch (change.Kind)
+        {
+            case ChangeKind.NodeCreated:
+                if (change.NodeId is { } created && change.Name is { } createdName && change.NodeKind is { } createdKind)
+                {
+                    await ApplyServerNodeAsync(new ServerNode(created, change.ParentId, createdName, createdKind, change.Version), null, ct)
+                        .ConfigureAwait(false);
+                }
+
+                break;
+
+            case ChangeKind.NodeUpdated:
+                if (change.NodeId is { } updated && change.ParentId is { } parentId && change.Name is { } name)
+                {
+                    var row = Store.GetNode(MountId, updated)
+                        ?? throw new FeedGapException($"Node {updated} was renamed before it was ever seen.");
+                    if (row.ParentId != parentId || row.Name != name)
+                    {
+                        await MoveRowAsync(row, parentId, name, ct).ConfigureAwait(false);
+                    }
+                }
+
+                break;
+
+            case ChangeKind.VersionCommitted:
+                if (change.NodeId is { } versioned && change.Version is { } version)
+                {
+                    var row = Store.GetNode(MountId, versioned)
+                        ?? throw new FeedGapException($"Node {versioned} got a version before it was ever seen.");
+                    await ApplyVersionAsync(row, version, change.OriginDeviceId == _ctx.DeviceId, ct).ConfigureAwait(false);
+                }
+
+                break;
+
+            case ChangeKind.NodeDeleted:
+                if (change.NodeId is { } deleted)
+                {
+                    await ApplyRemoteDeleteAsync(deleted, ct).ConfigureAwait(false);
+                }
+
+                break;
+
+            case ChangeKind.LeaseRevoked:
+                if (change.TargetDeviceId == _ctx.DeviceId && change.NodeId is { } revoked
+                    && Store.GetNode(MountId, revoked) is { } revokedRow)
+                {
+                    await HandleLeaseLostAsync(revokedRow, null, ct).ConfigureAwait(false);
+                }
+
+                break;
+
+            case ChangeKind.MembershipChanged:
+                _log.LogInformation("Membership of mount {Mount} changed.", MountName);
+                break;
+
+            default:
+                _log.LogWarning("Ignoring a change of unknown kind {Kind}.", change.Kind);
+                break;
+        }
+    }
+
+    // ---- applying server state ----
+
+    /// <summary>Makes the local rows and placeholders include the server's node. The caller holds the tree lock.</summary>
+    private async Task ApplyServerNodeAsync(ServerNode server, long? epoch, CancellationToken ct)
+    {
+        var existing = Store.GetNode(MountId, server.Id);
+        if (existing is not null)
+        {
+            if (server.ParentId is { } parentId && (existing.ParentId != parentId || existing.Name != server.Name))
+            {
+                await MoveRowAsync(existing, parentId, server.Name, ct).ConfigureAwait(false);
+            }
+
+            if (!existing.RemoteCreated)
+            {
+                Store.SetRemoteCreated(MountId, existing.NodeId);
+            }
+
+            if (epoch is { } seen)
+            {
+                Store.SetEpoch(MountId, existing.NodeId, seen);
+            }
+
+            if (server.Version is { } version && server.Kind == NodeKind.File)
+            {
+                var current = Store.GetNode(MountId, server.Id) ?? existing;
+                await ApplyVersionAsync(current, version, false, ct).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        if (server.ParentId is not { } parent)
+        {
+            return;
+        }
+
+        var parentRow = Store.GetNode(MountId, parent)
+            ?? throw new FeedGapException($"Node {server.Id} arrived before its parent {parent}.");
+        var parentPath = PathOf(parentRow);
+        var path = RelPath.Combine(parentPath, server.Name);
+
+        var clash = Store.FindChild(MountId, parent, server.Name);
+        if (clash is not null)
+        {
+            if (clash.RemoteCreated)
+            {
+                // The server no longer has the node that used to hold this name.
+                await ApplyRemoteDeleteAsync(clash.NodeId, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                // A file made here that the server has not seen loses the name to the one it knows.
+                await RelocateRowAsConflictAsync(clash, ct).ConfigureAwait(false);
+            }
+        }
+
+        var ignored = _rules.IsIgnored(path);
+        var version2 = server.Version;
+        var row = new NodeRow(
+            MountId, server.Id, parent, server.Name, server.Kind, version2?.Id, version2?.Number ?? 0,
+            version2?.Hash ?? default, version2?.Size ?? 0,
+            server.Kind == NodeKind.Folder ? NodeState.Hot : NodeState.Placeholder,
+            true, _ctx.NowMs, epoch ?? 0, null);
+        IReadOnlyList<ChunkRef>? adoptedChunks = null;
+
+        if (!ignored)
+        {
+            if (server.Kind == NodeKind.Folder)
+            {
+                await MaterializeServerFolderAsync(path, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                var adopted = await MaterializeServerFileAsync(path, row, ct).ConfigureAwait(false);
+                if (adopted is not null)
+                {
+                    row = row with { State = NodeState.Hot };
+                    adoptedChunks = ToRefs(adopted);
+                }
+            }
+        }
+
+        Store.UpsertNode(row);
+        if (adoptedChunks is not null)
+        {
+            Store.ReplaceChunks(MountId, row.NodeId, adoptedChunks);
+        }
+    }
+
+    private async Task MaterializeServerFolderAsync(string path, CancellationToken ct)
+    {
+        var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+        if (local.Exists && local.Kind == NodeKind.File)
+        {
+            await RelocateUnregisteredAsConflictAsync(path, ct).ConfigureAwait(false);
+            local = LocalState.Missing;
+        }
+
+        if (!local.Exists)
+        {
+            await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec(path, NodeKind.Folder, 0, 0), ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Shows a server file locally. Returns the file's chunks when the path already held identical content, which is
+    /// then adopted as the clean copy; returns null when a placeholder was materialised. Different content that
+    /// happens to sit at the path is moved aside as a conflict copy, never overwritten.
+    /// </summary>
+    private async Task<Chunking.FileChunks?> MaterializeServerFileAsync(string path, NodeRow row, CancellationToken ct)
+    {
+        var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+        if (local.Exists && local.Kind == NodeKind.Folder)
+        {
+            await RelocateUnregisteredAsConflictAsync(path, ct).ConfigureAwait(false);
+            local = LocalState.Missing;
+        }
+
+        if (local.Exists && local.IsMaterialized)
+        {
+            var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
+            var identical = row.VersionNumber == 0 ? chunks.Size == 0 : chunks.Hash == row.Hash;
+            if (identical)
+            {
+                await _adapter.MarkCleanAsync(path, ct).ConfigureAwait(false);
+                return chunks;
+            }
+
+            await RelocateUnregisteredAsConflictAsync(path, ct).ConfigureAwait(false);
+        }
+
+        await _adapter.MaterializePlaceholderAsync(SpecFor(path, row), ct).ConfigureAwait(false);
+        return null;
+    }
+
+    private async Task ApplyVersionAsync(NodeRow row, VersionInfo version, bool fromThisDevice, CancellationToken ct)
+    {
+        if (row.Kind != NodeKind.File || version.Number <= row.VersionNumber)
+        {
+            return;
+        }
+
+        if (row.State == NodeState.Placeholder)
+        {
+            Store.SetServerVersion(MountId, row.NodeId, version.Id, version.Number, version.Hash, version.Size);
+            var path = PathOf(row);
+            if (!_rules.IsIgnored(path))
+            {
+                await _adapter.MaterializePlaceholderAsync(
+                    new PlaceholderSpec(path, NodeKind.File, version.Size, version.Number), ct).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        if (fromThisDevice)
+        {
+            // Our own commit; the upload that made it records the version itself.
+            return;
+        }
+
+        await HandleLeaseLostAsync(row, version, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Another device has taken the file, or committed a newer version of it. A clean copy goes back to a
+    /// placeholder; a copy with undeclared edits is kept as a conflict copy, never destroyed.
+    /// </summary>
+    private async Task HandleLeaseLostAsync(NodeRow row, VersionInfo? newer, CancellationToken ct)
+    {
+        if (row.Kind != NodeKind.File)
+        {
+            return;
+        }
+
+        switch (row.State)
+        {
+            case NodeState.Placeholder:
+                return;
+
+            case NodeState.Hydrating:
+                _revokedWhileBusy[row.NodeId] = 0;
+                return;
+
+            case NodeState.Uploading:
+            case NodeState.Conflict:
+                // An upload that lost the race finds out when it declares; a conflict is already being handled.
+                return;
+        }
+
+        var path = PathOf(row);
+        if (_rules.IsIgnored(path))
+        {
+            return;
+        }
+
+        var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+        if (!local.Exists || !local.IsMaterialized)
+        {
+            ResetToPlaceholder(row, newer);
+            return;
+        }
+
+        var dirty = row.State == NodeState.Dirty || local.IsDirty;
+        if (dirty)
+        {
+            // Hash the bytes: an adapter can call a file dirty after a touch that changed nothing.
+            var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
+            dirty = row.VersionNumber == 0 || chunks.Hash != row.Hash;
+        }
+
+        if (!dirty)
+        {
+            var spec = new PlaceholderSpec(path, NodeKind.File, newer?.Size ?? row.Size, newer?.Number ?? row.VersionNumber);
+            await _adapter.EvictAsync(spec, ct).ConfigureAwait(false);
+            Store.DeleteQueuedTransfers(MountId, row.NodeId, TransferKind.Upload);
+            ResetToPlaceholder(row, newer);
+            return;
+        }
+
+        await ConflictCopyAsync(row, newer, ct).ConfigureAwait(false);
+    }
+
+    private void ResetToPlaceholder(NodeRow row, VersionInfo? newer)
+    {
+        Store.InTransaction(() =>
+        {
+            Store.SetState(MountId, row.NodeId, NodeState.Placeholder);
+            Store.ReplaceChunks(MountId, row.NodeId, []);
+            if (newer is not null)
+            {
+                Store.SetServerVersion(MountId, row.NodeId, newer.Id, newer.Number, newer.Hash, newer.Size);
+            }
+        });
+    }
+
+    private async Task MoveRowAsync(NodeRow row, NodeId newParentId, string newName, CancellationToken ct)
+    {
+        var newParent = Store.GetNode(MountId, newParentId)
+            ?? throw new FeedGapException($"Node {row.NodeId} moved under unknown folder {newParentId}.");
+        var oldPath = PathOf(row);
+        var newPath = RelPath.Combine(PathOf(newParent), newName);
+
+        var clash = Store.FindChild(MountId, newParentId, newName);
+        if (clash is not null && clash.NodeId != row.NodeId)
+        {
+            if (clash.RemoteCreated)
+            {
+                await ApplyRemoteDeleteAsync(clash.NodeId, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await RelocateRowAsConflictAsync(clash, ct).ConfigureAwait(false);
+            }
+        }
+
+        var oldIgnored = _rules.IsIgnored(oldPath);
+        var newIgnored = _rules.IsIgnored(newPath);
+        if (!oldIgnored && !newIgnored)
+        {
+            await _adapter.MoveAsync(oldPath, newPath, ct).ConfigureAwait(false);
+        }
+        else if (oldIgnored && !newIgnored)
+        {
+            await _adapter.MaterializePlaceholderAsync(SpecFor(newPath, row), ct).ConfigureAwait(false);
+        }
+
+        Store.SetParentAndName(MountId, row.NodeId, newParentId, newName);
+    }
+
+    /// <summary>
+    /// Removes a node the server no longer has, with its subtree. Placeholders and clean files are removed from disk;
+    /// a file with edits not yet uploaded stays and is registered again as a new file.
+    /// </summary>
+    private async Task ApplyRemoteDeleteAsync(NodeId nodeId, CancellationToken ct)
+    {
+        var subtree = Store.GetSubtree(MountId, nodeId);
+        if (subtree.Count == 0)
+        {
+            return;
+        }
+
+        var paths = new Dictionary<NodeId, string>(subtree.Count);
+        foreach (var row in subtree)
+        {
+            if (Store.GetPath(MountId, row.NodeId) is { } path)
+            {
+                paths[row.NodeId] = path;
+            }
+        }
+
+        var kept = new List<string>();
+        foreach (var row in subtree)
+        {
+            if (!paths.TryGetValue(row.NodeId, out var path) || _rules.IsIgnored(path))
+            {
+                continue;
+            }
+
+            if (row.Kind == NodeKind.File)
+            {
+                var keep = row.State is NodeState.Dirty or NodeState.Uploading or NodeState.Conflict;
+                if (!keep && row.State == NodeState.Hot)
+                {
+                    var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+                    keep = local.IsDirty;
+                }
+
+                if (keep)
+                {
+                    kept.Add(path);
+                    continue;
+                }
+            }
+
+            await _adapter.RemoveAsync(path, ct).ConfigureAwait(false);
+        }
+
+        Store.DeleteNodes(MountId, subtree.Select(r => r.NodeId));
+        foreach (var path in kept)
+        {
+            QueuePath(path);
+        }
+    }
+}

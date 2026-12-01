@@ -1,0 +1,192 @@
+using System.Security.Cryptography;
+using Drive.Contracts;
+using Drive.Contracts.Mounts;
+using Drive.Sync.Folder;
+using Drive.Sync.Rules;
+
+namespace Drive.Sync.Tests.Fakes;
+
+/// <summary>A clock that runs with real time plus an offset tests can push forward.</summary>
+public sealed class SkewedTimeProvider : TimeProvider
+{
+    private long _offsetTicks;
+
+    public void Advance(TimeSpan by) => Interlocked.Add(ref _offsetTicks, by.Ticks);
+
+    public override DateTimeOffset GetUtcNow() => base.GetUtcNow().AddTicks(Interlocked.Read(ref _offsetTicks));
+}
+
+/// <summary>One simulated machine: a daemon, its state directory, a synced folder and a fake API client.</summary>
+public sealed class TestDevice : IAsyncDisposable
+{
+    private readonly FakeDriveServer _server;
+    private readonly Action<DriveSyncOptions>? _tweak;
+
+    private TestDevice(FakeDriveServer server, string name, string home, DeviceId id, SkewedTimeProvider clock, Action<DriveSyncOptions>? tweak)
+    {
+        _server = server;
+        Name = name;
+        Home = home;
+        Id = id;
+        Clock = clock;
+        _tweak = tweak;
+    }
+
+    public string Name { get; }
+
+    public string Home { get; }
+
+    public DeviceId Id { get; }
+
+    public SkewedTimeProvider Clock { get; }
+
+    public string StateDirectory => Path.Combine(Home, "s");
+
+    public string Root => Path.Combine(Home, "f");
+
+    private FakeDriveApi? _api;
+    private SyncDaemon? _daemon;
+
+    public FakeDriveApi Api => _api ?? throw new InvalidOperationException("The device is not started.");
+
+    public SyncDaemon Daemon => _daemon ?? throw new InvalidOperationException("The device is not started.");
+
+    public static string NewHome()
+    {
+        var home = Path.Combine(Path.GetTempPath(), "dt" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(home);
+        return home;
+    }
+
+    public static async Task<TestDevice> StartAsync(
+        FakeDriveServer server, string name, string? home = null, DeviceId? id = null, SkewedTimeProvider? clock = null,
+        Action<DriveSyncOptions>? tweak = null)
+    {
+        var device = new TestDevice(server, name, home ?? NewHome(), id ?? DeviceId.New(), clock ?? new SkewedTimeProvider(), tweak);
+        await device.StartDaemonAsync();
+        return device;
+    }
+
+    public async Task StartDaemonAsync()
+    {
+        _api = _server.CreateClient(Id);
+        Directory.CreateDirectory(Root);
+        var options = new DriveSyncOptions
+        {
+            StateDirectory = StateDirectory,
+            DeviceName = Name,
+            QuietPeriod = TimeSpan.FromMilliseconds(150),
+            BackoffInitial = TimeSpan.FromMilliseconds(40),
+            BackoffCap = TimeSpan.FromMilliseconds(400),
+            ColdSweepInterval = TimeSpan.FromHours(1),
+            TimeProvider = Clock,
+        };
+        _tweak?.Invoke(options);
+        _daemon = new SyncDaemon(
+            Api,
+            new FolderAdapterFactory(new FolderAdapterOptions { ScanInterval = TimeSpan.FromMilliseconds(250) }),
+            options,
+            FileLoggerFactory.FromEnvironment());
+        await Daemon.StartAsync(CancellationToken.None);
+    }
+
+    public async Task StopDaemonAsync() => await Daemon.DisposeAsync();
+
+    public async Task RestartAsync()
+    {
+        await StopDaemonAsync();
+        await StartDaemonAsync();
+        await Daemon.WaitUntilReadyAsync(CancellationToken.None);
+    }
+
+    public Task AttachAsync(MountInfo mount, RuleSet? rules = null) =>
+        Daemon.AttachAsync(mount.Id.ToString(), Root, rules, CancellationToken.None);
+
+    /// <summary>The state of a path as the daemon sees it, or "none" while it knows nothing of it yet.</summary>
+    public string StateOf(string rel)
+    {
+        try
+        {
+            return Daemon.GetStatus(null, PathOf(rel)).Path?.State ?? "none";
+        }
+        catch (Drive.Sync.Engine.SyncRequestException)
+        {
+            return "none";
+        }
+    }
+
+    public string PathOf(string rel) => Path.Combine(Root, rel.Replace('/', Path.DirectorySeparatorChar));
+
+    public void Write(string rel, byte[] content)
+    {
+        var full = PathOf(rel);
+        Directory.CreateDirectory(Path.GetDirectoryName(full) ?? Root);
+        File.WriteAllBytes(full, content);
+    }
+
+    public byte[] Read(string rel) => File.ReadAllBytes(PathOf(rel));
+
+    public bool Exists(string rel) => File.Exists(PathOf(rel)) || Directory.Exists(PathOf(rel));
+
+    public long LengthOf(string rel) => new FileInfo(PathOf(rel)).Length;
+
+    public async ValueTask DisposeAsync()
+    {
+        await Daemon.DisposeAsync();
+        try
+        {
+            Directory.Delete(Home, recursive: true);
+        }
+        catch (IOException)
+        {
+            // A watcher or database handle that is still closing; the OS clears the temp folder.
+        }
+    }
+
+    public static byte[] Random(int length, int? seed = null)
+    {
+        var data = new byte[length];
+        if (seed is { } s)
+        {
+            new System.Random(s).NextBytes(data);
+        }
+        else
+        {
+            RandomNumberGenerator.Fill(data);
+        }
+
+        return data;
+    }
+
+    public static async Task EventuallyAsync(Func<bool> condition, string what, int seconds = 30)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(seconds);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition())
+            {
+                return;
+            }
+
+            await Task.Delay(50);
+        }
+
+        Assert.Fail($"Timed out after {seconds}s waiting for: {what}");
+    }
+
+    public static async Task EventuallyAsync(Func<Task<bool>> condition, string what, int seconds = 30)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(seconds);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (await condition())
+            {
+                return;
+            }
+
+            await Task.Delay(50);
+        }
+
+        Assert.Fail($"Timed out after {seconds}s waiting for: {what}");
+    }
+}
