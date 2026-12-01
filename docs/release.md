@@ -53,15 +53,14 @@ One environment per deploy target (`dev`, `uat`, `prod`; the name you pick is wh
 | Name | Kind | What it is |
 | --- | --- | --- |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | secret | The app registration and subscription the federated credential belongs to |
+| `CLOUDFLARE_TUNNEL_TOKEN`, `JWT_SIGNING_KEY_CURRENT`, `JWT_SIGNING_KEY_PREVIOUS`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | secret | The secure Bicep parameters. Every deployment writes them to Key Vault as a new version, so they must always hold the real values |
 | `AZURE_LOCATION` | variable | Region for the subscription-scope deployment |
-| `AZURE_RESOURCE_GROUP` | variable | Resource group holding the container apps |
-| `API_APP_NAME` | variable | API container app name |
-| `MIGRATE_JOB_NAME` | variable | Container Apps job that runs the migrator |
-| `LOG_ANALYTICS_WORKSPACE_ID` | variable | Workspace customer id (a GUID), used to fetch failed migration logs |
-| `API_PUBLIC_HOSTNAME` | variable | Public hostname for the smoke check, no scheme |
-| `BICEP_PARAMETERS_FILE` | variable | Optional repo path to a JSON parameters file merged with the image parameters |
+| `API_PUBLIC_HOSTNAME` | variable | Cloudflare route hostname for the smoke check, no scheme (created by hand, not by Bicep) |
+| `BICEP_PARAMETERS_FILE` | variable | Repo path to a JSON parameters file with the non-secret parameters: `environmentName`, `sqlAdminObjectId`, `sqlAdminLogin`, `cloudflaredImageDigest` |
 
-`main.bicep` must accept `imageOwner`, `apiImageTag` and `migratorImageTag`.
+The resource group, API app, migrate job and Log Analytics workspace id are read from the deployment outputs (`resourceGroupName`, `apiAppName`, `migrateJobName`, `logAnalyticsWorkspaceCustomerId`), so none is configured here.
+
+`main.bicep` must also accept `imageOwner`, `apiImageTag` and `migratorImageTag`, which the workflow supplies. The secure parameters are written to a private temporary file, never the command line, and the file is deleted after the deployment.
 
 CI uses no secrets and runs safely on fork pull requests.
 

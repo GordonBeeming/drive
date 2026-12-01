@@ -46,13 +46,16 @@ print_job_logs() {
   fi
 
   local console_query system_query attempt rows
-  console_query="ContainerAppConsoleLogs_CL | where ContainerJobName_s == '${MIGRATE_JOB_NAME}' | where ContainerGroupName_s startswith '${execution}' | order by TimeGenerated asc | project TimeGenerated, Log_s"
-  system_query="ContainerAppSystemLogs_CL | where JobName_s == '${MIGRATE_JOB_NAME}' | where ExecutionName_s == '${execution}' | order by TimeGenerated asc | project TimeGenerated, Reason_s, Log_s"
+  # Diagnostic settings write to the dedicated ContainerAppConsoleLogs and ContainerAppSystemLogs tables.
+  # Column names are not confirmed against a real run, so column_ifexists keeps a wrong guess from
+  # turning into a query error that hides the log lines.
+  console_query="ContainerAppConsoleLogs | where column_ifexists('ContainerJobName','') == '${MIGRATE_JOB_NAME}' or column_ifexists('ContainerGroupName','') startswith '${execution}' | order by TimeGenerated asc | project TimeGenerated, Log=column_ifexists('Log','')"
+  system_query="ContainerAppSystemLogs | where column_ifexists('JobName','') == '${MIGRATE_JOB_NAME}' or column_ifexists('ExecutionName','') == '${execution}' | order by TimeGenerated asc | project TimeGenerated, Reason=column_ifexists('Reason',''), Log=column_ifexists('Log','')"
 
   # Ingestion into Log Analytics trails the container by a minute or more, so an empty result is retried.
   for ((attempt = 1; attempt <= LOG_QUERY_ATTEMPTS; attempt++)); do
     rows="$(az monitor log-analytics query --workspace "$LOG_ANALYTICS_WORKSPACE_ID" \
-      --analytics-query "$console_query" --query '[].[TimeGenerated, Log_s]' -o tsv 2>&1)" || rows=""
+      --analytics-query "$console_query" --query '[].[TimeGenerated, Log]' -o tsv 2>&1)" || rows=""
     if [[ -n "$rows" ]]; then
       echo "::group::migrate job console logs"
       printf '%s\n' "$rows"
@@ -69,7 +72,7 @@ print_job_logs() {
   done
 
   rows="$(az monitor log-analytics query --workspace "$LOG_ANALYTICS_WORKSPACE_ID" \
-    --analytics-query "$system_query" --query '[].[TimeGenerated, Reason_s, Log_s]' -o tsv 2>&1)" || rows=""
+    --analytics-query "$system_query" --query '[].[TimeGenerated, Reason, Log]' -o tsv 2>&1)" || rows=""
   if [[ -n "$rows" ]]; then
     echo "::group::migrate job system logs"
     printf '%s\n' "$rows"
