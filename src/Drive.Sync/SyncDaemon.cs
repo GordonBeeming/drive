@@ -96,7 +96,13 @@ public sealed class SyncDaemon : IAsyncDisposable
             ClearDirectory(temp);
             _ctx = new SyncContext(_api, _store, _options, _loggerFactory, deviceId, temp);
 
-            foreach (var attachment in _store.ListAttachments())
+            var attached = _store.ListAttachments();
+            foreach (var orphan in OrphanedAdapterState(stateDirectory, attached))
+            {
+                DeleteAdapterState(orphan);
+            }
+
+            foreach (var attachment in attached)
             {
                 StartEngine(attachment);
             }
@@ -195,6 +201,40 @@ public sealed class SyncDaemon : IAsyncDisposable
         _started = false;
     }
 
+    private static IEnumerable<MountId> OrphanedAdapterState(string stateDirectory, IReadOnlyList<AttachmentRow> attached)
+    {
+        var root = Path.Combine(stateDirectory, "mounts");
+        if (!Directory.Exists(root))
+        {
+            yield break;
+        }
+
+        var known = attached.Select(a => a.MountId).ToHashSet();
+        foreach (var directory in Directory.EnumerateDirectories(root))
+        {
+            if (MountId.TryParse(Path.GetFileName(directory), CultureInfo.InvariantCulture, out var id) && !known.Contains(id))
+            {
+                yield return id;
+            }
+        }
+    }
+
+    private void DeleteAdapterState(MountId mount)
+    {
+        var directory = Path.Combine(Path.GetFullPath(_options.StateDirectory), "mounts", mount.ToString());
+        try
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+        catch (IOException ex)
+        {
+            _log.LogWarning(ex, "Could not remove the left-over adapter state of mount {Mount}.", mount);
+        }
+    }
+
     private static FileStream AcquireLock(string stateDirectory)
     {
         try
@@ -267,6 +307,8 @@ public sealed class SyncDaemon : IAsyncDisposable
                 throw new SyncRequestException(ControlErrors.BadRequest, $"'{fullPath}' already holds another mount.");
             }
 
+            // No attachment row means whatever an adapter left for this mount is from a detach that did not finish.
+            DeleteAdapterState(info.Id);
             var effective = _options.DefaultRules.WithDefaults().Merge(rules ?? new RuleSet());
             var row = new AttachmentRow(info.Id, info.Name, fullPath, info.RootNodeId, 0, false, effective, 0);
             context.Store.UpsertAttachment(row);
@@ -339,6 +381,11 @@ public sealed class SyncDaemon : IAsyncDisposable
         {
             engine = FindEngine(mount);
             var unsynced = engine.UnsyncedPaths();
+            if (!force && engine.Adapter is IDetachableAdapter looking)
+            {
+                unsynced = [.. unsynced.Union(await looking.FindUnsyncedAsync(cancellationToken).ConfigureAwait(false)).Order(StringComparer.Ordinal)];
+            }
+
             if (unsynced.Count > 0 && !force)
             {
                 var shown = string.Join(", ", unsynced.Take(5));
@@ -364,8 +411,11 @@ public sealed class SyncDaemon : IAsyncDisposable
             await detachable.DetachAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        await engine.DisposeAsync().ConfigureAwait(false);
+        // The attachment goes before the adapter's own state does. A kill in between leaves state nobody owns, which the
+        // next start removes; the other order would leave an attachment whose local side is empty, which reads as "the
+        // user deleted everything".
         Context.Store.DeleteAttachment(engine.MountId);
+        await engine.DisposeAsync().ConfigureAwait(false);
     }
 
     /// <summary>Drops a mount's local state and rebuilds it from the server, adopting files that already match.</summary>

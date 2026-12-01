@@ -1,10 +1,26 @@
 namespace Drive.Sync.FileProvider;
 
+/// <summary>What a File Provider domain is identified by.</summary>
+public enum DomainIdentifierSource
+{
+    /// <summary>The mount's id: unique, so two mounts that share a name never share a domain. The default.</summary>
+    MountId = 0,
+
+    /// <summary>
+    /// The mount's name. Readable in logs and tools, and the system's per-domain file access consent then carries over
+    /// between runs of a development machine, but two attached mounts with the same name would collide.
+    /// </summary>
+    MountName = 1,
+}
+
 /// <summary>Settings for the File Provider adapter. Nothing here is specific to one developer or team.</summary>
 public sealed class FileProviderOptions
 {
     /// <summary>Environment variable naming the host app bundle (default <see cref="DefaultHostApp"/>).</summary>
     public const string HostAppVariable = "DRIVE_HOST_APP";
+
+    /// <summary>Environment variable choosing what domains are identified by: <c>id</c> (default) or <c>name</c>.</summary>
+    public const string DomainIdentifiersVariable = "DRIVE_FILEPROVIDER_DOMAIN_IDS";
 
     /// <summary>Environment variable naming the app group container, for builds whose host app cannot be asked.</summary>
     public const string GroupContainerVariable = "DRIVE_GROUP_CONTAINER";
@@ -15,6 +31,9 @@ public sealed class FileProviderOptions
     // Short on purpose: sockaddr_un holds 104 bytes and the group container path already uses about 70.
     internal const string ExtensionSocketName = "d.sock";
     internal const string HelperSocketName = "h.sock";
+
+    /// <summary>What a domain is identified by. The mount's name is only ever the display name unless this says otherwise.</summary>
+    public DomainIdentifierSource DomainIdentifiers { get; set; } = DomainIdentifierSource.MountId;
 
     /// <summary>The host app bundle, whose executable also serves as the helper process.</summary>
     public string HostApp { get; set; } = DefaultHostApp;
@@ -65,6 +84,11 @@ public sealed class FileProviderOptions
         if (Environment.GetEnvironmentVariable(HostAppVariable) is { Length: > 0 } app)
         {
             options.HostApp = app;
+        }
+
+        if (string.Equals(Environment.GetEnvironmentVariable(DomainIdentifiersVariable), "name", StringComparison.OrdinalIgnoreCase))
+        {
+            options.DomainIdentifiers = DomainIdentifierSource.MountName;
         }
 
         if (Environment.GetEnvironmentVariable(GroupContainerVariable) is { Length: > 0 } group)

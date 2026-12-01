@@ -26,7 +26,7 @@ public sealed class DetachTests : IAsyncLifetime
         _system.Extension = new ExtensionClient(_system.SocketPath, "m");
         _mount = _server.CreateMount("m");
         _factory = FileProviderAdapterFactory.ForTesting(
-            new FileProviderOptions { GroupContainer = _system.SocketDirectory, WatchDomainFolder = false, PollInterval = TimeSpan.FromMilliseconds(100), CreateSettle = TimeSpan.FromMilliseconds(30) },
+            new FileProviderOptions { DomainIdentifiers = DomainIdentifierSource.MountName, GroupContainer = _system.SocketDirectory, WatchDomainFolder = false, PollInterval = TimeSpan.FromHours(1), CreateSettle = TimeSpan.FromMilliseconds(30) },
             _system, _system);
         _daemon = new SyncDaemon(
             _server.CreateClient(_device), _factory,
@@ -130,6 +130,30 @@ public sealed class DetachTests : IAsyncLifetime
             gate.TrySetResult();
             _server.Hook = null;
         }
+    }
+
+    [Fact]
+    public async Task Detaching_looks_at_the_folder_first_so_a_save_the_poll_has_not_seen_still_blocks_it()
+    {
+        await _server.SeedFileAsync(_mount.Id, "saved.txt", TestDevice.Random(900, 1));
+        await AttachAsync();
+        await TestDevice.EventuallyAsync(async () =>
+        {
+            await _system.ApplyChangesAsync();
+            return File.Exists(_system.FullPath("saved.txt"));
+        }, "the placeholder");
+        await _system.DownloadAsync(_system.IdOfPath("saved.txt"));
+        await TestDevice.EventuallyAsync(
+            () => _daemon.GetStatus(null, Path.Combine(Link, "saved.txt")).Path?.State == "hot", "saved.txt to be hot");
+
+        // Written straight into the folder, with no poll, event or callback to tell anyone.
+        await File.WriteAllBytesAsync(_system.FullPath("saved.txt"), TestDevice.Random(950, 2));
+        File.SetLastWriteTimeUtc(_system.FullPath("saved.txt"), DateTime.UtcNow.AddSeconds(5));
+
+        var refusal = await Assert.ThrowsAsync<SyncRequestException>(() => _daemon.DetachAsync("m", CancellationToken.None));
+
+        Assert.Contains("saved.txt", refusal.Message, StringComparison.Ordinal);
+        Assert.Equal(1, Attached);
     }
 
     [Fact]

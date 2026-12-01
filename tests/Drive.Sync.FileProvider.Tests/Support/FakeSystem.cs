@@ -35,6 +35,8 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
     public List<string> DomainsRemoved { get; } = [];
 
+    public List<string> DisplayNames { get; } = [];
+
     public List<string> Evictions { get; } = [];
 
     public int Signals { get; private set; }
@@ -88,6 +90,7 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
     public Task<string> AddDomainAsync(string domain, string displayName, CancellationToken cancellationToken)
     {
         DomainsAdded.Add(domain);
+        DisplayNames.Add(displayName);
         Directory.CreateDirectory(DomainPath);
         return Task.FromResult(DomainPath);
     }

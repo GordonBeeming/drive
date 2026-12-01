@@ -190,11 +190,11 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
     public async Task A_temporary_file_that_vanishes_before_it_settles_is_never_registered()
     {
         await File.WriteAllBytesAsync(mount.System.FullPath("scratch.tmp"), [1, 2, 3]);
-        await mount.Adapter.PollOnceAsyncForTest();
+        await mount.Adapter.PollNowAsync();
         File.Delete(mount.System.FullPath("scratch.tmp"));
         await Task.Delay(100);
-        await mount.Adapter.PollOnceAsyncForTest();
-        await mount.Adapter.PollOnceAsyncForTest();
+        await mount.Adapter.PollNowAsync();
+        await mount.Adapter.PollNowAsync();
 
         Assert.DoesNotContain(await Extension.ListAsync(WireIds.Root), i => i.Name == "scratch.tmp");
         Assert.Equal(0, mount.ServerVersion("scratch.tmp"));
@@ -227,7 +227,7 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
     private async Task PollUntilAsync(Func<bool> condition, string what) =>
         await TestDevice.EventuallyAsync(async () =>
         {
-            await mount.Adapter.PollOnceAsyncForTest();
+            await mount.Adapter.PollNowAsync();
             return condition();
         }, what);
 
@@ -263,7 +263,7 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
 
         // The user saves in the system's folder; the daemon's own look at the folder finds it before the system reports it.
         File.WriteAllBytes(mount.System.FullPath("edit.txt"), edited);
-        await mount.Adapter.PollOnceAsyncForTest();
+        await mount.Adapter.PollNowAsync();
         await TestDevice.EventuallyAsync(() => mount.ServerVersion("edit.txt") == 2, "the edit on the server");
         var uploads = mount.Server.Commits;
 
@@ -324,6 +324,23 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
         await TestDevice.EventuallyAsync(() => mount.ServerVersion("moved-to/after.txt") == 1, "the renamed file on the server");
         await TestDevice.EventuallyAsync(() => mount.Server.Find(mount.Mount.Id, "before.txt") is null, "before.txt gone from the server");
         Assert.Equal([1, 2], mount.Server.ReadFile(mount.Mount.Id, "moved-to/after.txt"));
+    }
+
+    [Fact]
+    public async Task A_rename_the_system_reports_after_the_poll_found_the_new_name_still_succeeds()
+    {
+        var item = await UserCreatesAsync(WireIds.Root, string.Empty, "old-name.txt", [1, 2, 3]);
+        await TestDevice.EventuallyAsync(() => mount.ServerVersion("old-name.txt") == 1, "old-name.txt on the server");
+        File.Move(mount.System.FullPath("old-name.txt"), mount.System.FullPath("new-name.txt"));
+        await PollUntilAsync(() => mount.Server.Find(mount.Mount.Id, "new-name.txt")?.Version is not null, "the poll to find new-name.txt");
+
+        var reply = await Extension.OkAsync(new WireRequest { Op = WireOps.Modify, Item = item.Id, Fields = [WireFields.Name], Name = "new-name.txt" });
+
+        Assert.Equal(item.Id, reply.Item?.Id);
+        Assert.Equal("new-name.txt", reply.Item?.Name);
+        Assert.Single(await Extension.ListAsync(WireIds.Root), i => i.Name == "new-name.txt");
+        await TestDevice.EventuallyAsync(() => mount.Server.Find(mount.Mount.Id, "old-name.txt") is null, "old-name.txt gone from the server");
+        Assert.Equal([1, 2, 3], mount.Server.ReadFile(mount.Mount.Id, "new-name.txt"));
     }
 
     [Fact]
@@ -452,6 +469,33 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
 
         Assert.Equal(WireErrorCodes.NotFound, missing.Error?.Code);
         Assert.Equal(WireErrorCodes.Invalid, unknown.Error?.Code);
+    }
+
+    [Fact]
+    public async Task The_working_set_lists_every_item_at_every_depth_in_pages()
+    {
+        for (var i = 0; i < 5; i++)
+        {
+            await mount.SeedAsync($"ws/deep/w{i}.txt", 10, i);
+        }
+
+        await mount.WaitForPlaceholderAsync("ws/deep/w4.txt");
+        var names = new List<string>();
+        string? cursor = null;
+        var pages = 0;
+        do
+        {
+            var reply = await Extension.OkAsync(new WireRequest { Op = WireOps.List, Parent = WireIds.WorkingSet, Cursor = cursor, Limit = 3 });
+            names.AddRange((reply.Items ?? []).Select(i => i.Name));
+            cursor = reply.Cursor;
+            pages++;
+        }
+        while (cursor is not null);
+
+        Assert.Contains("ws", names);
+        Assert.Contains("deep", names);
+        Assert.Equal(5, names.Count(n => n.StartsWith('w') && n.EndsWith(".txt", StringComparison.Ordinal) && n.Length == 6));
+        Assert.True(pages > 1);
     }
 
     [Fact]

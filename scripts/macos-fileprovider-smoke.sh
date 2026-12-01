@@ -18,7 +18,7 @@
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$root"
+cd "$root" || exit 66
 
 # Opening a placeholder from a shell that was started by some automation tools fails with EDEADLK, because they turn
 # dataless-file materialisation off for the process tree. Everything below runs with it switched back on.
@@ -64,7 +64,9 @@ check() { # check <id> <ok 0|1> <message>
   fi
 }
 
-dataless() { ls -lO "$1" 2>/dev/null | grep -q dataless; }
+dataless() { [[ "$(stat -f %Sf "$1" 2>/dev/null)" == *dataless* ]]; }
+
+count_dataless() { local n=0 f; for f in "$@"; do dataless "$f" && n=$((n + 1)); done; echo "$n"; }
 
 sha() { shasum -a 256 "$1" | cut -c1-16; }
 
@@ -96,7 +98,7 @@ wait_until() { # wait_until <timeout> <command...>
 
 server_sha() { ctl "server-file $1" | sed -n 's/.* sha=\([0-9a-f]*\).*/\1/p'; }
 server_absent() { ctl "server-file $1" | grep -q " absent"; }
-server_has_path() { ctl server-paths | tr ' ' '\n' | grep -qx "$1"; }
+server_has_path() { ctl server-paths | sed 's/^OK //' | tr '|' '\n' | grep -qxF "$1"; }
 
 cleanup() {
   local rc=$?
@@ -134,7 +136,9 @@ echo "== removing a leftover domain named $mount_name, if any"
 run_t 90 "$drive_bin" remove-domain "$mount_name" 2>&1 | sed 's/^/   /'
 
 echo "== starting the daemon (File Provider adapter, fake server, second device)"
-"$host_dll_dir/Drive.Sync.FileProvider.Host" --work "$work" --link "$link" --mount "$mount_name" --host-app "$app" > "$host_out" 2>&1 &
+# Domains are named after the mount here (the product names them after the mount id) so the consent macOS already
+# recorded for this mount name still applies and nothing waits for an answer.
+DRIVE_FILEPROVIDER_DOMAIN_IDS=name "$host_dll_dir/Drive.Sync.FileProvider.Host" --work "$work" --link "$link" --mount "$mount_name" --host-app "$app" > "$host_out" 2>&1 &
 host_pid=$!
 if ! wait_until 90 grep -q READY "$host_out"; then
   echo "the daemon did not become ready; its output:" >&2
@@ -152,10 +156,12 @@ ctl "seed hello.txt 5000 1" > /dev/null
 ctl "seed docs/guide.md 1200 2" > /dev/null
 listed() { [[ "$(stat -f %z "$link/hello.txt" 2>/dev/null)" == 5000 && -e "$link/docs/guide.md" ]]; }
 if wait_until 90 listed; then
+  # shellcheck disable=SC2012 # a human-readable listing with the file flags, which find cannot print
   ls -lO "$link/" "$link/docs/" | sed 's/^/   /'
-  dataless "$link/hello.txt" && dataless "$link/docs/guide.md"
-  check placeholders $? "hello.txt (5000 bytes) and docs/guide.md are dataless placeholders $(( $(now_ms) - t0 )) ms after the server got them"
+  rc=1; dataless "$link/hello.txt" && dataless "$link/docs/guide.md" && rc=0
+  check placeholders "$rc" "hello.txt (5000 bytes) and docs/guide.md are dataless placeholders $(( $(now_ms) - t0 )) ms after the server got them"
 else
+  # shellcheck disable=SC2012 # same: a listing to read, not to parse
   ls -lO "$link/" | sed 's/^/   /'
   check placeholders 1 "hello.txt did not show up as a 5000 byte placeholder with docs/guide.md within 90 s"
 fi
@@ -165,8 +171,8 @@ t0="$(now_ms)"
 got="$(run_t 120 cat "$link/hello.txt" | shasum -a 256 | cut -c1-16)"
 t1="$(now_ms)"
 want="$(server_sha hello.txt)"
-[[ "$got" == "$want" ]] && ! dataless "$link/hello.txt"
-check open-hydrates $? "cat returned sha $got (server $want) in $(( t1 - t0 )) ms; file no longer dataless"
+rc=1; [[ "$got" == "$want" ]] && ! dataless "$link/hello.txt" && rc=0
+check open-hydrates "$rc" "cat returned sha $got (server $want) in $(( t1 - t0 )) ms; file no longer dataless"
 
 echo "== 3. a second device taking a file evicts it here"
 ctl "seed take.txt 4000 3" > /dev/null
@@ -175,7 +181,7 @@ run_t 120 cat "$link/take.txt" > /dev/null
 t0="$(now_ms)"
 ctl "b-pull take.txt" > /dev/null
 if wait_until 120 dataless "$link/take.txt"; then
-  check taken-evicts 0 "take.txt went back to a placeholder $(( ($(now_ms) - t0) )) ms after the other device took it"
+  check taken-evicts 0 "take.txt went back to a placeholder $(( $(now_ms) - t0 )) ms after the other device took it"
 else
   check taken-evicts 1 "take.txt stayed on disk 120 s after the other device took it"
 fi
@@ -188,16 +194,16 @@ sleep 3
 
 t0="$(now_ms)"; echo "appended by a shell" >> "$link/edit.txt"
 if s="$(wait_commit edit.txt 2 "$t0" "$wait_secs")"; then
-  [[ "$(server_sha edit.txt)" == "$(sha "$link/edit.txt")" ]]
-  check edit-append $? "shell append reached the server as version 2 after $s s"; latencies+=("shell append -> upload: $s s")
+  rc=1; [[ "$(server_sha edit.txt)" == "$(sha "$link/edit.txt")" ]] && rc=0
+  check edit-append "$rc" "shell append reached the server as version 2 after $s s"; latencies+=("shell append -> upload: $s s")
 else
   check edit-append 1 "shell append did not reach the server within $wait_secs s"
 fi
 
 t0="$(now_ms)"; printf 'saved the way an editor does\n' > "$link/.edit.txt.tmp" && mv "$link/.edit.txt.tmp" "$link/edit.txt"
 if s="$(wait_commit edit.txt 3 "$t0" "$wait_secs")"; then
-  [[ "$(server_sha edit.txt)" == "$(sha "$link/edit.txt")" ]]
-  check edit-atomic-save $? "write-temp-then-rename save reached the server as version 3 after $s s"; latencies+=("atomic save -> upload: $s s")
+  rc=1; [[ "$(server_sha edit.txt)" == "$(sha "$link/edit.txt")" ]] && rc=0
+  check edit-atomic-save "$rc" "write-temp-then-rename save reached the server as version 3 after $s s"; latencies+=("atomic save -> upload: $s s")
 else
   check edit-atomic-save 1 "atomic save did not reach the server within $wait_secs s"
 fi
@@ -205,8 +211,8 @@ fi
 printf 'replacement content for cp\n' > "$work/cp-source.txt"
 t0="$(now_ms)"; cp "$work/cp-source.txt" "$link/edit.txt"
 if s="$(wait_commit edit.txt 4 "$t0" "$wait_secs")"; then
-  [[ "$(server_sha edit.txt)" == "$(sha "$link/edit.txt")" ]]
-  check edit-cp $? "cp over the file reached the server as version 4 after $s s"; latencies+=("cp over -> upload: $s s")
+  rc=1; [[ "$(server_sha edit.txt)" == "$(sha "$link/edit.txt")" ]] && rc=0
+  check edit-cp "$rc" "cp over the file reached the server as version 4 after $s s"; latencies+=("cp over -> upload: $s s")
 else
   check edit-cp 1 "cp over the file did not reach the server within $wait_secs s"
 fi
@@ -214,14 +220,14 @@ fi
 echo "   waiting 30 s for the system's own report of those edits (it must not upload them again)"
 sleep 30
 v="$(ctl "server-file edit.txt" | sed -n 's/.*version=\([0-9]*\).*/\1/p')"
-[[ "$v" == 4 ]]
-check edit-no-double-upload $? "after the system reported the same edits the server is still at version $v"
+rc=1; [[ "$v" == 4 ]] && rc=0
+check edit-no-double-upload "$rc" "after the system reported the same edits the server is still at version $v"
 
 echo "== 5. a new file uploads"
 t0="$(now_ms)"; printf 'a brand new file\n' > "$link/newfile.txt"
 if s="$(wait_commit newfile.txt 1 "$t0" "$wait_secs")"; then
-  [[ "$(server_sha newfile.txt)" == "$(sha "$link/newfile.txt")" ]]
-  check new-file $? "newfile.txt reached the server after $s s"; latencies+=("new file -> upload: $s s")
+  rc=1; [[ "$(server_sha newfile.txt)" == "$(sha "$link/newfile.txt")" ]] && rc=0
+  check new-file "$rc" "newfile.txt reached the server after $s s"; latencies+=("new file -> upload: $s s")
 else
   check new-file 1 "newfile.txt did not reach the server within $wait_secs s"
 fi
@@ -231,15 +237,15 @@ printf 'to be renamed\n' > "$link/rename-me.txt"
 wait_commit rename-me.txt 1 "$(now_ms)" "$wait_secs" > /dev/null
 t0="$(now_ms)"; mv "$link/rename-me.txt" "$link/renamed.txt"
 if wait_until "$wait_secs" server_has_path renamed.txt && wait_until 30 server_absent rename-me.txt; then
-  s="$(awk -v a="$(now_ms)" -v b="$t0" 'BEGIN { printf "%.1f", (a - b) / 1000 }')"
-  check rename $? "rename reached the server within $s s"; latencies+=("rename -> server: <= $s s")
+  rc=1; s="$(awk -v a="$(now_ms)" -v b="$t0" 'BEGIN { printf "%.1f", (a - b) / 1000 }')" && rc=0
+  check rename "$rc" "rename reached the server within $s s"; latencies+=("rename -> server: <= $s s")
 else
   check rename 1 "rename did not reach the server within $wait_secs s"
 fi
 t0="$(now_ms)"; rm "$link/newfile.txt"
 if wait_until "$wait_secs" server_absent newfile.txt; then
-  s="$(awk -v a="$(now_ms)" -v b="$t0" 'BEGIN { printf "%.1f", (a - b) / 1000 }')"
-  check delete $? "delete reached the server within $s s"; latencies+=("delete -> server: <= $s s")
+  rc=1; s="$(awk -v a="$(now_ms)" -v b="$t0" 'BEGIN { printf "%.1f", (a - b) / 1000 }')" && rc=0
+  check delete "$rc" "delete reached the server within $s s"; latencies+=("delete -> server: <= $s s")
 else
   check delete 1 "delete did not reach the server within $wait_secs s"
 fi
@@ -255,7 +261,7 @@ t0="$(now_ms)"
 if wait_until 120 all_hydrated; then
   check tree-hydrates 0 "after opening tree/src/a.txt the other 5 files were on disk $(( $(now_ms) - t0 )) ms later"
 else
-  check tree-hydrates 1 "the rest of the tree is still dataless: $(ls -lO "$link/tree/src" "$link/tree" | grep -c dataless) entries"
+  check tree-hydrates 1 "the rest of the tree is still dataless: $(count_dataless "$link/tree"/* "$link/tree/src"/*) entries"
 fi
 
 echo "== 8. evict returns a file to a placeholder"
@@ -279,30 +285,59 @@ ctl "block-b-uploads" > /dev/null
 ctl "b-write busy.bin 3145728 10" > /dev/null
 sleep 5
 err="$(run_t 60 cat "$link/busy.bin" 2>&1 >/dev/null)"
-rc=$?
-echo "   cat exit status $rc: $err"
-[[ $rc != 0 ]] && dataless "$link/busy.bin"
-check pending-upload $? "cat failed (status $rc) and busy.bin stayed a placeholder: ${err:-no message}"
+cat_rc=$?
+echo "   cat exit status $cat_rc: $err"
+rc=1; [[ $cat_rc != 0 ]] && dataless "$link/busy.bin" && rc=0
+check pending-upload "$rc" "cat failed (status $cat_rc) and busy.bin stayed a placeholder: ${err:-no message}"
 grep -E "pending_upload|PendingUpload" "$DRIVE_TEST_LOG" | tail -1 | cut -c1-160 | sed 's/^/   daemon log: /'
 ctl "release-b-uploads" > /dev/null
 if wait_commit busy.bin 2 "$(now_ms)" 120 > /dev/null; then
   got="$(run_t 120 cat "$link/busy.bin" 2>/dev/null | shasum -a 256 | cut -c1-16)"
-  [[ "$got" == "$(server_sha busy.bin)" ]]
-  check pending-upload-retry $? "after the other device's upload committed the file opens (sha $got)"
+  rc=1; [[ "$got" == "$(server_sha busy.bin)" ]] && rc=0
+  check pending-upload-retry "$rc" "after the other device's upload committed the file opens (sha $got)"
 else
   check pending-upload-retry 1 "the other device's upload never committed"
 fi
 
-echo "== 10. detach removes the domain and the link, and a later attach lists the server again"
+echo "== 10. the other device takes a file while this one has an edit not uploaded yet"
+ctl "seed conflict.txt 3000 40" > /dev/null
+wait_until 60 test -e "$link/conflict.txt"
+run_t 120 cat "$link/conflict.txt" > /dev/null
+sleep 1
+printf 'my unsynced edit\n' >> "$link/conflict.txt"
+ctl "b-pull conflict.txt" > /dev/null
+conflict_copy() { local f; for f in "$link"/conflict\ \(conflict*; do [[ -e "$f" ]] && { echo "$f"; return 0; }; done; return 1; }
+if wait_until 90 conflict_copy; then
+  copy="$(conflict_copy)"
+  rc=1; grep -q "my unsynced edit" "$copy" && ! dataless "$copy" && dataless "$link/conflict.txt" && rc=0
+  check conflict-copy "$rc" "the edit survives in '$(basename "$copy")' on disk and conflict.txt is a placeholder again"
+  rc=1; wait_until 60 server_has_path "$(basename "$copy")" && [[ "$(server_sha "$(basename "$copy")")" == "$(sha "$copy")" ]] && rc=0
+  check conflict-uploaded "$rc" "the conflict copy reached the server as a new file with the edited bytes"
+else
+  check conflict-copy 1 "no conflict copy appeared"
+fi
+
+echo "== 11. evicting a file saved a moment ago (what the system does when asked)"
+ctl "seed evictexp.txt 2000 41" > /dev/null
+wait_until 60 test -e "$link/evictexp.txt"
+run_t 120 cat "$link/evictexp.txt" > /dev/null
+sleep 6
+printf 'saved just before evict\n' >> "$link/evictexp.txt"
+evict_out="$(run_t 60 "$drive_bin" evict "$link/evictexp.txt" 2>&1)"
+echo "   Drive evict said: ${evict_out:-nothing}"
+rc=1; wait_until 30 grep -q "saved just before evict" "$link/evictexp.txt" && rc=0
+check evict-keeps-unsynced-save "$rc" "the save is still readable after the system was asked to evict (evict said: ${evict_out:-nothing})"
+
+echo "== 12. detach removes the domain and the link, and a later attach lists the server again"
 ctl "a-detach force" | sed 's/^/   /'
 domains="$("$drive_bin" list-domains 2>&1)"
-[[ ! -e "$link" && ! -L "$link" ]] && ! grep -q "^$mount_name" <<< "$domains"
-check detach $? "link gone: $([[ ! -e "$link" && ! -L "$link" ]] && echo yes || echo no); domain listed: $(grep -c "^$mount_name" <<< "$domains")"
+rc=1; [[ ! -e "$link" && ! -L "$link" ]] && ! grep -q "^$mount_name" <<< "$domains" && rc=0
+check detach "$rc" "link gone: $([[ ! -e "$link" && ! -L "$link" ]] && echo yes || echo no); domain listed: $(grep -c "^$mount_name" <<< "$domains")"
 commits_before="$(grep -c '^SERVER' "$host_out")"
 ctl "a-attach" | sed 's/^/   /'
 if wait_until 90 test -e "$link/hello.txt"; then
-  [[ "$(grep -c '^SERVER' "$host_out")" == "$commits_before" ]] && dataless "$link/hello.txt"
-  check reattach $? "hello.txt is a placeholder again and nothing was uploaded by re-attaching"
+  rc=1; [[ "$(grep -c '^SERVER' "$host_out")" == "$commits_before" ]] && dataless "$link/hello.txt" && rc=0
+  check reattach "$rc" "hello.txt is a placeholder again and nothing was uploaded by re-attaching"
 else
   check reattach 1 "hello.txt did not show up after re-attaching"
 fi
