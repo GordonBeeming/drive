@@ -41,6 +41,16 @@ public sealed class AdapterSelectionTests
     }
 
     [Fact]
+    public async Task Disposing_a_selection_that_never_made_a_file_provider_adapter_is_harmless_and_repeatable()
+    {
+        using var dir = new TempDirectory();
+        var selection = new AdapterSelection(new AdapterChoices(dir.Combine("adapters.json")), "/dev/sync", HostPlatform.Linux);
+
+        await selection.DisposeAsync();
+        await selection.DisposeAsync();
+    }
+
+    [Fact]
     public async Task A_folder_mount_gets_a_folder_adapter()
     {
         using var dir = new TempDirectory();

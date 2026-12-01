@@ -162,6 +162,7 @@ internal sealed class DaemonHost : BackgroundService
         catch
         {
             await daemon.DisposeAsync().ConfigureAwait(false);
+            await adapters.DisposeAsync().ConfigureAwait(false);
             (api as IDisposable)?.Dispose();
             throw;
         }
@@ -169,7 +170,7 @@ internal sealed class DaemonHost : BackgroundService
         _log.LogInformation(
             plan.SignedIn ? "Sync daemon started for device {Device}." : "Sync daemon started, not signed in. Run 'drive login'.",
             deviceName);
-        return new RunningDaemon(plan, daemon, api);
+        return new RunningDaemon(plan, daemon, api, adapters);
     }
 
     private async Task StopRunningAsync()
@@ -183,6 +184,7 @@ internal sealed class DaemonHost : BackgroundService
 
         await running.Daemon.StopAsync().ConfigureAwait(false);
         await running.Daemon.DisposeAsync().ConfigureAwait(false);
+        await running.Adapters.DisposeAsync().ConfigureAwait(false);
         (running.Api as IDisposable)?.Dispose();
     }
 
@@ -204,13 +206,15 @@ internal sealed class DaemonHost : BackgroundService
 
     internal sealed record RunPlan(Uri? ApiUrl, bool SignedIn, DeviceId? DeviceId, string? DeviceName);
 
-    private sealed class RunningDaemon(RunPlan plan, SyncDaemon daemon, IDriveApi api)
+    private sealed class RunningDaemon(RunPlan plan, SyncDaemon daemon, IDriveApi api, AdapterSelection adapters)
     {
         public RunPlan Plan { get; } = plan;
 
         public SyncDaemon Daemon { get; } = daemon;
 
         public IDriveApi Api { get; } = api;
+
+        public AdapterSelection Adapters { get; } = adapters;
 
         public bool DevAttached { get; set; }
     }

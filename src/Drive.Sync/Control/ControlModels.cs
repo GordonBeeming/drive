@@ -44,13 +44,15 @@ public static class ControlOps
 /// <param name="LocalPath">For attach: where to attach the mount.</param>
 /// <param name="Wait">For pull: wait until the named file itself is local.</param>
 /// <param name="Rules">For set-rules: the members to change.</param>
+/// <param name="Force">For detach: detach even when files have edits that were never uploaded.</param>
 public sealed record ControlRequest(
     string Op,
     string? Mount = null,
     string? Path = null,
     string? LocalPath = null,
     bool Wait = true,
-    RuleSet? Rules = null);
+    RuleSet? Rules = null,
+    bool Force = false);
 
 /// <summary>The daemon's answer. <see cref="ErrorCode"/> is a <c>Drive.Contracts</c> error code or one of <see cref="ControlErrors"/>.</summary>
 public sealed record ControlResponse(

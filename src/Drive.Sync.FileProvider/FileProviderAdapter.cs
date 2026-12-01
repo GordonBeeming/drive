@@ -23,7 +23,7 @@ namespace Drive.Sync.FileProvider;
 /// bytes the extension hands over for upload are staged until the engine has uploaded them; edits made straight to
 /// a file in the domain folder are read from there.
 /// </remarks>
-public sealed partial class FileProviderAdapter : IPlatformAdapter, IDomainRequestHandler
+public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableAdapter, IDomainRequestHandler
 {
     private static readonly string[] SplitSeparator = ["/"];
 
@@ -57,6 +57,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDomainReque
     private string? _domainPath;
     private DomainWatcher? _watcher;
     private bool _disposed;
+    private bool _detached;
 
     internal FileProviderAdapter(PlatformAdapterContext context, FileProviderRuntime runtime)
     {
@@ -92,6 +93,14 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDomainReque
     public async Task StartAsync(ILocalEventSink sink, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(sink);
+
+        // Refused before anything is made, so a path that cannot be linked leaves no domain behind.
+        var existing = new FileInfo(Path.TrimEndingDirectorySeparator(_context.LocalPath));
+        if (existing.LinkTarget is null && (existing.Exists || Directory.Exists(existing.FullName)))
+        {
+            throw new InvalidOperationException(NotALinkMessage(existing.FullName));
+        }
+
         var path = await EnsureDomainAsync(cancellationToken).ConfigureAwait(false);
         EnsureLink(path);
 
@@ -185,9 +194,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDomainReque
 
         if (existing.Exists || Directory.Exists(link))
         {
-            throw new InvalidOperationException(
-                $"'{link}' already exists and is not a link to the Drive folder '{domainPath}'. Importing an existing folder into "
-                + "a File Provider mount is not supported yet; move it aside or choose another path.");
+            throw new InvalidOperationException(NotALinkMessage(link));
         }
 
         var parent = Path.GetDirectoryName(link);
@@ -198,6 +205,43 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDomainReque
 
         Directory.CreateSymbolicLink(link, domainPath);
         _log.LogInformation("Linked {Link} to {Domain}.", link, domainPath);
+    }
+
+    private static string NotALinkMessage(string link) =>
+        $"'{link}' already exists and is not a link to a Drive folder. Importing an existing folder into "
+        + "a File Provider mount is not supported yet; move it aside or choose another path.";
+
+    /// <inheritdoc />
+    public async Task DetachAsync(CancellationToken cancellationToken)
+    {
+        _detached = true;
+        if (!_runtime.IsStarted)
+        {
+            return;
+        }
+
+        var domainPath = _domainPath ?? await _host.GetDomainPathAsync(_domain, cancellationToken).ConfigureAwait(false);
+        RemoveLink(domainPath);
+        await _host.RemoveDomainAsync(_domain, cancellationToken).ConfigureAwait(false);
+        _log.LogInformation("Removed domain {Domain}.", _domain);
+    }
+
+    /// <summary>Deletes the link this adapter made, and only a link that points into the domain's folder.</summary>
+    private void RemoveLink(string? domainPath)
+    {
+        var link = Path.TrimEndingDirectorySeparator(_context.LocalPath);
+        if (domainPath is null || new FileInfo(link).LinkTarget is not { } target)
+        {
+            return;
+        }
+
+        var resolved = Path.TrimEndingDirectorySeparator(Path.GetFullPath(target, Path.GetDirectoryName(link) ?? "/"));
+        var domain = Path.TrimEndingDirectorySeparator(domainPath);
+        if (string.Equals(resolved, domain, StringComparison.Ordinal)
+            || resolved.StartsWith(domain + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            File.Delete(link);
+        }
     }
 
     /// <inheritdoc />
@@ -239,6 +283,18 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDomainReque
         _catalog.Dispose();
         _cts.Dispose();
         _domainGate.Dispose();
+        if (_detached)
+        {
+            // A later attach starts from the server's listing; the identifiers in this catalog belong to a domain that is gone.
+            try
+            {
+                Directory.Delete(_context.StateDirectory, recursive: true);
+            }
+            catch (IOException ex)
+            {
+                _log.LogWarning(ex, "Could not delete the state of detached mount {Domain}.", _domain);
+            }
+        }
     }
 
     // ---- paths and rows ----

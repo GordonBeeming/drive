@@ -183,6 +183,14 @@ async Task<string> RunAsync(string line)
                 return $"OK a-evicted {parts[1]} {result}";
             }
 
+        case "a-detach":
+            await ours.DetachAsync(mountName, CancellationToken.None, force: parts.Length > 1 && parts[1] == "force");
+            return "OK a-detached";
+
+        case "a-attach":
+            await ours.AttachAsync(mount.Id.ToString(), link, null, CancellationToken.None);
+            return "OK a-attached";
+
         case "quit":
             return "OK bye";
 

@@ -18,14 +18,14 @@ internal sealed class AdapterSelection(
     AdapterChoices choices,
     string? syncFolderOverride,
     HostPlatform platform,
-    ILoggerFactory? loggerFactory = null) : IPlatformAdapterFactory
+    ILoggerFactory? loggerFactory = null) : IPlatformAdapterFactory, IAsyncDisposable
 {
     public const string FileProviderUnavailable = "File Provider adapter not available in this build";
 
-    // One per process: the factory owns the extension's socket and the helper process, which a restarted daemon
-    // (after sign-in, say) must reuse rather than bind again.
-    private static readonly Lazy<FileProviderAdapterFactory> SharedFileProvider = new(
-        () => new FileProviderAdapterFactory(FileProviderOptions.FromEnvironment()));
+    // The factory owns the extension's socket and the helper process, so it lives and dies with this selection: the
+    // host disposes the selection whenever it stops a daemon, and the replacement daemon builds its own.
+    private readonly Lazy<FileProviderAdapterFactory> _fileProvider = new(
+        () => new FileProviderAdapterFactory(FileProviderOptions.FromEnvironment(), loggerFactory));
 
     /// <summary>Whether this build can create a File Provider adapter: only on macOS, where the host app provides the extension.</summary>
     public static bool FileProviderAvailable => OperatingSystem.IsMacOS();
@@ -56,9 +56,12 @@ internal sealed class AdapterSelection(
         return platform == HostPlatform.MacOs ? AdapterKind.FileProvider : AdapterKind.Folder;
     }
 
-    private static IPlatformAdapter CreateFileProviderAdapter(PlatformAdapterContext context) =>
+    /// <summary>Stops the helper process and closes the socket, if a File Provider adapter was ever made.</summary>
+    public ValueTask DisposeAsync() => _fileProvider.IsValueCreated ? _fileProvider.Value.DisposeAsync() : ValueTask.CompletedTask;
+
+    private IPlatformAdapter CreateFileProviderAdapter(PlatformAdapterContext context) =>
         FileProviderAvailable
-            ? SharedFileProvider.Value.Create(context)
+            ? _fileProvider.Value.Create(context)
             : throw new AdapterUnavailableException(
                 $"{FileProviderUnavailable}, so mount '{context.MountName}' cannot be attached with it. Attach it with '--adapter folder'.");
 }
