@@ -109,12 +109,13 @@ public sealed class DriveDbContext(DbContextOptions<DriveDbContext> options)
         {
             e.HasKey(n => n.Id);
             e.Property(n => n.Name).HasMaxLength(Contracts.DriveLimits.NodeNameMaxLength).UseCollation(OrdinalCollation);
+            e.Property(n => n.NameKey).HasMaxLength(510).UseCollation(OrdinalCollation);
             e.Property(n => n.Kind).HasConversion<int>();
             e.Property(n => n.RowVersion).IsRowVersion();
 
             // Unique among live siblings only: a deleted node keeps its row until the sweep purges it
             // and must not block reuse of its name.
-            e.HasIndex(n => new { n.MountId, n.ParentId, n.Name })
+            e.HasIndex(n => new { n.MountId, n.ParentId, n.NameKey })
                 .IsUnique()
                 .HasFilter("[DeletedAt] IS NULL");
             e.HasIndex(n => n.ParentId);

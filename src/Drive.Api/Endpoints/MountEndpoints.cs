@@ -74,6 +74,7 @@ public static class MountEndpoints
                     MountId = id,
                     ParentId = null,
                     Name = "/",
+                    NameKey = "/",
                     Kind = NodeKind.Folder,
                     CreatedAt = now,
                     UpdatedAt = now,

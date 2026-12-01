@@ -16,7 +16,7 @@ partial class DriveDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261201180949_PendingBlobDeletes";
+    public override string LastMigrationId => "20261201183011_NodeNameKeys";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -440,6 +440,12 @@ partial class DriveDbContextModelSnapshot : ModelSnapshot
                     .HasColumnType("nvarchar(255)")
                     .UseCollation("Latin1_General_100_BIN2");
 
+                b.Property<string>("NameKey")
+                    .IsRequired()
+                    .HasMaxLength(510)
+                    .HasColumnType("nvarchar(510)")
+                    .UseCollation("Latin1_General_100_BIN2");
+
                 b.Property<Guid?>("ParentId")
                     .HasColumnType("uniqueidentifier");
 
@@ -458,7 +464,7 @@ partial class DriveDbContextModelSnapshot : ModelSnapshot
 
                 b.HasIndex("ParentId");
 
-                b.HasIndex("MountId", "ParentId", "Name")
+                b.HasIndex("MountId", "ParentId", "NameKey")
                     .IsUnique()
                     .HasFilter("[DeletedAt] IS NULL");
 

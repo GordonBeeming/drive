@@ -58,8 +58,13 @@ public sealed class ProblemMiddleware(RequestDelegate next, ILogger<ProblemMiddl
                 return Problems.Build(context, ErrorCodes.InternalError, null);
 
             case DbUpdateConcurrencyException:
+                // A race with another request (a sweep, a second device), not a stale base version: that is checked
+                // explicitly, with its own code. The caller can simply try again.
                 logger.LogWarning(ex, "Concurrent update rejected");
-                return Problems.Build(context, ErrorCodes.VersionConflict, "The file changed while the request was running.");
+                return Problems.Build(context, ErrorCodes.ConcurrentUpdate, "Another request changed the same record. Retry.") with
+                {
+                    RetryAfterSeconds = 1,
+                };
 
             case SqlException or RetryLimitExceededException or TimeoutException:
                 logger.LogError(ex, "Database unavailable");

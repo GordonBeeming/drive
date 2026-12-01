@@ -107,6 +107,9 @@ public sealed class Node
 
     public string Name { get; set; } = string.Empty;
 
+    /// <summary>The folded form of <see cref="Name"/> that sibling uniqueness is enforced on; see <c>NodeNames.Key</c>.</summary>
+    public string NameKey { get; set; } = string.Empty;
+
     public NodeKind Kind { get; set; }
 
     public Guid? CurrentVersionId { get; set; }

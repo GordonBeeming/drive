@@ -66,7 +66,7 @@ public static class NodeEndpoints
                     : throw new ApiException(ErrorCodes.AlreadyExists, "A node with this id already exists.");
             }
 
-            await EnsureNameFreeAsync(txn, parent.Id, name, null, ct).ConfigureAwait(false);
+            await EnsureNameFreeAsync(txn, parent.Id, NodeNames.Key(name), null, ct).ConfigureAwait(false);
 
             var node = new Node
             {
@@ -74,6 +74,7 @@ public static class NodeEndpoints
                 MountId = txn.MountId,
                 ParentId = parent.Id,
                 Name = name,
+                NameKey = NodeNames.Key(name),
                 Kind = request.Kind,
                 CreatedAt = txn.Now,
                 UpdatedAt = txn.Now,
@@ -197,9 +198,10 @@ public static class NodeEndpoints
                 }
             }
 
-            await EnsureNameFreeAsync(txn, newParentId, newName, current.Id, ct).ConfigureAwait(false);
+            await EnsureNameFreeAsync(txn, newParentId, NodeNames.Key(newName), current.Id, ct).ConfigureAwait(false);
 
             current.Name = newName;
+            current.NameKey = NodeNames.Key(newName);
             current.ParentId = newParentId;
             current.UpdatedAt = txn.Now;
             txn.Append(new ChangeSpec(ChangeKind.NodeUpdated, caller.Device, current.Id, newParentId, newName, current.Kind));
@@ -288,10 +290,10 @@ public static class NodeEndpoints
         return current is not null;
     }
 
-    private static async Task EnsureNameFreeAsync(MountTxn txn, Guid parentId, string name, Guid? except, CancellationToken ct)
+    private static async Task EnsureNameFreeAsync(MountTxn txn, Guid parentId, string nameKey, Guid? except, CancellationToken ct)
     {
         var taken = await txn.Db.Nodes
-            .AnyAsync(n => n.MountId == txn.MountId && n.ParentId == parentId && n.Name == name && n.DeletedAt == null && n.Id != except, ct)
+            .AnyAsync(n => n.MountId == txn.MountId && n.ParentId == parentId && n.NameKey == nameKey && n.DeletedAt == null && n.Id != except, ct)
             .ConfigureAwait(false);
         if (taken)
         {

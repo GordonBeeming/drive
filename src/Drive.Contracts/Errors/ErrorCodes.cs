@@ -73,6 +73,12 @@ public static class ErrorCodes
     /// <summary>500. Something went wrong inside the API. The detail never says what.</summary>
     public const string InternalError = "internal_error";
 
+    /// <summary>
+    /// 503. Two requests touched the same record at once and this one lost. Nothing was applied; retry it. This is
+    /// not <c>version_conflict</c>, which means the file really changed since its base version.
+    /// </summary>
+    public const string ConcurrentUpdate = "concurrent_update";
+
     /// <summary>503. Blob storage or the database is unavailable; retry with backoff.</summary>
     public const string StorageUnavailable = "storage_unavailable";
 }
@@ -101,6 +107,7 @@ public static class ErrorCatalog
         [ErrorCodes.ClientTooOld] = (426, "This client version is no longer supported."),
         [ErrorCodes.RateLimited] = (429, "Too many requests."),
         [ErrorCodes.InternalError] = (500, "An internal error occurred."),
+        [ErrorCodes.ConcurrentUpdate] = (503, "The record was changed by another request. Retry."),
         [ErrorCodes.StorageUnavailable] = (503, "A backing service is unavailable."),
     };
 

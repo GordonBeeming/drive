@@ -111,7 +111,11 @@ public sealed class TokenService(
                 return null;
             }
 
-            if (token.UsedAt is not null)
+            // A rotated token shown again straight away is most likely a lost response (the device slept or lost
+            // its connection after the server rotated), or a second process of the same device racing the first.
+            // Within the grace it gets a fresh token and keeps its sign-in; later reuse means the token leaked.
+            var grace = TimeSpan.FromSeconds(options.Value.Auth.RefreshReuseGraceSeconds);
+            if (token.UsedAt is { } usedAt && now - usedAt > grace)
             {
                 await RevokeFamilyAsync(token.FamilyId, now, ct).ConfigureAwait(false);
                 await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -126,10 +130,13 @@ public sealed class TokenService(
                 return null;
             }
 
-            await db.RefreshTokens
-                .Where(t => t.Id == token.Id)
-                .ExecuteUpdateAsync(s => s.SetProperty(t => t.UsedAt, now), ct)
-                .ConfigureAwait(false);
+            if (token.UsedAt is null)
+            {
+                await db.RefreshTokens
+                    .Where(t => t.Id == token.Id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(t => t.UsedAt, now), ct)
+                    .ConfigureAwait(false);
+            }
             if (token.DeviceId is { } deviceId)
             {
                 await TouchDeviceAsync(deviceId, now, ct).ConfigureAwait(false);

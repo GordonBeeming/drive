@@ -49,10 +49,10 @@ public static class BatchEndpoints
 
         var json = JsonSerializer.Serialize(distinct.Select(p => new { p = p.Parent, n = p.Name }));
         var rows = await db.Database.SqlQuery<NameRow>($"""
-            SELECT n.ParentId AS ParentId, n.Name AS Name
+            SELECT n.ParentId AS ParentId, n.NameKey AS Name
             FROM Nodes n
-            JOIN OPENJSON({json}) WITH (p uniqueidentifier '$.p', n nvarchar(255) '$.n') j
-              ON n.ParentId = j.p AND n.Name = j.n COLLATE Latin1_General_100_BIN2
+            JOIN OPENJSON({json}) WITH (p uniqueidentifier '$.p', n nvarchar(510) '$.n') j
+              ON n.ParentId = j.p AND n.NameKey = j.n COLLATE Latin1_General_100_BIN2
             WHERE n.MountId = {mountId} AND n.DeletedAt IS NULL
             """).ToListAsync(ct).ConfigureAwait(false);
         return rows.Select(r => (r.ParentId, r.Name)).ToHashSet();
@@ -100,7 +100,7 @@ public static class BatchEndpoints
                 .ToDictionaryAsync(n => n.Id, n => n.Kind, ct)
                 .ConfigureAwait(false);
             var taken = await TakenNamesAsync(
-                db, txn.MountId, items.Where(i => !string.IsNullOrEmpty(i.Name)).Select(i => (i.ParentId.Value, i.Name)), ct).ConfigureAwait(false);
+                db, txn.MountId, items.Where(i => !string.IsNullOrEmpty(i.Name)).Select(i => (i.ParentId.Value, NodeNames.Key(i.Name))), ct).ConfigureAwait(false);
             var versionIds = known.Values.Where(k => k.CurrentVersionId != null).Select(k => k.CurrentVersionId!.Value).ToList();
             var versions = await db.FileVersions
                 .Where(v => versionIds.Contains(v.Id))
@@ -169,7 +169,7 @@ public static class BatchEndpoints
                         null);
                 }
 
-                if (!taken.Add((item.ParentId.Value, name)))
+                if (!taken.Add((item.ParentId.Value, NodeNames.Key(name))))
                 {
                     return new BatchCreateNodeItem(item.Id, null, ErrorCodes.NameConflict);
                 }
@@ -180,6 +180,7 @@ public static class BatchEndpoints
                     MountId = txn.MountId,
                     ParentId = item.ParentId.Value,
                     Name = name,
+                    NameKey = NodeNames.Key(name),
                     Kind = item.Kind,
                     CreatedAt = txn.Now,
                     UpdatedAt = txn.Now,
@@ -259,7 +260,7 @@ public static class BatchEndpoints
                     .ToDictionaryAsync(n => n.Id, n => n.Kind, ct)
                     .ConfigureAwait(false);
             var taken = await TakenNamesAsync(
-                db, txn.MountId, creates.Where(i => !string.IsNullOrEmpty(i.Create!.Name)).Select(i => (i.Create!.ParentId.Value, i.Create.Name)), ct)
+                db, txn.MountId, creates.Where(i => !string.IsNullOrEmpty(i.Create!.Name)).Select(i => (i.Create!.ParentId.Value, NodeNames.Key(i.Create.Name))), ct)
                 .ConfigureAwait(false);
 
             var created = new Dictionary<Guid, Node>();
@@ -366,7 +367,7 @@ public static class BatchEndpoints
                         return Fail(ErrorCodes.InvalidRequest);
                     }
 
-                    if (!taken.Add((create.ParentId.Value, name)))
+                    if (!taken.Add((create.ParentId.Value, NodeNames.Key(name))))
                     {
                         return Fail(ErrorCodes.NameConflict);
                     }
@@ -377,6 +378,7 @@ public static class BatchEndpoints
                         MountId = txn.MountId,
                         ParentId = create.ParentId.Value,
                         Name = name,
+                        NameKey = NodeNames.Key(name),
                         Kind = NodeKind.File,
                         CreatedAt = txn.Now,
                         UpdatedAt = txn.Now,
