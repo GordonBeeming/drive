@@ -1,0 +1,178 @@
+using Drive.Contracts.Mounts;
+using Drive.Sync.Platform;
+using Drive.Sync.Tests.Fakes;
+
+namespace Drive.Sync.Tests;
+
+public sealed class TwoDeviceTests : IAsyncLifetime
+{
+    private readonly FakeDriveServer _server = new();
+    private MountInfo _mount = null!;
+    private TestDevice _a = null!;
+    private TestDevice _b = null!;
+
+    public async Task InitializeAsync()
+    {
+        _mount = _server.CreateMount("shared");
+        _a = await TestDevice.StartAsync(_server, "a");
+        _b = await TestDevice.StartAsync(_server, "b");
+        await _a.AttachAsync(_mount);
+        await _b.AttachAsync(_mount);
+    }
+
+    public async Task DisposeAsync()
+    {
+        await _a.DisposeAsync();
+        await _b.DisposeAsync();
+    }
+
+    private static string StateOf(TestDevice device, string rel) => device.StateOf(rel);
+
+    private long VersionOf(string path) => _server.Find(_mount.Id, path)?.Version?.Number ?? 0;
+
+    private async Task<byte[]> CreateOnAAsync(string rel, int length = 20_000)
+    {
+        var content = TestDevice.Random(length);
+        _a.Write(rel, content);
+        await TestDevice.EventuallyAsync(() => VersionOf(rel) == 1, $"{rel} on the server");
+        await TestDevice.EventuallyAsync(() => StateOf(_a, rel) == "hot", $"{rel} clean on a");
+        return content;
+    }
+
+    [Fact]
+    public async Task A_file_created_on_one_device_shows_as_a_placeholder_on_the_other()
+    {
+        var content = await CreateOnAAsync("shared/notes.txt");
+
+        await TestDevice.EventuallyAsync(() => _b.Exists("shared/notes.txt"), "the placeholder on b");
+
+        Assert.Equal("placeholder", StateOf(_b, "shared/notes.txt"));
+        Assert.Equal(0, _b.LengthOf("shared/notes.txt"));
+        Assert.Equal(content.Length, _b.Daemon.GetStatus(null, _b.PathOf("shared/notes.txt")).Path?.Size);
+    }
+
+    [Fact]
+    public async Task Pulling_on_the_second_device_evicts_the_clean_copy_on_the_first()
+    {
+        var content = await CreateOnAAsync("f.txt");
+        await TestDevice.EventuallyAsync(() => _b.Exists("f.txt"), "the placeholder on b");
+
+        await _b.Daemon.PullAsync(null, _b.PathOf("f.txt"), true, CancellationToken.None);
+
+        Assert.Equal(content, _b.Read("f.txt"));
+        await TestDevice.EventuallyAsync(() => StateOf(_a, "f.txt") == "placeholder", "a to give the file up");
+        Assert.Equal(0, _a.LengthOf("f.txt"));
+        Assert.Equal(_b.Id, _server.LeaseHolder(_mount.Id, "f.txt"));
+    }
+
+    [Fact]
+    public async Task A_declared_upload_blocks_the_other_device_until_it_commits()
+    {
+        await CreateOnAAsync("doc.bin", 3 * 1024 * 1024);
+        await TestDevice.EventuallyAsync(() => _b.Exists("doc.bin"), "the placeholder on b");
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocked = 0;
+        _server.Hook = async (device, call, ct) =>
+        {
+            if (device == _a.Id && call == "UploadChunksAsync")
+            {
+                Interlocked.Increment(ref blocked);
+                await gate.Task.WaitAsync(ct);
+            }
+        };
+        var edited = TestDevice.Random(3 * 1024 * 1024);
+
+        _a.Write("doc.bin", edited);
+        await TestDevice.EventuallyAsync(() => Volatile.Read(ref blocked) > 0, "a to declare and start uploading");
+
+        var refused = await Assert.ThrowsAsync<PendingUploadException>(
+            () => _b.Daemon.PullAsync(null, _b.PathOf("doc.bin"), true, CancellationToken.None));
+        Assert.Equal("doc.bin", refused.Path);
+        Assert.Equal("placeholder", StateOf(_b, "doc.bin"));
+
+        gate.SetResult();
+        await TestDevice.EventuallyAsync(() => VersionOf("doc.bin") == 2, "a to commit version 2");
+        await TestDevice.EventuallyAsync(
+            async () =>
+            {
+                try
+                {
+                    await _b.Daemon.PullAsync(null, _b.PathOf("doc.bin"), true, CancellationToken.None);
+                    return true;
+                }
+                catch (PendingUploadException)
+                {
+                    return false;
+                }
+            },
+            "b to be able to pull");
+        Assert.Equal(edited, _b.Read("doc.bin"));
+    }
+
+    [Fact]
+    public async Task An_offline_edit_on_a_file_whose_lease_was_taken_becomes_a_conflict_copy_uploaded_as_a_new_file()
+    {
+        var original = await CreateOnAAsync("f.txt");
+        await TestDevice.EventuallyAsync(() => _b.Exists("f.txt"), "the placeholder on b");
+        await _b.Daemon.PullAsync(null, _b.PathOf("f.txt"), true, CancellationToken.None);
+        await TestDevice.EventuallyAsync(() => StateOf(_a, "f.txt") == "placeholder", "a to give the file up");
+
+        await _b.StopDaemonAsync();
+        await _a.Daemon.PullAsync(null, _a.PathOf("f.txt"), true, CancellationToken.None);
+        var edit = TestDevice.Random(4321);
+        File.WriteAllBytes(_b.PathOf("f.txt"), edit);
+
+        await _b.StartDaemonAsync();
+        await _b.Daemon.WaitUntilReadyAsync(CancellationToken.None);
+
+        var conflictName = "";
+        await TestDevice.EventuallyAsync(
+            () =>
+            {
+                conflictName = Directory.GetFiles(_b.Root, "f (conflict b *).txt").Select(Path.GetFileName).FirstOrDefault() ?? "";
+                return conflictName.Length > 0;
+            },
+            "the conflict copy next to the file");
+        Assert.Equal(edit, _b.Read(conflictName));
+        await TestDevice.EventuallyAsync(() => VersionOf(conflictName) == 1, "the conflict copy on the server");
+        Assert.Equal(edit, _server.ReadFile(_mount.Id, conflictName));
+        Assert.Equal(original, _server.ReadFile(_mount.Id, "f.txt"));
+        Assert.Equal(1, VersionOf("f.txt"));
+        await TestDevice.EventuallyAsync(() => StateOf(_b, "f.txt") == "placeholder", "the original to be a placeholder on b");
+        Assert.Equal(0, _b.LengthOf("f.txt"));
+        await TestDevice.EventuallyAsync(() => _a.Exists(conflictName), "the conflict copy to reach a as a placeholder");
+    }
+
+    [Fact]
+    public async Task A_clean_copy_whose_lease_was_taken_while_offline_is_evicted_without_a_conflict()
+    {
+        await CreateOnAAsync("g.txt");
+        await TestDevice.EventuallyAsync(() => _b.Exists("g.txt"), "the placeholder on b");
+        await _b.Daemon.PullAsync(null, _b.PathOf("g.txt"), true, CancellationToken.None);
+        await TestDevice.EventuallyAsync(() => StateOf(_a, "g.txt") == "placeholder", "a to give the file up");
+        await _b.StopDaemonAsync();
+        await _a.Daemon.PullAsync(null, _a.PathOf("g.txt"), true, CancellationToken.None);
+
+        await _b.StartDaemonAsync();
+        await _b.Daemon.WaitUntilReadyAsync(CancellationToken.None);
+
+        await TestDevice.EventuallyAsync(() => StateOf(_b, "g.txt") == "placeholder", "b to evict its clean copy");
+        Assert.Empty(Directory.GetFiles(_b.Root, "g (conflict*"));
+    }
+
+    [Fact]
+    public async Task A_local_file_with_the_name_a_server_file_takes_is_kept_as_a_conflict_copy()
+    {
+        _b.Write("clash.txt", TestDevice.Random(777, seed: 1));
+        await _server.SeedFileAsync(_mount.Id, "clash.txt", TestDevice.Random(555, seed: 2));
+
+        await TestDevice.EventuallyAsync(
+            () => Directory.GetFiles(_b.Root, "clash (conflict b *).txt").Length == 1, "b to keep its own file as a conflict copy");
+
+        var conflict = Directory.GetFiles(_b.Root, "clash (conflict b *).txt")[0];
+        Assert.Equal(TestDevice.Random(777, seed: 1), File.ReadAllBytes(conflict));
+        await TestDevice.EventuallyAsync(() => StateOf(_b, "clash.txt") == "placeholder", "the server file to show as a placeholder");
+        await TestDevice.EventuallyAsync(
+            () => _server.AllPaths(_mount.Id).Any(p => p.StartsWith("clash (conflict b", StringComparison.Ordinal)), "the copy on the server");
+    }
+}
