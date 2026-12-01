@@ -19,16 +19,24 @@ public sealed class AdapterSelectionTests
         Assert.Equal(expected, AdapterSelection.Decide(chosen, syncFolder, platform));
 
     [Fact]
-    public void A_file_provider_mount_fails_with_the_not_available_message()
+    public async Task A_file_provider_mount_gets_the_adapter_on_macos_and_the_not_available_message_elsewhere()
     {
         using var dir = new TempDirectory();
         var choices = new AdapterChoices(dir.Combine("adapters.json"));
         var mount = MountId.New();
         choices.Set(mount, AdapterKind.FileProvider);
         var selection = new AdapterSelection(choices, null, HostPlatform.MacOs);
+        var context = new PlatformAdapterContext(mount, "work", dir.Combine("x"), dir.Combine("s"));
 
-        var ex = Assert.Throws<AdapterUnavailableException>(() => selection.Create(new PlatformAdapterContext(mount, "work", dir.Combine("x"), dir.Combine("s"))));
+        if (OperatingSystem.IsMacOS())
+        {
+            // Building it starts nothing: the sockets and the helper come up when the mount starts.
+            await using var adapter = selection.Create(context);
+            Assert.IsType<Drive.Sync.FileProvider.FileProviderAdapter>(adapter);
+            return;
+        }
 
+        var ex = Assert.Throws<AdapterUnavailableException>(() => selection.Create(context));
         Assert.Contains("File Provider adapter not available in this build", ex.Message);
     }
 

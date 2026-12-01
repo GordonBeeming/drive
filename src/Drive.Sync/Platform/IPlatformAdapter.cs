@@ -25,7 +25,9 @@ public interface IPlatformAdapterFactory
 /// <param name="Kind">File or folder. A folder is a real directory, never a placeholder.</param>
 /// <param name="Size">The size of the content a hydrated file would have, in bytes.</param>
 /// <param name="Version">The version number of that content, 0 for a file with none.</param>
-public sealed record PlaceholderSpec(string Path, NodeKind Kind, long Size, long Version);
+/// <param name="NodeId">The engine's id for the node, when it has one. Adapters whose platform needs stable item
+/// identifiers use it as theirs.</param>
+public sealed record PlaceholderSpec(string Path, NodeKind Kind, long Size, long Version, NodeId? NodeId = null);
 
 /// <summary>One child found by <see cref="IPlatformAdapter.EnumerateAsync"/>.</summary>
 /// <param name="Path">Mount-relative path of the entry.</param>

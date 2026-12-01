@@ -316,7 +316,7 @@ internal sealed partial class MountEngine
         {
             if (server.Kind == NodeKind.Folder)
             {
-                await MaterializeServerFolderAsync(path, ct).ConfigureAwait(false);
+                await MaterializeServerFolderAsync(path, row.NodeId, ct).ConfigureAwait(false);
             }
             else
             {
@@ -336,7 +336,7 @@ internal sealed partial class MountEngine
         }
     }
 
-    private async Task MaterializeServerFolderAsync(string path, CancellationToken ct)
+    private async Task MaterializeServerFolderAsync(string path, NodeId nodeId, CancellationToken ct)
     {
         var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
         if (local.Exists && local.Kind == NodeKind.File)
@@ -347,7 +347,7 @@ internal sealed partial class MountEngine
 
         if (!local.Exists)
         {
-            await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec(path, NodeKind.Folder, 0, 0), ct).ConfigureAwait(false);
+            await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec(path, NodeKind.Folder, 0, 0, nodeId), ct).ConfigureAwait(false);
         }
     }
 
@@ -396,7 +396,7 @@ internal sealed partial class MountEngine
             if (!_rules.IsIgnored(path))
             {
                 await _adapter.MaterializePlaceholderAsync(
-                    new PlaceholderSpec(path, NodeKind.File, version.Size, version.Number), ct).ConfigureAwait(false);
+                    new PlaceholderSpec(path, NodeKind.File, version.Size, version.Number, row.NodeId), ct).ConfigureAwait(false);
             }
 
             return;
@@ -468,7 +468,7 @@ internal sealed partial class MountEngine
 
         if (!dirty)
         {
-            var spec = new PlaceholderSpec(path, NodeKind.File, newer?.Size ?? row.Size, newer?.Number ?? row.VersionNumber);
+            var spec = new PlaceholderSpec(path, NodeKind.File, newer?.Size ?? row.Size, newer?.Number ?? row.VersionNumber, row.NodeId);
             await _adapter.EvictAsync(spec, ct).ConfigureAwait(false);
             Store.DeleteQueuedTransfers(MountId, row.NodeId, TransferKind.Upload);
             ResetToPlaceholder(row, newer);

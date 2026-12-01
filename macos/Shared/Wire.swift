@@ -1,8 +1,7 @@
 import Foundation
 
 // Wire types for the extension <-> daemon socket. The authoritative description
-// is macos/PROTOCOL.md; the stub daemon under spikes/fileprovider compiles this
-// same file so the two cannot drift while the protocol is being settled.
+// is macos/PROTOCOL.md; the daemon's side is src/Drive.Sync.FileProvider/Wire.
 
 public enum WireOp: String, Codable, Sendable {
     case hello
@@ -47,9 +46,11 @@ public struct WireItem: Codable, Sendable, Equatable {
 }
 
 public struct WireRequest: Codable, Sendable {
-    public var v: Int = 1
+    public var v: Int = wireProtocolVersion
     public var id: UInt64
     public var op: WireOp
+    /// The File Provider domain this request is for; one daemon serves every attached mount.
+    public var domain: String?
     public var item: String?
     public var parent: String?
     public var name: String?
@@ -79,7 +80,7 @@ public struct WireError: Codable, Sendable, Error {
     public enum Code: String, Codable, Sendable {
         case notFound = "not_found"
         case exists
-        case versionConflict = "version_conflict"
+        case pendingUpload = "pending_upload"
         case invalid
         case unavailable
         case internalError = "internal"
@@ -95,7 +96,7 @@ public struct WireError: Codable, Sendable, Error {
 }
 
 public struct WireReply: Codable, Sendable {
-    public var v: Int = 1
+    public var v: Int = wireProtocolVersion
     public var id: UInt64
     public var ok: Bool
     public var error: WireError?
@@ -105,6 +106,8 @@ public struct WireReply: Codable, Sendable {
     public var cursor: String?
     public var deleted: [String]?
     public var anchor: String?
+    /// On a `changes` reply: more changes follow the ones in this page.
+    public var more: Bool?
     /// Number of raw bytes that follow the header.
     public var payload: UInt64 = 0
 
@@ -120,5 +123,6 @@ public struct WireReply: Codable, Sendable {
     }
 }
 
+public let wireProtocolVersion = 2
 public let wireRootIdentifier = "root"
 public let wireMaxHeaderBytes: UInt32 = 1 << 20

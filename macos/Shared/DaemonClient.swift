@@ -44,19 +44,21 @@ public enum DaemonClientError: Error, CustomStringConvertible {
 /// daemon restarts and avoids a pool whose half-dead sockets would have to be detected.
 public struct DaemonClient: Sendable {
     public let socketPath: String
+    public let domain: String?
     public let connectTimeout: TimeInterval
     public let ioTimeout: TimeInterval
 
     private static let log = Logger(subsystem: "dev.drivesync.Drive", category: "daemon-client")
 
-    public init(socketPath: String, connectTimeout: TimeInterval = 2, ioTimeout: TimeInterval = 30) {
+    public init(socketPath: String, domain: String? = nil, connectTimeout: TimeInterval = 2, ioTimeout: TimeInterval = 30) {
         self.socketPath = socketPath
+        self.domain = domain
         self.connectTimeout = connectTimeout
         self.ioTimeout = ioTimeout
     }
 
-    public static func fromAppGroup() throws -> DaemonClient {
-        DaemonClient(socketPath: try DriveConfig.socketPath())
+    public static func fromAppGroup(domain: String? = nil, ioTimeout: TimeInterval = 30) throws -> DaemonClient {
+        DaemonClient(socketPath: try DriveConfig.socketPath(), domain: domain, ioTimeout: ioTimeout)
     }
 
     private static let nextID = OSAllocatedUnfairLock<UInt64>(initialState: 0)
@@ -75,9 +77,10 @@ public struct DaemonClient: Sendable {
                      upload: URL? = nil,
                      download: URL? = nil) throws -> WireReply {
         var request = request
+        request.domain = domain
         let socket: FramedSocket
         do {
-            socket = try FramedSocket.connect(path: socketPath, timeout: connectTimeout)
+            socket = try FramedSocket.connect(path: socketPath, connectTimeout: connectTimeout, ioTimeout: ioTimeout)
         } catch let error as TransportError {
             Self.log.error("connect failed: \(String(describing: error), privacy: .public)")
             throw DaemonClientError.unreachable(error)

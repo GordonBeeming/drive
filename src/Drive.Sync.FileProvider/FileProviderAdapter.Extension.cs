@@ -1,0 +1,518 @@
+using System.Net.Sockets;
+using Drive.Sync.FileProvider.Catalog;
+using Drive.Sync.FileProvider.Wire;
+using Drive.Sync.Platform;
+using Microsoft.Extensions.Logging;
+
+namespace Drive.Sync.FileProvider;
+
+// The extension side: requests the Swift shim sends, answered from the catalog and turned into engine events.
+public sealed partial class FileProviderAdapter
+{
+    private const int DefaultListLimit = 500;
+    private const int MaxListLimit = 1000;
+
+    /// <inheritdoc />
+    Task<ExtensionReply> IDomainRequestHandler.HandleAsync(WireRequest request, PayloadStream payload, CancellationToken cancellationToken) =>
+        HandleAsync(request, payload, cancellationToken);
+
+    internal async Task<ExtensionReply> HandleAsync(WireRequest request, Stream payload, CancellationToken ct)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
+        try
+        {
+            return request.Op switch
+            {
+                WireOps.Hello => ExtensionReply.Of(new WireReply { Id = request.Id, Anchor = CurrentAnchor() }),
+                WireOps.Stat => Stat(request),
+                WireOps.List => List(request),
+                WireOps.Fetch => await FetchAsync(request, linked.Token).ConfigureAwait(false),
+                WireOps.Create => await CreateAsync(request, payload, linked.Token).ConfigureAwait(false),
+                WireOps.Modify => await ModifyAsync(request, payload, linked.Token).ConfigureAwait(false),
+                WireOps.Delete => await DeleteAsync(request, linked.Token).ConfigureAwait(false),
+                WireOps.Changes => Changes(request),
+                _ => Fail(request, WireErrorCodes.Invalid, $"Unknown operation '{request.Op}'."),
+            };
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+            return Fail(request, WireErrorCodes.Unavailable, "The mount is stopping.");
+        }
+    }
+
+    private static ExtensionReply Fail(WireRequest request, string code, string message) =>
+        ExtensionReply.Of(WireReply.Failure(request.Id, code, message));
+
+    private static string ItemId(string? wire) => string.IsNullOrEmpty(wire) || wire == WireIds.Root ? ItemCatalog.RootId : wire;
+
+    private WireItem ToWire(ItemRow row) => new()
+    {
+        Id = row.Id,
+        Parent = row.Parent,
+        Name = row.Name,
+        Kind = row.IsDirectory ? WireKinds.Dir : WireKinds.File,
+        Size = row.IsDirectory ? 0 : (ulong)Math.Max(0, row.Size),
+        Mtime = row.Mtime,
+        ContentVersion = row.ContentVersion,
+        MetaVersion = "m" + row.MetaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture),
+    };
+
+    // ---- anchors ----
+
+    private string CurrentAnchor() => _catalog.Epoch + "." + _catalog.CurrentSeq.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    private bool TryParseAnchor(string anchor, out long seq)
+    {
+        seq = 0;
+        var dot = anchor.IndexOf('.', StringComparison.Ordinal);
+        return dot > 0
+            && string.Equals(anchor[..dot], _catalog.Epoch, StringComparison.Ordinal)
+            && long.TryParse(anchor[(dot + 1)..], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out seq);
+    }
+
+    // ---- reads ----
+
+    private ExtensionReply Stat(WireRequest request)
+    {
+        var row = _catalog.Get(ItemId(request.Item));
+        return row is null
+            ? Fail(request, WireErrorCodes.NotFound, "No such item.")
+            : ExtensionReply.Of(new WireReply { Id = request.Id, Item = ToWire(row) });
+    }
+
+    private ExtensionReply List(WireRequest request)
+    {
+        var parent = _catalog.Get(ItemId(request.Parent));
+        if (parent is not { IsDirectory: true })
+        {
+            return Fail(request, WireErrorCodes.NotFound, "No such folder.");
+        }
+
+        var limit = Math.Clamp(request.Limit ?? DefaultListLimit, 1, MaxListLimit);
+        var rows = _catalog.Children(parent.Id, request.Cursor, limit + 1);
+        var more = rows.Count > limit;
+        var page = more ? rows.Take(limit).ToList() : [.. rows];
+        return ExtensionReply.Of(new WireReply
+        {
+            Id = request.Id,
+            Items = [.. page.Select(ToWire)],
+            Cursor = more ? page[^1].Name : null,
+        });
+    }
+
+    private ExtensionReply Changes(WireRequest request)
+    {
+        if (string.IsNullOrEmpty(request.Since))
+        {
+            return ExtensionReply.Of(new WireReply { Id = request.Id, Anchor = CurrentAnchor() });
+        }
+
+        if (!TryParseAnchor(request.Since, out var since) || since < _catalog.Floor || since > _catalog.CurrentSeq)
+        {
+            return Fail(request, WireErrorCodes.Invalid, "The anchor is not known.");
+        }
+
+        var batch = _catalog.ChangesSince(since, _options.ChangesPageSize);
+        return ExtensionReply.Of(new WireReply
+        {
+            Id = request.Id,
+            Items = [.. batch.Updated.Select(ToWire)],
+            Deleted = [.. batch.Deleted],
+            Anchor = _catalog.Epoch + "." + batch.LastSeq.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            More = batch.More,
+        });
+    }
+
+    // ---- fetch ----
+
+    private async Task<ExtensionReply> FetchAsync(WireRequest request, CancellationToken ct)
+    {
+        var id = ItemId(request.Item);
+        var row = _catalog.Get(id);
+        if (row is not { IsDirectory: false })
+        {
+            return Fail(request, WireErrorCodes.NotFound, "No such file.");
+        }
+
+        var path = _catalog.PathOf(id);
+        if (path is null)
+        {
+            return Fail(request, WireErrorCodes.NotFound, "No such file.");
+        }
+
+        lock (_fetching)
+        {
+            _fetching[id] = _fetching.GetValueOrDefault(id) + 1;
+        }
+
+        try
+        {
+            var sink = await _sinkReady.Task.WaitAsync(ct).ConfigureAwait(false);
+            await sink.ReportAsync(new LocalEvent(LocalEventKind.OpenedCold, path), ct).ConfigureAwait(false);
+
+            row = _catalog.Get(id);
+            if (row is not { IsDirectory: false })
+            {
+                return Fail(request, WireErrorCodes.NotFound, "The file was removed while it downloaded.");
+            }
+
+            var source = StagedSourceOf(row);
+            if (source is null)
+            {
+                return Fail(request, WireErrorCodes.Unavailable, "The file's content is not available on this device.");
+            }
+
+            var reply = new WireReply { Id = request.Id, Item = ToWire(row), Payload = (ulong)source.Value.Size };
+            var file = source.Value.FilePath;
+            return new ExtensionReply
+            {
+                Header = reply,
+                WritePayload = async (stream, token) =>
+                {
+                    await using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.Asynchronous);
+                    await WireFraming.CopyPayloadAsync(input, stream, reply.Payload, token).ConfigureAwait(false);
+                },
+                Delivered = () => MarkDelivered(id),
+            };
+        }
+        catch (PendingUploadException ex)
+        {
+            return Fail(request, WireErrorCodes.PendingUpload, ex.Message);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or SocketException or TimeoutException or IOException)
+        {
+            _log.LogWarning(ex, "Could not get the content of {Path}.", path);
+            return Fail(request, WireErrorCodes.Unavailable, "The file could not be downloaded right now.");
+        }
+        finally
+        {
+            lock (_fetching)
+            {
+                var left = _fetching.GetValueOrDefault(id) - 1;
+                if (left <= 0)
+                {
+                    _fetching.Remove(id);
+                }
+                else
+                {
+                    _fetching[id] = left;
+                }
+            }
+        }
+    }
+
+    /// <summary>The staged bytes of a file, whichever way they got staged. Null when there are none.</summary>
+    private Source? StagedSourceOf(ItemRow row)
+    {
+        if (row.StagedPath is not { } staged || !StagedIsLive(row))
+        {
+            return null;
+        }
+
+        var file = new FileInfo(staged);
+        return file.Exists ? new Source(staged, file.Length, (file.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks) : null;
+    }
+
+    /// <summary>
+    /// The system has the bytes. A hydrated copy stays for a short grace period (the system may retry a transfer it
+    /// did not finish placing) and is then swept; a pending copy stays until the engine has uploaded it.
+    /// </summary>
+    private void MarkDelivered(string id)
+    {
+        _catalog.Update(id, r => r.StagedKind == StagedKind.Hydrated
+            ? r with { StagedUntilMs = Math.Min(r.StagedUntilMs, NowMs + (long)_options.DeliveredGrace.TotalMilliseconds) }
+            : r);
+        if (_catalog.PathOf(id) is { } path)
+        {
+            TrackSoon(path);
+        }
+    }
+
+    // ---- writes ----
+
+    private async Task<ExtensionReply> CreateAsync(WireRequest request, Stream payload, CancellationToken ct)
+    {
+        var parent = _catalog.Get(ItemId(request.Parent));
+        if (parent is not { IsDirectory: true } || string.IsNullOrEmpty(request.Name))
+        {
+            return Fail(request, WireErrorCodes.NotFound, "No such parent folder.");
+        }
+
+        var isDirectory = request.Kind == WireKinds.Dir;
+        var existing = _catalog.FindChild(parent.Id, request.Name);
+        if (existing is not null && IsUnconfirmed(existing) && existing.IsDirectory == isDirectory)
+        {
+            return await AdoptAsync(request, existing, payload, ct).ConfigureAwait(false);
+        }
+
+        if (existing is not null)
+        {
+            // The system replays creates after an interrupted upload or a domain reset. The item is already here, and
+            // its content is not overwritten: the system compares versions and follows up with a modify if it differs.
+            return request.MayExist == true && existing.IsDirectory == isDirectory
+                ? ExtensionReply.Of(new WireReply { Id = request.Id, Item = ToWire(existing) })
+                : Fail(request, WireErrorCodes.Exists, "An item with that name already exists.");
+        }
+
+        var parentPath = _catalog.PathOf(parent.Id) ?? string.Empty;
+        var path = parentPath.Length == 0 ? request.Name : parentPath + "/" + request.Name;
+        var id = NewProvisionalId();
+        var mtime = request.Mtime ?? NowMs / 1000.0;
+        ItemRow row;
+
+        if (isDirectory)
+        {
+            var seq = _catalog.NextSeq();
+            row = new ItemRow
+            {
+                Id = id, Parent = parent.Id, Name = request.Name, IsDirectory = true, ContentVersion = "s0",
+                MetaVersion = seq, Mtime = mtime, ChangeSeq = seq,
+            };
+        }
+        else
+        {
+            var staged = Path.Combine(_stagingDirectory, id + ".p");
+            var (hash, length) = await StageAsync(payload, staged, ct).ConfigureAwait(false);
+            var info = new FileInfo(staged);
+            var seq = _catalog.NextSeq();
+            row = new ItemRow
+            {
+                Id = id,
+                Parent = parent.Id,
+                Name = request.Name,
+                IsDirectory = false,
+                Size = length,
+                ContentVersion = ContentVersionOfHash(hash),
+                MetaVersion = seq,
+                Mtime = mtime,
+                CurrentHash = hash,
+                HashedSize = length,
+                HashedTicks = (info.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks,
+                StagedPath = staged,
+                StagedKind = StagedKind.Pending,
+                ChangeSeq = seq,
+            };
+        }
+
+        try
+        {
+            _catalog.Save(row);
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException)
+        {
+            // A concurrent create took the name between the check and the insert.
+            if (row.StagedPath is { } leftover)
+            {
+                TryDelete(leftover);
+            }
+
+            return Fail(request, WireErrorCodes.Exists, "An item with that name already exists.");
+        }
+
+        if (!isDirectory)
+        {
+            TrackSoon(path);
+        }
+
+        await ReportAsync(new LocalEvent(LocalEventKind.Created, path), ct).ConfigureAwait(false);
+        return ExtensionReply.Of(new WireReply { Id = request.Id, Item = ToWire(row) });
+    }
+
+    /// <summary>
+    /// The system reports an item the daemon found in the folder first. It is the same item: it keeps its identifier,
+    /// the system's copy of the content replaces the daemon's when they differ, and nothing is created twice.
+    /// </summary>
+    private async Task<ExtensionReply> AdoptAsync(WireRequest request, ItemRow found, Stream payload, CancellationToken ct)
+    {
+        var path = _catalog.PathOf(found.Id) ?? string.Empty;
+        var row = _catalog.Update(found.Id, r => r with { ChangeSeq = 1 }) ?? found;
+        if (!row.IsDirectory)
+        {
+            row = await ReplaceContentsAsync(row, path, payload, ct).ConfigureAwait(false);
+        }
+
+        _log.LogDebug("The system reported {Path}, which the daemon had already found.", path);
+        return ExtensionReply.Of(new WireReply { Id = request.Id, Item = ToWire(row) });
+    }
+
+    private async Task<ExtensionReply> ModifyAsync(WireRequest request, Stream payload, CancellationToken ct)
+    {
+        var id = ItemId(request.Item);
+        var row = _catalog.Get(id);
+        if (row is null || id == ItemCatalog.RootId)
+        {
+            return Fail(request, WireErrorCodes.NotFound, "No such item.");
+        }
+
+        var fields = request.Fields ?? [];
+        var oldPath = _catalog.PathOf(id) ?? string.Empty;
+
+        if (fields.Contains(WireFields.Name, StringComparer.Ordinal) || fields.Contains(WireFields.Parent, StringComparer.Ordinal))
+        {
+            var newParentId = fields.Contains(WireFields.Parent, StringComparer.Ordinal) ? ItemId(request.Parent) : row.Parent;
+            var newName = fields.Contains(WireFields.Name, StringComparer.Ordinal) ? request.Name ?? row.Name : row.Name;
+            var moved = Rename(row, newParentId, newName, out var failure);
+            if (failure is not null)
+            {
+                return Fail(request, failure.Value.Code, failure.Value.Message);
+            }
+
+            row = moved;
+            var newPath = _catalog.PathOf(id) ?? string.Empty;
+            if (!string.Equals(oldPath, newPath, StringComparison.Ordinal))
+            {
+                await ReportAsync(new LocalEvent(LocalEventKind.Renamed, newPath, oldPath), ct).ConfigureAwait(false);
+            }
+        }
+
+        var path = _catalog.PathOf(id) ?? oldPath;
+        if (fields.Contains(WireFields.Contents, StringComparer.Ordinal) && !row.IsDirectory)
+        {
+            row = await ReplaceContentsAsync(row, path, payload, ct).ConfigureAwait(false);
+            TrackSoon(path);
+        }
+
+        if (fields.Contains(WireFields.Mtime, StringComparer.Ordinal) && request.Mtime is { } mtime)
+        {
+            row = _catalog.Update(id, r => r with { Mtime = mtime }) ?? row;
+        }
+
+        return ExtensionReply.Of(new WireReply { Id = request.Id, Item = ToWire(row) });
+    }
+
+    private ItemRow Rename(ItemRow row, string newParentId, string newName, out (string Code, string Message)? failure)
+    {
+        failure = null;
+        var parent = _catalog.Get(newParentId);
+        if (parent is not { IsDirectory: true } || string.IsNullOrEmpty(newName))
+        {
+            failure = (WireErrorCodes.NotFound, "No such destination folder.");
+            return row;
+        }
+
+        if (row.IsDirectory && IsInside(parent.Id, row.Id))
+        {
+            failure = (WireErrorCodes.Invalid, "A folder cannot be moved into itself.");
+            return row;
+        }
+
+        if (_catalog.FindChild(parent.Id, newName) is { } occupant && occupant.Id != row.Id)
+        {
+            failure = (WireErrorCodes.Exists, "An item with that name already exists.");
+            return row;
+        }
+
+        if (row.Parent == parent.Id && row.Name == newName)
+        {
+            return row;
+        }
+
+        var seq = _catalog.NextSeq();
+        return _catalog.Update(row.Id, r => r with { Parent = parent.Id, Name = newName, MetaVersion = seq, ChangeSeq = seq }) ?? row;
+    }
+
+    private bool IsInside(string candidate, string ancestor)
+    {
+        var current = _catalog.Get(candidate);
+        for (var depth = 0; current is not null && depth < 1024; depth++)
+        {
+            if (current.Id == ancestor)
+            {
+                return true;
+            }
+
+            if (current.Id == ItemCatalog.RootId)
+            {
+                return false;
+            }
+
+            current = _catalog.Get(current.Parent);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Takes the new content of a file. Content the engine already has (the watcher saw the edit first, or the
+    /// system replays a modify) changes nothing, so the engine is not asked to upload it twice.
+    /// </summary>
+    private async Task<ItemRow> ReplaceContentsAsync(ItemRow row, string path, Stream payload, CancellationToken ct)
+    {
+        var temp = Path.Combine(_stagingDirectory, Guid.NewGuid().ToString("N") + ".part");
+        string hash;
+        long length;
+        try
+        {
+            (hash, length) = await StageAsync(payload, temp, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            TryDelete(temp);
+            throw;
+        }
+
+        var known = row.CurrentHash;
+        if (string.Equals(hash, known, StringComparison.Ordinal) || (known is null && string.Equals(hash, row.CleanHash, StringComparison.Ordinal)))
+        {
+            TryDelete(temp);
+            return _catalog.Update(row.Id, r => r with { ContentVersion = ContentVersionOfHash(hash), CurrentHash = hash }) ?? row;
+        }
+
+        var final = Path.Combine(_stagingDirectory, row.Id + ".p");
+        File.Move(temp, final, overwrite: true);
+        var ticks = (new FileInfo(final).LastWriteTimeUtc - DateTime.UnixEpoch).Ticks;
+        var updated = _catalog.Update(row.Id, r => r with
+        {
+            Size = length,
+            ContentVersion = ContentVersionOfHash(hash),
+            CurrentHash = hash,
+            HashedSize = length,
+            HashedTicks = ticks,
+            StagedPath = final,
+            StagedKind = StagedKind.Pending,
+        });
+        if (updated is null)
+        {
+            TryDelete(final);
+            return row;
+        }
+
+        await ReportAsync(new LocalEvent(LocalEventKind.Modified, path), ct).ConfigureAwait(false);
+        return updated;
+    }
+
+    private async Task<ExtensionReply> DeleteAsync(WireRequest request, CancellationToken ct)
+    {
+        var id = ItemId(request.Item);
+        var row = _catalog.Get(id);
+        if (row is null || id == ItemCatalog.RootId)
+        {
+            return Fail(request, WireErrorCodes.NotFound, "No such item.");
+        }
+
+        var path = _catalog.PathOf(id);
+        foreach (var removed in _catalog.RemoveSubtree(id, tombstone: false))
+        {
+            DeleteStaged(removed);
+        }
+
+        if (path is not null)
+        {
+            await ReportAsync(new LocalEvent(LocalEventKind.Deleted, path), ct).ConfigureAwait(false);
+        }
+
+        return ExtensionReply.Of(new WireReply { Id = request.Id });
+    }
+
+    private async Task ReportAsync(LocalEvent localEvent, CancellationToken ct)
+    {
+        var sink = await _sinkReady.Task.WaitAsync(ct).ConfigureAwait(false);
+        await sink.ReportAsync(localEvent, ct).ConfigureAwait(false);
+    }
+
+    private async Task<(string Hash, long Length)> StageAsync(Stream payload, string destination, CancellationToken ct)
+    {
+        await using var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous);
+        return await ContentHash.CopyAsync(payload, output, ct).ConfigureAwait(false);
+    }
+}

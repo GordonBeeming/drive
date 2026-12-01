@@ -42,24 +42,6 @@ targets:
     dependencies:
       - target: DriveFileProvider
         embed: true
-  SandboxProbe:
-    type: tool
-    platform: macOS
-    sources:
-      - SandboxProbe
-      - Shared
-    entitlements:
-      path: SandboxProbe/SandboxProbe.entitlements
-      properties:
-        com.apple.security.app-sandbox: true
-        com.apple.security.application-groups:
-          - $(DRIVE_APP_GROUP)
-    settings:
-      base:
-        PRODUCT_NAME: SandboxProbe
-        PRODUCT_BUNDLE_IDENTIFIER: dev.drivesync.SandboxProbe
-        GENERATE_INFOPLIST_FILE: YES
-        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
   DriveFileProvider:
     type: app-extension
     platform: macOS

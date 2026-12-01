@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <!-- The engine's in-memory server and second-device helper are shared with the engine's own tests. -->
+  <ItemGroup>
+    <Compile Include="..\Drive.Sync.Tests\Fakes\FakeDriveServer.cs" Link="Fakes\FakeDriveServer.cs" />
+    <Compile Include="..\Drive.Sync.Tests\Fakes\FileLogger.cs" Link="Fakes\FileLogger.cs" />
+    <Compile Include="..\Drive.Sync.Tests\Fakes\TestDevice.cs" Link="Fakes\TestDevice.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Drive.Contracts\Drive.Contracts.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Sync\Drive.Sync.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Sync.Folder\Drive.Sync.Folder.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Sync.FileProvider\Drive.Sync.FileProvider.csproj" />
+  </ItemGroup>
+
+</Project>
