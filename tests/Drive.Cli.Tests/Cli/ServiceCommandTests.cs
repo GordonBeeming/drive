@@ -1,0 +1,142 @@
+using Drive.Cli.Commands;
+using Drive.Cli.Tests.Support;
+using Drive.Client.Storage;
+
+namespace Drive.Cli.Tests.Cli;
+
+public sealed class ServiceCommandTests
+{
+    [Fact]
+    public async Task Each_service_verb_calls_the_installer_and_exits_0()
+    {
+        using var cli = new CliHarness();
+
+        foreach (var verb in new[] { "uninstall", "start", "stop", "status" })
+        {
+            Assert.Equal(0, await cli.RunAsync("service", verb));
+        }
+
+        Assert.Equal(["uninstall", "start", "stop", "status"], cli.Installer.Calls);
+        Assert.Contains("running (pid 4242)", cli.Console.StdOut);
+    }
+
+    [Fact]
+    public async Task Install_passes_the_explicit_binary_and_the_state_dir_override_through()
+    {
+        using var cli = new CliHarness();
+        var binary = Path.Combine(cli.Paths.StateDirectory, "my-drive");
+        await File.WriteAllTextAsync(binary, "x");
+
+        Assert.Equal(0, await cli.RunAsync("service", "install", "--binary", binary));
+
+        Assert.Equal(binary, cli.Installer.Request?.BinaryPath);
+        Assert.Equal(cli.Paths.StateDirectory, cli.Installer.Request?.StateDirectoryOverride);
+    }
+
+    [Fact]
+    public async Task Install_with_a_missing_binary_fails_with_exit_1()
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(ExitCodes.Failure, await cli.RunAsync("service", "install", "--binary", "/definitely/not/here"));
+        Assert.Empty(cli.Installer.Calls);
+        Assert.Contains("does not exist", cli.Console.StdErr);
+    }
+
+    [Fact]
+    public async Task Status_json_is_machine_readable()
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(0, await cli.RunAsync("service", "status", "--json"));
+        Assert.Contains("\"running\": true", cli.Console.StdOut);
+        Assert.Contains("\"pid\": 4242", cli.Console.StdOut);
+    }
+
+    [Fact]
+    public async Task A_platform_without_an_installer_exits_1_with_the_not_supported_message()
+    {
+        using var cli = new CliHarness();
+        var context = cli.Context;
+        var unsupported = new UnsupportedServiceInstaller("Windows", "Run it in a terminal.");
+
+        var code = await DriveCli.RunAsync(
+            ["service", "status"],
+            new CliContext
+            {
+                Console = context.Console,
+                Paths = context.Paths,
+                Tokens = context.Tokens,
+                Config = context.Config,
+                Environment = context.Environment,
+                CreateApi = context.CreateApi,
+                CreateServiceInstaller = () => unsupported,
+                MachineName = context.MachineName,
+                PlatformName = context.PlatformName,
+            },
+            CancellationToken.None);
+
+        Assert.Equal(ExitCodes.Failure, code);
+        Assert.Contains("not supported yet", cli.Console.StdErr);
+    }
+
+    [Fact]
+    public async Task Logs_prints_the_tail_and_says_so_when_there_is_no_log()
+    {
+        using var cli = new CliHarness();
+        Assert.Equal(0, await cli.RunAsync("service", "logs"));
+        Assert.Contains("No log yet", cli.Console.StdErr);
+
+        Directory.CreateDirectory(cli.Paths.LogsDirectory);
+        await File.WriteAllLinesAsync(cli.Paths.ServiceLogFile, Enumerable.Range(1, 10).Select(i => $"line {i}"));
+
+        Assert.Equal(0, await cli.RunAsync("service", "logs", "-n", "3"));
+        Assert.Equal("line 8\nline 9\nline 10\n", cli.Console.StdOut.ReplaceLineEndings("\n"));
+    }
+
+    [Fact]
+    public async Task Logs_follow_prints_new_lines_until_cancelled()
+    {
+        using var cli = new CliHarness();
+        Directory.CreateDirectory(cli.Paths.LogsDirectory);
+        await File.WriteAllTextAsync(cli.Paths.ServiceLogFile, "first\n");
+        using var cts = new CancellationTokenSource();
+
+        var run = ServiceCommand.LogsAsync(cli.Context, follow: true, lines: 10, cts.Token);
+        await Task.Delay(300);
+        await File.AppendAllTextAsync(cli.Paths.ServiceLogFile, "second\n");
+        await Task.Delay(900);
+        await cts.CancelAsync();
+
+        Assert.Equal(0, await run);
+        Assert.Equal("first\nsecond\n", cli.Console.StdOut.ReplaceLineEndings("\n"));
+    }
+
+    [Fact]
+    public void Tail_keeps_the_last_lines_and_a_missing_final_newline()
+    {
+        using var dir = new TempDirectory();
+        var path = dir.Combine("log");
+        File.WriteAllText(path, "a\nb\nc");
+
+        var (text, end) = ServiceCommand.ReadTail(path, 2);
+
+        Assert.Equal("b\nc", text);
+        Assert.Equal(5, end);
+        File.WriteAllText(path, string.Empty);
+        Assert.Equal(string.Empty, ServiceCommand.ReadTail(path, 5).Text);
+    }
+
+    [Fact]
+    public async Task Service_run_stays_a_command_so_the_installed_arguments_resolve()
+    {
+        using var cli = new CliHarness();
+
+        var root = DriveCli.Build(cli.Context);
+        var parse = root.Parse(["service", "run"]);
+
+        Assert.Empty(parse.Errors);
+        Assert.Equal("run", parse.CommandResult.Command.Name);
+        await Task.CompletedTask;
+    }
+}
