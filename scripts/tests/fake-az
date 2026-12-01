@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Stand-in for `az`. Records every call and answers from environment variables:
+#   FAKE_AZ_LOG                 file the calls are appended to
+#   FAKE_AZ_JOB_STATUSES        space separated statuses returned by successive `job execution show` calls (last one repeats)
+#   FAKE_AZ_REVISION_STATE      tab separated "prov running health" returned by `revision show`
+#   FAKE_AZ_LOG_ROWS            what `monitor log-analytics query` prints
+set -euo pipefail
+
+echo "$*" >> "${FAKE_AZ_LOG:?}"
+counter="${FAKE_AZ_LOG}.count"
+
+case "$1 $2 $3" in
+  "containerapp job update") ;;
+  "containerapp job start") echo "migrate-exec-1" ;;
+  "containerapp job execution")
+    read -r -a statuses <<< "${FAKE_AZ_JOB_STATUSES:?}"
+    n=0
+    [[ -f "$counter" ]] && n="$(cat "$counter")"
+    idx=$n
+    ((idx >= ${#statuses[@]})) && idx=$((${#statuses[@]} - 1))
+    echo $((n + 1)) > "$counter"
+    echo "${statuses[$idx]}"
+    ;;
+  "containerapp update "*) ;;
+  "containerapp show "*) echo "api--rev1" ;;
+  "containerapp revision "*) printf '%b\n' "${FAKE_AZ_REVISION_STATE:-Provisioned\tRunning\tHealthy}" ;;
+  "monitor log-analytics query") printf '%s\n' "${FAKE_AZ_LOG_ROWS:-}" ;;
+  *) echo "fake-az: unexpected call: $*" >&2; exit 99 ;;
+esac

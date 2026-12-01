@@ -1,0 +1,321 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, like 1.2.3 (the tag v1.2.3 is created on this commit)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# A second release must wait for the first rather than cancel it half way through notarization.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      owner: ${{ steps.resolve.outputs.owner }}
+    steps:
+      - id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            version="${INPUT_VERSION#v}"
+            # A dispatched release creates its tag from this commit, so it must be the reviewed main branch.
+            if [[ "${REF}" != "refs/heads/main" ]]; then
+              echo "Dispatch the release from main, not ${REF}." >&2
+              exit 1
+            fi
+          else
+            version="${REF_NAME#v}"
+          fi
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Version must look like 1.2.3, got '${version}'." >&2
+            exit 1
+          fi
+          # ghcr.io only accepts lowercase repository paths.
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "owner=${REPO_OWNER,,}" >> "$GITHUB_OUTPUT"
+
+  images:
+    name: Image ${{ matrix.image }}
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: drive-api
+            dockerfile: src/Drive.Api/Dockerfile
+          - image: drive-migrator
+            dockerfile: src/Drive.Api.Migrator/Dockerfile
+    env:
+      REGISTRY_IMAGE: ghcr.io/${{ needs.version.outputs.owner }}/${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Buildx's own provenance is off: the signed attestation below is what consumers verify, and it
+      # keeps the pushed tag a plain single-platform manifest.
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.REGISTRY_IMAGE }}:${{ needs.version.outputs.version }}
+            ${{ env.REGISTRY_IMAGE }}:latest
+          # Links the package to this repository, so it takes the repository's visibility and permissions.
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,scope=${{ matrix.image }},mode=max
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY_IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  cli:
+    name: CLI ${{ matrix.rid }}
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        rid: [osx-arm64, osx-x64]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+
+      # osx-x64 is cross compiled on the arm64 runner; ILCompiler supports that within macOS.
+      - name: Publish
+        env:
+          RID: ${{ matrix.rid }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          dotnet publish src/Drive.Cli -c Release -r "${RID}" -p:Version="${VERSION}" -warnaserror -o "publish/${RID}"
+          file "publish/${RID}/drive"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: drive-${{ matrix.rid }}
+          path: publish/${{ matrix.rid }}/drive
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: Sign and notarize Drive.app
+    needs: [version, cli]
+    runs-on: macos-15
+    timeout-minutes: 90
+    environment: release
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+      bundle_id: ${{ steps.package.outputs.bundle_id }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: drive-osx-*
+          path: cli
+
+      # One universal binary keeps a single app, DMG, notarization and cask for both architectures.
+      - name: Combine the CLI into one universal binary
+        run: |
+          set -euo pipefail
+          lipo -create cli/drive-osx-arm64/drive cli/drive-osx-x64/drive -output cli/drive
+          chmod +x cli/drive
+          lipo -info cli/drive
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Import signing certificate
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+        run: scripts/macos-import-certificate.sh
+
+      - name: Build Drive.app
+        id: build
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: scripts/macos-build-app.sh
+
+      - name: Embed the CLI and sign
+        env:
+          APP_PATH: ${{ steps.build.outputs.app_path }}
+        run: scripts/macos-sign-app.sh "${APP_PATH}" cli/drive
+
+      - name: Notarize and staple the app
+        env:
+          APP_PATH: ${{ steps.build.outputs.app_path }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ditto -c -k --keepParent "${APP_PATH}" "${RUNNER_TEMP}/Drive-notarize.zip"
+          scripts/macos-notarize.sh "${RUNNER_TEMP}/Drive-notarize.zip"
+          xcrun stapler staple "${APP_PATH}"
+          xcrun stapler validate "${APP_PATH}"
+
+      - name: Package, sign and notarize the DMG
+        id: package
+        env:
+          APP_PATH: ${{ steps.build.outputs.app_path }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          dmg="dist/Drive-${VERSION}.dmg"
+          scripts/macos-make-dmg.sh "${APP_PATH}" "${dmg}"
+          bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_PATH}/Contents/Info.plist")"
+          codesign --force --timestamp --keychain "${SIGNING_KEYCHAIN}" --sign "${SIGNING_IDENTITY}" \
+            --identifier "${bundle_id}.dmg" "${dmg}"
+          scripts/macos-notarize.sh "${dmg}"
+          xcrun stapler staple "${dmg}"
+          (cd dist && shasum -a 256 "Drive-${VERSION}.dmg" > SHA256SUMS)
+          {
+            echo "sha256=$(awk '{print $1}' dist/SHA256SUMS)"
+            echo "bundle_id=${bundle_id}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify the DMG as a user's Mac would
+        run: scripts/macos-verify.sh "dist/Drive-${VERSION}.dmg"
+
+      - name: Remove the signing keychain
+        if: always()
+        run: scripts/macos-remove-keychain.sh
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: drive-macos
+          path: |
+            dist/Drive-${{ needs.version.outputs.version }}.dmg
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: GitHub release
+    needs: [version, images, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: drive-macos
+          path: dist
+
+      - name: Create or update the release
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          if gh release view "${tag}" > /dev/null 2>&1; then
+            gh release upload "${tag}" "dist/Drive-${VERSION}.dmg" dist/SHA256SUMS --clobber
+          else
+            gh release create "${tag}" "dist/Drive-${VERSION}.dmg" dist/SHA256SUMS \
+              --target "${GITHUB_SHA}" --title "Drive ${VERSION}" --generate-notes
+          fi
+
+  cask:
+    name: Publish Homebrew cask
+    needs: [version, macos, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Rebuild the sum from what the release serves, so the cask can never point at different bytes.
+      - name: Download the published DMG and check it against the signed build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILT_SHA256: ${{ needs.macos.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          gh release download "v${VERSION}" --repo "${GITHUB_REPOSITORY}" --pattern "Drive-${VERSION}.dmg" --dir published
+          published="$(sha256sum "published/Drive-${VERSION}.dmg" | awk '{print $1}')"
+          if [[ "${published}" != "${BUILT_SHA256}" ]]; then
+            echo "Published DMG (${published}) differs from the notarized build (${BUILT_SHA256})." >&2
+            exit 1
+          fi
+
+      - name: Render the cask
+        env:
+          SHA256: ${{ needs.macos.outputs.sha256 }}
+          BUNDLE_ID: ${{ needs.macos.outputs.bundle_id }}
+          REPO: ${{ github.repository }}
+          MIN_MACOS: ${{ vars.CASK_MIN_MACOS }}
+        run: scripts/render-cask.sh "${RUNNER_TEMP}/drive.rb"
+
+      - name: Push to the tap
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: scripts/publish-cask.sh "${RUNNER_TEMP}/drive.rb"
