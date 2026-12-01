@@ -388,8 +388,8 @@ public sealed class FakeMount(MountId id, string name)
         }
     }
 
-    public MountInfo Info() =>
-        new(Id, Name, Root.Id, MountRole.Owner, Changes.Count == 0 ? 0 : Changes[^1].Seq, DateTimeOffset.UtcNow);
+    public MountInfo Info(MountRole role = MountRole.Owner) =>
+        new(Id, Name, Root.Id, role, Changes.Count == 0 ? 0 : Changes[^1].Seq, DateTimeOffset.UtcNow);
 
     public FakeNode EnsureFolder(FakeNode parent, string name, DeviceId actor)
     {
@@ -429,6 +429,17 @@ public sealed class FakeMount(MountId id, string name)
 /// <summary>One device's view of a <see cref="FakeDriveServer"/>.</summary>
 public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDriveApi
 {
+    /// <summary>The role this device has in every mount; a Reader cannot write or take leases.</summary>
+    public MountRole Role { get; set; } = MountRole.Owner;
+
+    private void RequireWriter()
+    {
+        if (Role == MountRole.Reader)
+        {
+            throw FakeDriveServer.Problem(ErrorCodes.InsufficientRole, "Your role in this mount does not allow this.");
+        }
+    }
+
     private static readonly TimeSpan LeaseLength = TimeSpan.FromMinutes(10);
 
     public DeviceId Device { get; } = device;
@@ -456,7 +467,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<MountInfo> GetMountAsync(MountId mountId, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(GetMountAsync), cancellationToken);
-        return server.WithMount(mountId, m => m.Info());
+        return server.WithMount(mountId, m => m.Info(Role));
     }
 
     public async Task<MountList> ListMountsAsync(CancellationToken cancellationToken)
@@ -468,6 +479,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<NodeInfo> CreateNodeAsync(MountId mountId, CreateNodeRequest request, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(CreateNodeAsync), cancellationToken);
+        RequireWriter();
         return server.WithMount(mountId, m =>
         {
             if (!m.Nodes.TryGetValue(request.ParentId, out var parent) || parent.Kind != NodeKind.Folder)
@@ -520,6 +532,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<NodeInfo> UpdateNodeAsync(NodeId nodeId, UpdateNodeRequest request, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(UpdateNodeAsync), cancellationToken);
+        RequireWriter();
         return server.WithNode(nodeId, (m, n) =>
         {
             var parent = request.ParentId ?? n.ParentId;
@@ -543,6 +556,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task DeleteNodeAsync(NodeId nodeId, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(DeleteNodeAsync), cancellationToken);
+        RequireWriter();
         try
         {
             server.WithNode(nodeId, (m, n) =>
@@ -624,6 +638,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<LeaseInfo> RequestLeaseAsync(NodeId nodeId, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(RequestLeaseAsync), cancellationToken);
+        RequireWriter();
         return server.WithNode(nodeId, (m, n) => GrantLease(m, n));
     }
 
@@ -660,6 +675,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<BatchLeaseResponse> RequestLeasesAsync(MountId mountId, BatchLeaseRequest request, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(RequestLeasesAsync), cancellationToken);
+        RequireWriter();
         if (request.NodeIds.Count > DriveLimits.LeaseBatchMax)
         {
             throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
@@ -713,6 +729,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<DeclareIntentResponse> DeclareIntentAsync(NodeId nodeId, DeclareIntentRequest request, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(DeclareIntentAsync), cancellationToken);
+        RequireWriter();
         return server.WithNode(nodeId, (m, n) =>
         {
             if (!m.Leases.TryGetValue(n.Id, out var lease) || lease.Device != Device)
@@ -778,6 +795,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<ChunkUploadResponse> UploadChunksAsync(UploadSessionId uploadSessionId, Stream pack, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(UploadChunksAsync), cancellationToken);
+        RequireWriter();
         using var buffered = new MemoryStream();
         await pack.CopyToAsync(buffered, cancellationToken);
         if (buffered.Length > DriveLimits.RequestMaxBytes)
@@ -835,6 +853,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<CommitUploadResponse> CommitUploadAsync(UploadSessionId uploadSessionId, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(CommitUploadAsync), cancellationToken);
+        RequireWriter();
         var committed = server.WithSession(uploadSessionId, (m, s) =>
         {
             var node = m.Nodes[s.NodeId];
