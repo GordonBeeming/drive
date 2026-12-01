@@ -1,0 +1,79 @@
+namespace Drive.Sync.State;
+
+/// <summary>
+/// The state database schema as an ordered list of forward migrations. A migration is only ever appended;
+/// the database version is the number of migrations applied. Opening a database written by a newer build fails
+/// instead of guessing.
+/// </summary>
+internal static class Schema
+{
+    public static IReadOnlyList<string> Migrations { get; } =
+    [
+        // 1: initial schema.
+        """
+        CREATE TABLE meta (
+            key   TEXT NOT NULL PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE attachments (
+            mount_id     TEXT NOT NULL PRIMARY KEY,
+            mount_name   TEXT NOT NULL,
+            local_path   TEXT NOT NULL,
+            root_node_id TEXT NOT NULL,
+            cursor       INTEGER NOT NULL DEFAULT 0,
+            bootstrapped INTEGER NOT NULL DEFAULT 0,
+            rules_json   TEXT NOT NULL,
+            epoch        INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE nodes (
+            mount_id       TEXT NOT NULL,
+            node_id        TEXT NOT NULL,
+            parent_id      TEXT NULL,
+            name           TEXT NOT NULL,
+            kind           INTEGER NOT NULL,
+            version_id     TEXT NULL,
+            version_number INTEGER NOT NULL DEFAULT 0,
+            hash           TEXT NULL,
+            size           INTEGER NOT NULL DEFAULT 0,
+            state          INTEGER NOT NULL,
+            remote_created INTEGER NOT NULL DEFAULT 1,
+            last_access    INTEGER NOT NULL DEFAULT 0,
+            epoch          INTEGER NOT NULL DEFAULT 0,
+            aux            TEXT NULL,
+            PRIMARY KEY (mount_id, node_id)
+        ) WITHOUT ROWID;
+
+        CREATE UNIQUE INDEX ix_nodes_parent_name ON nodes (mount_id, parent_id, name);
+        CREATE INDEX ix_nodes_state ON nodes (mount_id, state);
+
+        CREATE TABLE node_chunks (
+            mount_id TEXT NOT NULL,
+            node_id  TEXT NOT NULL,
+            ordinal  INTEGER NOT NULL,
+            hash     TEXT NOT NULL,
+            size     INTEGER NOT NULL,
+            PRIMARY KEY (mount_id, node_id, ordinal)
+        ) WITHOUT ROWID;
+
+        CREATE TABLE transfers (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            mount_id    TEXT NOT NULL,
+            kind        INTEGER NOT NULL,
+            node_id     TEXT NOT NULL,
+            state       INTEGER NOT NULL,
+            priority    INTEGER NOT NULL DEFAULT 0,
+            attempts    INTEGER NOT NULL DEFAULT 0,
+            not_before  INTEGER NOT NULL DEFAULT 0,
+            payload     TEXT NULL,
+            error       TEXT NULL,
+            generation  INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE UNIQUE INDEX ux_transfers_node_kind ON transfers (mount_id, node_id, kind) WHERE kind IN (0, 1, 2);
+        CREATE INDEX ix_transfers_due ON transfers (state, not_before, priority);
+        CREATE INDEX ix_transfers_node ON transfers (mount_id, node_id);
+        """,
+    ];
+}

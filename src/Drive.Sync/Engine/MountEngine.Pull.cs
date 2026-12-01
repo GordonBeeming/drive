@@ -1,0 +1,515 @@
+using Drive.Contracts;
+using Drive.Contracts.Errors;
+using Drive.Contracts.Nodes;
+using Drive.Contracts.Sync;
+using Drive.Sync.Control;
+using Drive.Sync.State;
+using Microsoft.Extensions.Logging;
+
+namespace Drive.Sync.Engine;
+
+internal sealed partial class MountEngine
+{
+    // ---- download ----
+
+    private async Task DownloadAsync(PrefetchedLease? prefetched, TransferRow transfer, CancellationToken ct)
+    {
+        var node = Store.GetNode(MountId, transfer.NodeId);
+        if (node is not { Kind: NodeKind.File, State: NodeState.Placeholder })
+        {
+            return;
+        }
+
+        var path = PathOf(node);
+        if (_rules.IsIgnored(path))
+        {
+            return;
+        }
+
+        var lease = await AcquireLeaseAsync(node.NodeId, path, prefetched, ct).ConfigureAwait(false);
+        await HydrateAsync(node, path, lease, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Downloads the lease's version into a temp file, verifying every chunk and the whole file, then hands it to the
+    /// adapter. Chunks the file's previous local content already has are copied from disk instead of fetched.
+    /// </summary>
+    private async Task HydrateAsync(NodeRow node, string path, LeaseInfo lease, CancellationToken ct)
+    {
+        var wasPlaceholder = node.State == NodeState.Placeholder;
+        var version = lease.Version;
+        _revokedWhileBusy.TryRemove(node.NodeId, out _);
+        if (wasPlaceholder)
+        {
+            Store.SetState(MountId, node.NodeId, NodeState.Hydrating);
+        }
+
+        Directory.CreateDirectory(_ctx.TempDirectory);
+        var temp = Path.Combine(_ctx.TempDirectory, $"{Guid.NewGuid():N}.part");
+        try
+        {
+            VersionChunkList? list = null;
+            if (version is not null)
+            {
+                list = await Api.GetVersionChunksAsync(version.Id, ct).ConfigureAwait(false);
+            }
+
+            if (list is null)
+            {
+                await using var empty = File.Create(temp);
+            }
+            else
+            {
+                PreviousContentChunkSource? previous = null;
+                try
+                {
+                    var known = wasPlaceholder ? [] : Store.GetChunks(MountId, node.NodeId);
+                    if (known.Count > 0)
+                    {
+                        var stream = await _adapter.OpenReadAsync(path, ct).ConfigureAwait(false);
+                        if (stream.CanSeek)
+                        {
+                            previous = new PreviousContentChunkSource(stream, known);
+                        }
+                        else
+                        {
+                            await stream.DisposeAsync().ConfigureAwait(false);
+                        }
+                    }
+
+                    await _downloader.DownloadAsync(MountId, list, temp, previous, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    previous?.Dispose();
+                }
+            }
+
+            await WithTreeLockAsync(async () =>
+            {
+                var fresh = Store.GetNode(MountId, node.NodeId);
+                if (fresh is null)
+                {
+                    return;
+                }
+
+                var currentPath = PathOf(fresh);
+                if (_revokedWhileBusy.TryRemove(node.NodeId, out _))
+                {
+                    // Another device took the file while it downloaded; what arrived is already stale.
+                    if (wasPlaceholder)
+                    {
+                        Store.SetState(MountId, node.NodeId, NodeState.Placeholder);
+                    }
+
+                    return;
+                }
+
+                var local = await _adapter.GetStateAsync(currentPath, ct).ConfigureAwait(false);
+                if (local.Exists && local.IsMaterialized && local.IsDirty)
+                {
+                    // Someone wrote to the file while it downloaded. Their edit is the only copy of it: keep it,
+                    // and let the next look at the path upload it.
+                    if (wasPlaceholder)
+                    {
+                        Store.SetState(MountId, node.NodeId, NodeState.Placeholder);
+                    }
+
+                    QueuePath(currentPath, TimeSpan.Zero);
+                    return;
+                }
+
+                await using (var content = File.OpenRead(temp))
+                {
+                    await _adapter.HydrateAsync(currentPath, content, version?.Number ?? 0, ct).ConfigureAwait(false);
+                }
+
+                Store.InTransaction(() =>
+                {
+                    Store.SetContent(
+                        MountId, node.NodeId, NodeState.Hot, version?.Id, version?.Number ?? 0,
+                        version?.Hash ?? default, version?.Size ?? 0, _ctx.NowMs);
+                    Store.ReplaceChunks(MountId, node.NodeId, list?.Chunks ?? []);
+                });
+            }, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (wasPlaceholder && Store.GetNode(MountId, node.NodeId) is { State: NodeState.Hydrating })
+            {
+                Store.SetState(MountId, node.NodeId, NodeState.Placeholder);
+            }
+
+            throw;
+        }
+        finally
+        {
+            DeleteQuietly(temp);
+        }
+    }
+
+    private void DeleteQuietly(string file)
+    {
+        try
+        {
+            File.Delete(file);
+        }
+        catch (IOException ex)
+        {
+            _log.LogWarning(ex, "Could not delete the temporary file {File}.", file);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            _log.LogWarning(ex, "Could not delete the temporary file {File}.", file);
+        }
+    }
+
+    // ---- pull ----
+
+    /// <summary>
+    /// Pulls a path. For a file that is cold and <paramref name="wait"/> is set, the file itself is hydrated before
+    /// this returns (and fails with <see cref="Platform.PendingUploadException"/> while another device is uploading
+    /// it); the rest of its project, up to the nearest root marker, is queued for download behind it.
+    /// </summary>
+    public async Task<PullResult> PullAsync(string path, bool wait, CancellationToken ct)
+    {
+        var node = FindByPath(path) ?? throw new SyncRequestException(ControlErrors.PathNotFound, $"'{path}' is not in this mount.");
+        if (_rules.IsIgnored(path))
+        {
+            throw new SyncRequestException(ControlErrors.BadRequest, $"'{path}' is ignored by this mount's rules.");
+        }
+
+        Store.Touch(MountId, node.NodeId, _ctx.NowMs);
+        var hydrated = false;
+        string scope;
+
+        if (node.Kind == NodeKind.File)
+        {
+            if (node.State == NodeState.Placeholder)
+            {
+                if (wait)
+                {
+                    await HydrateNowAsync(node, path, ct).ConfigureAwait(false);
+                    hydrated = true;
+                }
+                else
+                {
+                    Store.Enqueue(MountId, TransferKind.Download, node.NodeId, 10, _ctx.NowMs);
+                    _workSignal.Set();
+                }
+            }
+            else if (node.State == NodeState.Hot)
+            {
+                hydrated = true;
+                if (wait)
+                {
+                    await RefreshIfStaleAsync(node, path, ct).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                hydrated = node.State is NodeState.Dirty or NodeState.Uploading;
+            }
+
+            scope = FindProjectRoot(path);
+        }
+        else
+        {
+            scope = path;
+        }
+
+        var (queued, already) = QueueSubtree(scope, node.NodeId);
+        return new PullResult(path, hydrated, queued, already);
+    }
+
+    private async Task HydrateNowAsync(NodeRow node, string path, CancellationToken ct)
+    {
+        await _slots.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var lease = await AcquireLeaseAsync(node.NodeId, path, null, ct).ConfigureAwait(false);
+            await HydrateAsync(node, path, lease, ct).ConfigureAwait(false);
+            // A queued download for the same file has nothing left to do.
+            Store.DeleteQueuedTransfers(MountId, node.NodeId, TransferKind.Download);
+        }
+        finally
+        {
+            _slots.Release();
+        }
+    }
+
+    /// <summary>A hot file's feed can lag; asking for the lease shows whether the server has a newer version.</summary>
+    private async Task RefreshIfStaleAsync(NodeRow node, string path, CancellationToken ct)
+    {
+        var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+        if (local.IsDirty)
+        {
+            return;
+        }
+
+        await _slots.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var lease = await AcquireLeaseAsync(node.NodeId, path, null, ct).ConfigureAwait(false);
+            if (lease.Version is { } version && version.Number > node.VersionNumber)
+            {
+                await HydrateAsync(node, path, lease, ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (Failure.IsOffline(ex))
+        {
+            // The file is already here and usable; staleness is only checked when the server can be asked.
+            _log.LogInformation(ex, "Could not check whether {Path} is up to date; using the local copy.", path);
+        }
+        finally
+        {
+            _slots.Release();
+        }
+    }
+
+    /// <summary>The folder that holds a root marker, searching from the file's folder up; the file's own folder if none does.</summary>
+    private string FindProjectRoot(string filePath)
+    {
+        var fallback = RelPath.Parent(filePath);
+        var folder = fallback;
+        while (true)
+        {
+            if (FindByPath(folder) is { Kind: NodeKind.Folder } row
+                && Store.ListChildren(MountId, row.NodeId).Any(c => _rules.IsRootMarker(c.Name)))
+            {
+                return folder;
+            }
+
+            if (folder.Length == 0)
+            {
+                return fallback;
+            }
+
+            folder = RelPath.Parent(folder);
+        }
+    }
+
+    private (int Queued, int AlreadyLocal) QueueSubtree(string rootPath, NodeId exclude)
+    {
+        var root = FindByPath(rootPath);
+        if (root is null)
+        {
+            return (0, 0);
+        }
+
+        var queued = 0;
+        var already = 0;
+        var folders = new Stack<(NodeRow Row, string Path)>();
+        folders.Push((root, rootPath));
+        while (folders.TryPop(out var folder))
+        {
+            var children = Store.ListChildren(MountId, folder.Row.NodeId);
+            Store.InTransaction(() =>
+            {
+                foreach (var child in children)
+                {
+                    var childPath = RelPath.Combine(folder.Path, child.Name);
+                    if (_rules.IsIgnored(childPath))
+                    {
+                        continue;
+                    }
+
+                    if (child.Kind == NodeKind.Folder)
+                    {
+                        folders.Push((child, childPath));
+                    }
+                    else if (child.NodeId == exclude)
+                    {
+                        continue;
+                    }
+                    else if (child.State == NodeState.Placeholder)
+                    {
+                        Store.Enqueue(MountId, TransferKind.Download, child.NodeId, 0, _ctx.NowMs);
+                        queued++;
+                    }
+                    else
+                    {
+                        already++;
+                    }
+                }
+            });
+        }
+
+        _workSignal.Set();
+        return (queued, already);
+    }
+
+    // ---- evict ----
+
+    /// <summary>Returns clean files at or under <paramref name="path"/> to placeholders.</summary>
+    public async Task<EvictResult> EvictAsync(string path, CancellationToken ct)
+    {
+        var node = FindByPath(path) ?? throw new SyncRequestException(ControlErrors.PathNotFound, $"'{path}' is not in this mount.");
+        var evicted = 0;
+        var skipped = 0;
+        foreach (var file in Store.GetSubtree(MountId, node.NodeId).Where(r => r.Kind == NodeKind.File))
+        {
+            switch (file.State)
+            {
+                case NodeState.Placeholder:
+                    break;
+                case NodeState.Hot:
+                    if (await EvictNodeAsync(file.NodeId, ct).ConfigureAwait(false))
+                    {
+                        evicted++;
+                    }
+                    else
+                    {
+                        skipped++;
+                    }
+
+                    break;
+                default:
+                    skipped++;
+                    break;
+            }
+        }
+
+        if (node.Kind == NodeKind.File && evicted == 0 && skipped > 0)
+        {
+            throw new SyncRequestException(ControlErrors.Dirty, $"'{path}' has changes that are not uploaded yet.");
+        }
+
+        return new EvictResult(evicted, skipped);
+    }
+
+    /// <summary>Evicts one clean, fully uploaded file and lets the server know the device no longer holds it.</summary>
+    private async Task<bool> EvictNodeAsync(NodeId nodeId, CancellationToken ct, long? staleBeforeMs = null)
+    {
+        var done = await WithTreeLockAsync(async () =>
+        {
+            var row = Store.GetNode(MountId, nodeId);
+            if (row is not { State: NodeState.Hot, Kind: NodeKind.File } || Store.ListTransfersForNode(MountId, nodeId).Count > 0)
+            {
+                return false;
+            }
+
+            // The cold pass listed this file a moment ago; if it was used or just uploaded since, it is not cold.
+            if (staleBeforeMs is { } cutoff && row.LastAccessMs >= cutoff)
+            {
+                return false;
+            }
+
+            var path = PathOf(row);
+            var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+            if (local.IsDirty)
+            {
+                return false;
+            }
+
+            if (local.Exists && local.IsMaterialized)
+            {
+                await _adapter.EvictAsync(SpecFor(path, row), ct).ConfigureAwait(false);
+            }
+
+            Store.InTransaction(() =>
+            {
+                Store.SetState(MountId, nodeId, NodeState.Placeholder);
+                Store.ReplaceChunks(MountId, nodeId, []);
+            });
+            return true;
+        }, ct).ConfigureAwait(false);
+
+        if (done)
+        {
+            try
+            {
+                await Api.ReleaseLeaseAsync(nodeId, ct).ConfigureAwait(false);
+            }
+            catch (DriveApiException ex)
+            {
+                _log.LogWarning(ex, "Could not release the lease on {Node} after evicting it; it will expire.", nodeId);
+            }
+            catch (HttpRequestException ex)
+            {
+                _log.LogWarning(ex, "Could not release the lease on {Node} after evicting it; it will expire.", nodeId);
+            }
+        }
+
+        return done;
+    }
+
+    /// <summary>Evicts clean, committed files not accessed within the cold-after age.</summary>
+    public async Task<int> ColdSweepAsync(CancellationToken ct)
+    {
+        var cutoff = _ctx.NowMs - (long)_rules.ColdAfter.TotalMilliseconds;
+        var evicted = 0;
+        foreach (var row in Store.ListHotFilesOlderThan(MountId, cutoff, 1000))
+        {
+            if (Store.GetPath(MountId, row.NodeId) is { } path && _rules.IsIgnored(path))
+            {
+                continue;
+            }
+
+            if (await EvictNodeAsync(row.NodeId, ct, cutoff).ConfigureAwait(false))
+            {
+                evicted++;
+            }
+        }
+
+        if (evicted > 0)
+        {
+            _log.LogInformation("Evicted {Count} files not used for {Days} days.", evicted, _rules.ColdAfter.TotalDays);
+        }
+
+        return evicted;
+    }
+
+    private async Task MaintenanceLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(_ctx.Options.ColdSweepInterval, _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
+                await ColdSweepAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "The cold-file pass failed; it will run again at the next interval.");
+            }
+        }
+    }
+
+    // ---- status ----
+
+    public MountStatus GetStatus()
+    {
+        var counts = Store.CountByState(MountId);
+        var states = Enum.GetValues<NodeState>()
+            .ToDictionary(s => s.ToString().ToLowerInvariant(), s => counts.GetValueOrDefault(s));
+        var failed = Store.ListTransfers(MountId, TransferState.Failed, 100)
+            .Select(t => new FailedItem(
+                Store.GetPath(MountId, t.NodeId) ?? $"(node {t.NodeId})", t.Kind.ToString().ToLowerInvariant(), t.Error ?? "unknown", t.Attempts))
+            .ToList();
+        var depth = Store.CountTransfers(MountId, TransferState.Queued) + Store.CountTransfers(MountId, TransferState.Running);
+        var cursor = Store.GetAttachment(MountId)?.Cursor ?? 0;
+        return new MountStatus(MountId, MountName, LocalPath, _state, _error, cursor, depth, states, failed);
+    }
+
+    public PathStatus GetPathStatus(string path)
+    {
+        var node = FindByPath(path) ?? throw new SyncRequestException(ControlErrors.PathNotFound, $"'{path}' is not in this mount.");
+        var transfers = Store.ListTransfersForNode(MountId, node.NodeId);
+        var failure = transfers.FirstOrDefault(t => t.State == TransferState.Failed)?.Error;
+        return new PathStatus(
+            MountName, path, node.Kind.ToString().ToLowerInvariant(), node.State.ToString().ToLowerInvariant(),
+            node.VersionNumber, node.Size, transfers.Count(t => t.State != TransferState.Failed), failure);
+    }
+
+    public int RetryFailed()
+    {
+        var count = Store.RequeueFailed(MountId, _ctx.NowMs);
+        _workSignal.Set();
+        return count;
+    }
+}
