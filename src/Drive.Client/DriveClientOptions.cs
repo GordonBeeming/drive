@@ -32,6 +32,12 @@ public sealed class DriveClientOptions
     /// <summary>No retry waits longer than this, even when the server asks for more.</summary>
     public TimeSpan RetryMaxDelay { get; set; } = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// How long to wait for another process (the CLI or the service) to finish refreshing the shared session
+    /// before giving up. A refresh is one request, so this only needs to outlast <see cref="RequestTimeout"/>.
+    /// </summary>
+    public TimeSpan RefreshLockTimeout { get; set; } = TimeSpan.FromSeconds(40);
+
     /// <summary>An access token this close to expiry is refreshed before use rather than after a 401.</summary>
     public TimeSpan RefreshSkew { get; set; } = TimeSpan.FromSeconds(30);
 

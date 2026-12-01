@@ -28,6 +28,19 @@ internal interface IDaemonClient : IAsyncDisposable
 /// <summary>Connects to the daemon's socket and turns "nobody is listening" into a message that says what to do.</summary>
 internal static class DaemonConnection
 {
+    private static bool SocketFileExists(string stateDirectory)
+    {
+        try
+        {
+            return File.Exists(DaemonControlClient.SocketPathFor(stateDirectory));
+        }
+        catch (ControlSocketPathException)
+        {
+            // No usable path means no socket to find; the caller reports the path problem itself.
+            return false;
+        }
+    }
+
     public static async Task<IDaemonClient> ConnectAsync(string stateDirectory, CancellationToken cancellationToken)
     {
         try
@@ -42,16 +55,25 @@ internal static class DaemonConnection
         }
         catch (ControlException ex) when (ex.Code == ControlErrors.Unreachable)
         {
-            throw new DaemonNotRunningException(stateDirectory, ex);
+            // A socket file with nobody accepting is a service mid-start or mid-restart (or one that died
+            // without cleaning up); no socket file at all is a service that is simply not running.
+            throw new DaemonNotRunningException(stateDirectory, SocketFileExists(stateDirectory), ex);
         }
     }
 }
 
-/// <summary>Nothing is listening on the control socket. The commands that need the daemon exit 1 with this message.</summary>
-internal sealed class DaemonNotRunningException(string stateDirectory, Exception inner)
-    : Exception("The sync service is not running. Start it with 'drive service start' (or 'drive service run' in a terminal), then try again.", inner)
+/// <summary>Nothing is accepting connections on the control socket. The commands that need the daemon exit 1 with this message.</summary>
+internal sealed class DaemonNotRunningException(string stateDirectory, bool socketPresent, Exception inner)
+    : Exception(
+        socketPresent
+            ? "The sync service is starting or restarting: its control socket exists but is not accepting connections yet. Try again in a moment, or check 'drive service status'."
+            : "The sync service is not running. Start it with 'drive service start' (or 'drive service run' in a terminal), then try again.",
+        inner)
 {
     public string StateDirectory { get; } = stateDirectory;
+
+    /// <summary>True when the socket file exists, so the service is probably coming up and a short retry may succeed.</summary>
+    public bool SocketPresent { get; } = socketPresent;
 }
 
 internal sealed class SocketDaemonClient(DaemonControlClient inner) : IDaemonClient

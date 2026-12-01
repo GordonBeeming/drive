@@ -47,6 +47,7 @@ public sealed class ControlConnectionTests
             Environment = context.Environment,
             CreateApi = context.CreateApi,
             ConnectDaemon = DaemonConnection.ConnectAsync,
+            ConnectRetryWindow = TimeSpan.FromMilliseconds(300),
             CreateServiceInstaller = context.CreateServiceInstaller,
             MachineName = context.MachineName,
             PlatformName = context.PlatformName,
@@ -56,6 +57,65 @@ public sealed class ControlConnectionTests
 
         Assert.Equal(ExitCodes.Failure, code);
         Assert.Contains("The sync service is not running. Start it with 'drive service start'", cli.Console.StdErr);
+    }
+
+    [Fact]
+    public async Task A_socket_file_with_nobody_accepting_is_reported_as_starting_or_restarting()
+    {
+        var root = Path.Combine("/tmp", "dn-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(root);
+        try
+        {
+            // A plain file where the socket belongs refuses connections the way a service between restarts does.
+            await File.WriteAllTextAsync(Path.Combine(root, "control.sock"), string.Empty);
+
+            var ex = await Assert.ThrowsAsync<DaemonNotRunningException>(() => DaemonConnection.ConnectAsync(root, CancellationToken.None));
+
+            Assert.True(ex.SocketPresent);
+            Assert.Contains("starting or restarting", ex.Message);
+            Assert.DoesNotContain("not running", ex.Message);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Status_retries_briefly_while_the_service_is_coming_up_and_then_succeeds()
+    {
+        using var cli = new CliHarness();
+        cli.DaemonDown = new DaemonNotRunningException("/x", true, new IOException());
+        cli.FailuresBeforeDaemonUp = 2;
+
+        Assert.Equal(0, await cli.RunAsync("status"));
+
+        Assert.Equal(3, cli.ConnectAttempts);
+        Assert.Contains("Service:  running", cli.Console.StdOut);
+    }
+
+    [Fact]
+    public async Task Status_gives_up_after_the_window_with_the_starting_message()
+    {
+        using var cli = new CliHarness();
+        cli.DaemonDown = new DaemonNotRunningException("/x", true, new IOException());
+
+        Assert.Equal(ExitCodes.Failure, await cli.RunAsync("status"));
+
+        Assert.True(cli.ConnectAttempts > 1);
+        Assert.Contains("starting or restarting", cli.Console.StdErr);
+    }
+
+    [Fact]
+    public async Task Status_does_not_retry_when_there_is_no_socket_at_all()
+    {
+        using var cli = new CliHarness();
+        cli.DaemonDown = new DaemonNotRunningException("/x", false, new IOException());
+
+        Assert.Equal(ExitCodes.Failure, await cli.RunAsync("status"));
+
+        Assert.Equal(1, cli.ConnectAttempts);
+        Assert.Contains("not running", cli.Console.StdErr);
     }
 
     [Fact]
