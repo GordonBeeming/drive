@@ -8,11 +8,8 @@ param workspaceId string
 param peSubnetId string
 param keyVaultDnsZoneId string
 
-@description('Identities that read every secret (the API and the ops job).')
-param secretsUserPrincipalIds array
-
-@description('Identity that reads only the tunnel token.')
-param cloudflaredPrincipalId string
+@description('Who may read which secrets: [{ principalId, secretNames }]. Each grant is limited to those names.')
+param secretReaders array
 
 // Each secret is written only when its value is given. A routine deployment passes none and leaves
 // the stored versions alone; the apps reference the secrets by name, so they do not care who wrote them.
@@ -81,26 +78,18 @@ resource adminPassword 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!emp
   properties: { value: bootstrapAdminPassword }
 }
 
-// Scoped to one secret so a compromised tunnel container can read nothing else in the vault. The
-// secret must exist to carry the assignment, so it is created on the deployment that writes the token
-// and kept by later ones.
-resource cloudflaredReadsToken 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(cloudflareTunnelToken)) {
-  name: guid(tunnelToken.id, cloudflaredPrincipalId, keyVaultSecretsUserRoleId)
-  scope: tunnelToken
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
-    principalId: cloudflaredPrincipalId
-    principalType: 'ServicePrincipal'
-  }
-}
-
-resource secretsUsers 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in secretsUserPrincipalIds: {
-  name: guid(vault.id, principalId, keyVaultSecretsUserRoleId)
+// Key Vault Secrets User on the vault, narrowed by an ABAC condition to named secrets, so a
+// compromised container can read only what it needs. A condition does not need the secret to exist, so
+// a deployment that writes no secrets still keeps every grant.
+resource secretGrants 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for reader in secretReaders: {
+  name: guid(vault.id, reader.principalId, keyVaultSecretsUserRoleId)
   scope: vault
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
-    principalId: principalId
+    principalId: reader.principalId
     principalType: 'ServicePrincipal'
+    conditionVersion: '2.0'
+    condition: '((!(ActionMatches{\'Microsoft.KeyVault/vaults/secrets/getSecret/action\'})) OR (@Resource[Microsoft.KeyVault/vaults/secrets:name] StringIn {${join(map(reader.secretNames, n => '\'${n}\''), ', ')}}))'
   }
 }]
 

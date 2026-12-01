@@ -209,11 +209,12 @@ module keyVault 'modules/key-vault.bicep' = {
     workspaceId: monitoring.outputs.workspaceId
     peSubnetId: network.outputs.peKvSubnetId
     keyVaultDnsZoneId: privateDns.outputs.keyVaultZoneId
-    secretsUserPrincipalIds: [
-      identities.outputs.api.principalId
-      identities.outputs.ops.principalId
+    // Each identity reads only the secrets its workload references.
+    secretReaders: [
+      { principalId: identities.outputs.api.principalId, secretNames: ['jwt-signing-key-current', 'jwt-signing-key-previous'] }
+      { principalId: identities.outputs.ops.principalId, secretNames: ['bootstrap-admin-email', 'bootstrap-admin-password'] }
+      { principalId: identities.outputs.cloudflared.principalId, secretNames: ['cloudflare-tunnel-token'] }
     ]
-    cloudflaredPrincipalId: identities.outputs.cloudflared.principalId
     cloudflareTunnelToken: cloudflareTunnelToken
     jwtSigningKeyCurrent: jwtSigningKeyCurrent
     jwtSigningKeyPrevious: jwtSigningKeyPrevious
