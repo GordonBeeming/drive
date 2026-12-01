@@ -5,6 +5,10 @@
 args=(
   --location "${AZURE_LOCATION}"
   --template-file infra/main.bicep
-  --parameters "@${BICEP_PARAMETERS_FILE}" "@${RUNNER_TEMP}/secret-params.json"
+  --parameters "@${BICEP_PARAMETERS_FILE}"
   --parameters "imageOwner=${IMAGE_OWNER}" "apiImageTag=${KEEP_API_TAG}" "migratorImageTag=${KEEP_MIGRATOR_TAG}"
 )
+# Written by the "Write secret parameters" step, and only when set_secrets was ticked.
+if [[ -f "${RUNNER_TEMP}/secret-params.json" ]]; then
+  args+=(--parameters "@${RUNNER_TEMP}/secret-params.json")
+fi

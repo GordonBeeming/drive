@@ -19,7 +19,7 @@ If a job fails part way, fix the cause and re-run the failed jobs. Release creat
 
 ## Deploy
 
-Run the Deploy workflow, pick the environment and give a released version. The job:
+Run the Deploy workflow, pick the environment and give a released version. Leave `set_secrets` off for a routine deploy: no secret parameters are sent and Key Vault is untouched. Tick it to write or rotate the Key Vault secrets: the five secrets above that have a value are passed to Bicep (each becomes the parameter named in camelCase, for example `JWT_SIGNING_KEY_CURRENT` to `jwtSigningKeyCurrent`), the others are left alone, and the run fails if none is set. The what-if summary lists only the change type and resource id of each resource, never parameter values. The job:
 
 1. Checks the version's two images exist on ghcr.io.
 2. Logs in to Azure with OIDC. The federated credential's subject is `repo:<owner>/drive:environment:<environment>`.
@@ -53,7 +53,7 @@ One environment per deploy target (`dev`, `uat`, `prod`; the name you pick is wh
 | Name | Kind | What it is |
 | --- | --- | --- |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | secret | The app registration and subscription the federated credential belongs to |
-| `CLOUDFLARE_TUNNEL_TOKEN`, `JWT_SIGNING_KEY_CURRENT`, `JWT_SIGNING_KEY_PREVIOUS`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | secret | The secure Bicep parameters. Every deployment writes them to Key Vault as a new version, so they must always hold the real values |
+| `CLOUDFLARE_TUNNEL_TOKEN`, `JWT_SIGNING_KEY_CURRENT`, `JWT_SIGNING_KEY_PREVIOUS`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | secret | Optional. Only read when a deploy is started with `set_secrets` ticked; see below |
 | `AZURE_LOCATION` | variable | Region for the subscription-scope deployment |
 | `API_PUBLIC_HOSTNAME` | variable | Cloudflare route hostname for the smoke check, no scheme (created by hand, not by Bicep) |
 | `BICEP_PARAMETERS_FILE` | variable | Repo path to a JSON parameters file with the non-secret parameters: `environmentName`, `sqlAdminObjectId`, `sqlAdminLogin`, `cloudflaredImageDigest` |

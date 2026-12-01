@@ -7,6 +7,11 @@ on:
         description: GitHub environment to deploy to (its name is part of the OIDC subject)
         required: true
         type: environment
+      set_secrets:
+        description: Also write the Key Vault secret parameters from this environment's secrets (leave off for a routine deploy)
+        required: false
+        default: false
+        type: boolean
       version:
         description: Released version to deploy, like 1.2.3 (images must already be on ghcr.io)
         required: true
@@ -40,6 +45,7 @@ jobs:
       BICEP_PARAMETERS_FILE: ${{ vars.BICEP_PARAMETERS_FILE }}
       INPUT_VERSION: ${{ inputs.version }}
       INPUT_ENVIRONMENT: ${{ inputs.environment }}
+      INPUT_SET_SECRETS: ${{ inputs.set_secrets }}
     steps:
       - name: Validate inputs and configuration
         run: |
@@ -123,9 +129,10 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "Bicep keeps api tag ${api_tag} and migrator tag ${migrator_tag}."
 
-      # Secure parameters go in a private file, not on the command line, and every deployment writes them
-      # to Key Vault as a new version, so they must always be the real values from environment secrets.
+      # Secure parameters are only sent when asked for: each one set writes a new Key Vault secret
+      # version. They go in a private file, never on the command line, and only the ones that have a value.
       - name: Write secret parameters
+        if: inputs.set_secrets
         env:
           CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
           JWT_SIGNING_KEY_CURRENT: ${{ secrets.JWT_SIGNING_KEY_CURRENT }}
@@ -134,10 +141,6 @@ jobs:
           BOOTSTRAP_ADMIN_PASSWORD: ${{ secrets.BOOTSTRAP_ADMIN_PASSWORD }}
         run: |
           set -euo pipefail
-          for name in CLOUDFLARE_TUNNEL_TOKEN JWT_SIGNING_KEY_CURRENT JWT_SIGNING_KEY_PREVIOUS BOOTSTRAP_ADMIN_EMAIL BOOTSTRAP_ADMIN_PASSWORD; do
-            [[ -n "${!name}" ]] || { echo "secret ${name} is not set for ${INPUT_ENVIRONMENT}" >&2; exit 1; }
-          done
-          [[ -f "${BICEP_PARAMETERS_FILE}" ]] || { echo "${BICEP_PARAMETERS_FILE} does not exist" >&2; exit 1; }
           umask 077
           jq -n \
             --arg tunnel "${CLOUDFLARE_TUNNEL_TOKEN}" \
@@ -147,12 +150,19 @@ jobs:
             --arg password "${BOOTSTRAP_ADMIN_PASSWORD}" \
             '{"$schema":"https://schema.management.azure.com/schemas/2015-01-01/deploymentParameters.json#",
               contentVersion:"1.0.0.0",
-              parameters:{
+              parameters:({
                 cloudflareTunnelToken:{value:$tunnel},
                 jwtSigningKeyCurrent:{value:$current},
                 jwtSigningKeyPrevious:{value:$previous},
                 bootstrapAdminEmail:{value:$email},
-                bootstrapAdminPassword:{value:$password}}}' > "${RUNNER_TEMP}/secret-params.json"
+                bootstrapAdminPassword:{value:$password}}
+                | with_entries(select(.value.value != "")))}' > "${RUNNER_TEMP}/secret-params.json"
+          count="$(jq '.parameters | length' "${RUNNER_TEMP}/secret-params.json")"
+          if [[ "${count}" -eq 0 ]]; then
+            echo "set_secrets was ticked but no secret is set for ${INPUT_ENVIRONMENT}" >&2
+            exit 1
+          fi
+          echo "Passing ${count} secret parameter(s) to Bicep."
 
       - name: What-if
         run: |

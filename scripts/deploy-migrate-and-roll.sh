@@ -46,11 +46,11 @@ print_job_logs() {
   fi
 
   local console_query system_query attempt rows
-  # Diagnostic settings write to the dedicated ContainerAppConsoleLogs and ContainerAppSystemLogs tables.
-  # Column names are not confirmed against a real run, so column_ifexists keeps a wrong guess from
-  # turning into a query error that hides the log lines.
-  console_query="ContainerAppConsoleLogs | where column_ifexists('ContainerJobName','') == '${MIGRATE_JOB_NAME}' or column_ifexists('ContainerGroupName','') startswith '${execution}' | order by TimeGenerated asc | project TimeGenerated, Log=column_ifexists('Log','')"
-  system_query="ContainerAppSystemLogs | where column_ifexists('JobName','') == '${MIGRATE_JOB_NAME}' or column_ifexists('ExecutionName','') == '${execution}' | order by TimeGenerated asc | project TimeGenerated, Reason=column_ifexists('Reason',''), Log=column_ifexists('Log','')"
+  # The environment sends logs through a diagnostic setting, so the tables are ContainerAppConsoleLogs
+  # and ContainerAppSystemLogs. Job pods are named after their execution, so ContainerGroupName (console)
+  # and ReplicaName (system) start with it. System events that name no replica are kept for the job.
+  console_query="ContainerAppConsoleLogs | where JobName == '${MIGRATE_JOB_NAME}' and ContainerGroupName startswith '${execution}' | order by TimeGenerated asc | project TimeGenerated, Log"
+  system_query="ContainerAppSystemLogs | where JobName == '${MIGRATE_JOB_NAME}' and (ReplicaName startswith '${execution}' or isempty(ReplicaName)) | order by TimeGenerated desc | take 50 | order by TimeGenerated asc | project TimeGenerated, Reason, Log"
 
   # Ingestion into Log Analytics trails the container by a minute or more, so an empty result is retried.
   for ((attempt = 1; attempt <= LOG_QUERY_ATTEMPTS; attempt++)); do
