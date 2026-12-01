@@ -81,6 +81,12 @@ public static class ControlErrors
     /// <summary>Another device is uploading the file.</summary>
     public const string PendingUpload = "pending_upload";
 
+    /// <summary>No daemon answered on the control socket.</summary>
+    public const string Unreachable = "daemon_unreachable";
+
+    /// <summary>The control socket path cannot be made to fit, or its folder is not private.</summary>
+    public const string SocketPathInvalid = "socket_path_invalid";
+
     /// <summary>The daemon failed in a way it cannot describe further.</summary>
     public const string Internal = "internal_error";
 }
@@ -143,15 +149,25 @@ public sealed record EvictResult(int Evicted, int SkippedDirty);
 public sealed record AttachResult(MountId MountId, string Name, string LocalPath);
 
 /// <summary>A control request failed; <see cref="Code"/> says why.</summary>
-public sealed class ControlException : Exception
+public class ControlException : Exception
 {
     /// <summary>Creates the exception.</summary>
-    public ControlException(string code, string message)
-        : base(message)
+    public ControlException(string code, string message, Exception? inner = null)
+        : base(message, inner)
     {
         Code = code;
     }
 
     /// <summary>The error code, see <see cref="ControlErrors"/> and <c>ErrorCodes</c>.</summary>
     public string Code { get; }
+}
+
+/// <summary>The control socket path cannot be used; the message says why and what to change.</summary>
+public sealed class ControlSocketPathException : ControlException
+{
+    /// <summary>Creates the exception.</summary>
+    public ControlSocketPathException(string message, Exception? inner = null)
+        : base(ControlErrors.SocketPathInvalid, message, inner)
+    {
+    }
 }

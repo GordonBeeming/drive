@@ -1,0 +1,47 @@
+using Drive.Contracts;
+
+namespace Drive.Api.Infrastructure;
+
+public static class NodeNames
+{
+    /// <summary>Throws <c>invalid_request</c> or <c>limit_exceeded</c> unless the name is usable as one path segment.</summary>
+    public static string Validate(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw ApiException.Invalid("A name is required.");
+        }
+
+        if (name.Length > DriveLimits.NodeNameMaxLength)
+        {
+            throw ApiException.TooMany("The name is too long.", DriveLimits.NodeNameMaxLength);
+        }
+
+        if (name is "." or ".." || name.Any(c => c == '/' || char.IsControl(c)))
+        {
+            throw ApiException.Invalid("The name is not allowed.");
+        }
+
+        return name;
+    }
+
+    public static string ValidateMountName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw ApiException.Invalid("A name is required.");
+        }
+
+        if (name.Length > DriveLimits.MountNameMaxLength)
+        {
+            throw ApiException.TooMany("The name is too long.", DriveLimits.MountNameMaxLength);
+        }
+
+        if (name.Any(char.IsControl))
+        {
+            throw ApiException.Invalid("The name is not allowed.");
+        }
+
+        return name.Trim();
+    }
+}

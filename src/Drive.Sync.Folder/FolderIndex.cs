@@ -32,9 +32,75 @@ internal sealed class FolderIndex : IDisposable
         Execute("PRAGMA synchronous = NORMAL");
         Execute(
             """
-            CREATE TABLE IF NOT EXISTS placeholders (path TEXT NOT NULL PRIMARY KEY, size INTEGER NOT NULL, version INTEGER NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS placeholders (path TEXT NOT NULL PRIMARY KEY, size INTEGER NOT NULL, version INTEGER NOT NULL, stamp INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS clean (path TEXT NOT NULL PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL) WITHOUT ROWID;
             """);
+        AddStampColumnIfMissing();
+        Execute(
+            """
+            CREATE INDEX IF NOT EXISTS ix_placeholders_stamp ON placeholders (stamp);
+            CREATE INDEX IF NOT EXISTS ix_clean_identity ON clean (size, mtime);
+            """);
+    }
+
+    private void AddStampColumnIfMissing()
+    {
+        using var cmd = Command("SELECT COUNT(*) FROM pragma_table_info('placeholders') WHERE name = 'stamp'");
+        if (Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 0)
+        {
+            Execute("ALTER TABLE placeholders ADD COLUMN stamp INTEGER NOT NULL DEFAULT 0");
+        }
+    }
+
+    /// <summary>The identity stamp a placeholder file carries as its modification time, or 0 when it has none.</summary>
+    public long GetPlaceholderStamp(string path)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT stamp FROM placeholders WHERE path = @p", ("p", path));
+            return cmd.ExecuteScalar() is long stamp ? stamp : 0;
+        }
+    }
+
+    /// <summary>The path of the placeholder carrying <paramref name="stamp"/>, if any.</summary>
+    public string? FindPlaceholderByStamp(long stamp)
+    {
+        if (stamp <= 0)
+        {
+            return null;
+        }
+
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT path FROM placeholders WHERE stamp = @s LIMIT 1", ("s", stamp));
+            return cmd.ExecuteScalar() as string;
+        }
+    }
+
+    /// <summary>Paths whose last recorded clean content had this size and modification time.</summary>
+    public IReadOnlyList<string> FindCleanPaths(long size, long mtimeTicks)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT path FROM clean WHERE size = @s AND mtime = @m LIMIT 5", ("s", size), ("m", mtimeTicks));
+            using var reader = cmd.ExecuteReader();
+            var paths = new List<string>();
+            while (reader.Read())
+            {
+                paths.Add(reader.GetString(0));
+            }
+
+            return paths;
+        }
+    }
+
+    public void RemovePath(string path)
+    {
+        lock (_gate)
+        {
+            Execute("DELETE FROM placeholders WHERE path = @p", ("p", path));
+            Execute("DELETE FROM clean WHERE path = @p", ("p", path));
+        }
     }
 
     public (long Size, long Version)? GetPlaceholder(string path)
@@ -47,13 +113,13 @@ internal sealed class FolderIndex : IDisposable
         }
     }
 
-    public void SetPlaceholder(string path, long size, long version)
+    public void SetPlaceholder(string path, long size, long version, long stamp)
     {
         lock (_gate)
         {
             Execute(
-                "INSERT INTO placeholders (path, size, version) VALUES (@p, @s, @v) ON CONFLICT(path) DO UPDATE SET size = @s, version = @v",
-                ("p", path), ("s", size), ("v", version));
+                "INSERT INTO placeholders (path, size, version, stamp) VALUES (@p, @s, @v, @st) ON CONFLICT(path) DO UPDATE SET size = @s, version = @v, stamp = @st",
+                ("p", path), ("s", size), ("v", version), ("st", stamp));
         }
     }
 
@@ -104,7 +170,10 @@ internal sealed class FolderIndex : IDisposable
         }
     }
 
-    /// <summary>Re-keys a path and everything under it after a move.</summary>
+    /// <summary>
+    /// Re-keys a path and everything under it after a move. A row already at the destination is replaced, so a move
+    /// that was already recorded (by the adapter's own move, then again by the watcher's report of it) is not an error.
+    /// </summary>
     public void MoveTree(string from, string to)
     {
         lock (_gate)
@@ -113,7 +182,7 @@ internal sealed class FolderIndex : IDisposable
             {
                 Execute(
                     $"""
-                    UPDATE {table} SET path = @to || substr(path, @len + 1)
+                    UPDATE OR REPLACE {table} SET path = @to || substr(path, @len + 1)
                     WHERE path = @from OR path LIKE @like ESCAPE '\'
                     """,
                     ("to", to), ("len", (long)from.Length), ("from", from), ("like", EscapeLike(from) + "/%"));

@@ -431,7 +431,7 @@ internal sealed partial class MountEngine
             return true;
         }, ct).ConfigureAwait(false);
 
-        if (done)
+        if (done && !IsReader)
         {
             try
             {

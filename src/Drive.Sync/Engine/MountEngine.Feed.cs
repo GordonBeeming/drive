@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Drive.Contracts;
 using Drive.Contracts.Errors;
+using Drive.Contracts.Mounts;
 using Drive.Contracts.Nodes;
 using Drive.Contracts.Sync;
 using Drive.Sync.Platform;
@@ -38,7 +39,7 @@ internal sealed partial class MountEngine
     {
         try
         {
-            var head = (await Api.GetMountAsync(MountId, ct).ConfigureAwait(false)).HeadSeq;
+            var head = await ReadMountAsync(ct).ConfigureAwait(false);
             while (Cursor < head)
             {
                 var page = await Api.GetChangesAsync(MountId, Cursor, DriveLimits.PageSize, ct).ConfigureAwait(false);
@@ -61,7 +62,7 @@ internal sealed partial class MountEngine
     /// </summary>
     private async Task ReListAsync(bool first, CancellationToken ct)
     {
-        var head = (await Api.GetMountAsync(MountId, ct).ConfigureAwait(false)).HeadSeq;
+        var head = await ReadMountAsync(ct).ConfigureAwait(false);
         var epoch = Store.NextEpoch(MountId);
         EnsureRootRow(epoch);
 
@@ -100,6 +101,14 @@ internal sealed partial class MountEngine
         }
 
         Store.SetBootstrapped(MountId, head);
+    }
+
+    /// <summary>Reads the mount for its head and for the caller's role, which decides whether this device may write.</summary>
+    private async Task<long> ReadMountAsync(CancellationToken ct)
+    {
+        var mount = await Api.GetMountAsync(MountId, ct).ConfigureAwait(false);
+        _role = mount.Role;
+        return mount.HeadSeq;
     }
 
     private void EnsureRootRow(long epoch)
@@ -228,6 +237,7 @@ internal sealed partial class MountEngine
 
             case ChangeKind.MembershipChanged:
                 _log.LogInformation("Membership of mount {Mount} changed.", MountName);
+                await ReadMountAsync(ct).ConfigureAwait(false);
                 break;
 
             default:
@@ -441,6 +451,14 @@ internal sealed partial class MountEngine
         }
 
         var dirty = row.State == NodeState.Dirty || local.IsDirty;
+        if (dirty && IsReader)
+        {
+            // A reader's local edit can never be uploaded, so it is not turned into a conflict copy that would fail
+            // the same way; the file is left as the user has it and the refused upload stays in the failed list.
+            _log.LogInformation("A newer version of {Path} exists but this device cannot write; keeping the local edit.", path);
+            return;
+        }
+
         if (dirty)
         {
             // Hash the bytes: an adapter can call a file dirty after a touch that changed nothing.

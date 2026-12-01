@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Threading.Channels;
 using Drive.Contracts.Nodes;
 using Drive.Sync.Platform;
@@ -50,11 +51,6 @@ public sealed class FolderAdapter : IPlatformAdapter
 {
     private const string TempPrefix = ".drive-tmp-";
 
-    // A rename can arrive as a delete and a create (the platform's watcher coalesces events, and a scan only sees
-    // the before and after). A delete waits this long for a create of a file with the same size and modification
-    // time, which a rename keeps and a copy does not, and is reported as a move when one shows up.
-    private static readonly TimeSpan RenamePairWindow = TimeSpan.FromMilliseconds(400);
-
     private readonly string _root;
     private readonly FolderIndex _index;
     private readonly FolderAdapterOptions _options;
@@ -63,7 +59,15 @@ public sealed class FolderAdapter : IPlatformAdapter
     private readonly Channel<LocalEvent> _events = Channel.CreateUnbounded<LocalEvent>(
         new UnboundedChannelOptions { SingleReader = true });
     private readonly CancellationTokenSource _cts = new();
-    private readonly Dictionary<string, Entry> _pendingDeletes = new(StringComparer.Ordinal);
+
+    // Moves the adapter has seen (by watcher or by identity) and carried its own records across. The engine may ask
+    // about either path after that, and must still be told it was a move, not a delete and a new file. Bounded; an
+    // entry only counts while the old path is still empty and the new one still there.
+    private const int RecentMoveLimit = 4096;
+    private readonly object _movesLock = new();
+    private readonly Dictionary<string, string> _movedTo = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _movedFrom = new(StringComparer.Ordinal);
+    private readonly Queue<string> _moveOrder = new();
 
     private Dictionary<string, Entry> _snapshot = new(StringComparer.Ordinal);
     private ILocalEventSink? _sink;
@@ -108,10 +112,10 @@ public sealed class FolderAdapter : IPlatformAdapter
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size,
                 InternalBufferSize = 64 * 1024,
             };
-            watcher.Created += (_, e) => OnWatcher(LocalEventKind.Created, e.FullPath);
-            watcher.Changed += (_, e) => OnWatcher(LocalEventKind.Modified, e.FullPath);
-            watcher.Deleted += (_, e) => OnWatcher(LocalEventKind.Deleted, e.FullPath);
-            watcher.Renamed += (_, e) => OnRenamed(e.OldFullPath, e.FullPath);
+            watcher.Created += (_, e) => Guard(() => OnWatcher(LocalEventKind.Created, e.FullPath), e.FullPath);
+            watcher.Changed += (_, e) => Guard(() => OnWatcher(LocalEventKind.Modified, e.FullPath), e.FullPath);
+            watcher.Deleted += (_, e) => Guard(() => OnWatcher(LocalEventKind.Deleted, e.FullPath), e.FullPath);
+            watcher.Renamed += (_, e) => Guard(() => OnRenamed(e.OldFullPath, e.FullPath), e.FullPath);
             watcher.Error += (_, e) =>
             {
                 _log.LogWarning(e.GetException(), "The file watcher dropped events; scanning the folder.");
@@ -172,42 +176,29 @@ public sealed class FolderAdapter : IPlatformAdapter
             lock (_snapshotLock)
             {
                 previous = _snapshot;
-                _snapshot = current;
-            }
-
-            var created = current.Where(kv => !previous.ContainsKey(kv.Key)).ToList();
-            var deleted = previous.Where(kv => !current.ContainsKey(kv.Key)).ToList();
-            var movedFrom = new HashSet<string>(StringComparer.Ordinal);
-            var movedTo = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var (path, entry) in created.Where(kv => IsPairable(kv.Value)))
-            {
-                var candidates = deleted.Where(d => IsPairable(d.Value) && SameFile(d.Value, entry) && !movedFrom.Contains(d.Key)).ToList();
-                if (candidates.Count == 1)
-                {
-                    movedFrom.Add(candidates[0].Key);
-                    movedTo.Add(path);
-                    _index.MoveTree(candidates[0].Key, path);
-                    _events.Writer.TryWrite(new LocalEvent(LocalEventKind.Renamed, path, candidates[0].Key));
-                }
-            }
-
-            foreach (var (path, _) in created.Where(kv => !movedTo.Contains(kv.Key)))
-            {
-                Post(LocalEventKind.Created, path);
+                // The live snapshot is a copy: the scan reads `current` and `previous` with no lock while watcher
+                // callbacks and engine calls keep updating the live one.
+                _snapshot = new Dictionary<string, Entry>(current, StringComparer.Ordinal);
             }
 
             foreach (var (path, entry) in current)
             {
-                if (previous.TryGetValue(path, out var before)
-                    && !entry.IsFolder && (before.Size != entry.Size || before.MTimeTicks != entry.MTimeTicks))
+                if (!previous.TryGetValue(path, out var before))
+                {
+                    Post(LocalEventKind.Created, path);
+                }
+                else if (!entry.IsFolder && (before.Size != entry.Size || before.MTimeTicks != entry.MTimeTicks))
                 {
                     Post(LocalEventKind.Modified, path);
                 }
             }
 
-            foreach (var (path, _) in deleted.Where(kv => !movedFrom.Contains(kv.Key)))
+            foreach (var path in previous.Keys)
             {
-                Post(LocalEventKind.Deleted, path);
+                if (!current.ContainsKey(path))
+                {
+                    Post(LocalEventKind.Deleted, path);
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -216,6 +207,22 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
 
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Watcher callbacks run on thread-pool threads, where an exception ends the process. A failure to note one event
+    /// is logged and the periodic scan finds the change instead.
+    /// </summary>
+    private void Guard(Action handler, string fullPath)
+    {
+        try
+        {
+            handler();
+        }
+        catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException)
+        {
+            _log.LogError(ex, "Could not handle a file system event for {Path}; the next scan will pick the change up.", fullPath);
+        }
     }
 
     private void OnWatcher(LocalEventKind kind, string fullPath)
@@ -230,108 +237,10 @@ public sealed class FolderAdapter : IPlatformAdapter
             return;
         }
 
-        if (kind == LocalEventKind.Deleted && TryHoldDelete(rel))
-        {
-            return;
-        }
-
-        if (kind == LocalEventKind.Created && TryPairCreate(rel, fullPath))
-        {
-            return;
-        }
-
         Post(kind, rel);
     }
 
-    private static bool IsPairable(Entry entry) => !entry.IsFolder && entry.Size > 0;
-
-    private static bool SameFile(Entry a, Entry b) => a.Size == b.Size && a.MTimeTicks == b.MTimeTicks;
-
-    /// <summary>Holds back the report of a deleted file in case it turns out to be half of a rename.</summary>
-    private bool TryHoldDelete(string rel)
-    {
-        Entry entry;
-        lock (_snapshotLock)
-        {
-            if (!_snapshot.TryGetValue(rel, out entry) || !IsPairable(entry))
-            {
-                return false;
-            }
-        }
-
-        lock (_pendingDeletes)
-        {
-            _pendingDeletes[rel] = entry;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(RenamePairWindow, _cts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-
-            bool unpaired;
-            lock (_pendingDeletes)
-            {
-                unpaired = _pendingDeletes.Remove(rel);
-            }
-
-            if (unpaired)
-            {
-                Post(LocalEventKind.Deleted, rel);
-            }
-        });
-        return true;
-    }
-
-    private bool TryPairCreate(string rel, string fullPath)
-    {
-        var info = new FileInfo(fullPath);
-        if (!info.Exists || info.Length == 0)
-        {
-            return false;
-        }
-
-        var created = new Entry(false, info.Length, info.LastWriteTimeUtc.Ticks);
-        string? from = null;
-        lock (_pendingDeletes)
-        {
-            foreach (var (path, entry) in _pendingDeletes)
-            {
-                if (SameFile(entry, created))
-                {
-                    from = path;
-                    break;
-                }
-            }
-
-            if (from is not null)
-            {
-                _pendingDeletes.Remove(from);
-            }
-        }
-
-        if (from is null)
-        {
-            return false;
-        }
-
-        _index.MoveTree(from, rel);
-        lock (_snapshotLock)
-        {
-            RenameInSnapshot(from, rel);
-        }
-
-        _events.Writer.TryWrite(new LocalEvent(LocalEventKind.Renamed, rel, from));
-        return true;
-    }
-
-    private void OnRenamed(string oldFullPath, string newFullPath)
+    internal void OnRenamed(string oldFullPath, string newFullPath)
     {
         var haveOld = TryRelative(oldFullPath, out var oldRel);
         var haveNew = TryRelative(newFullPath, out var newRel);
@@ -346,10 +255,12 @@ public sealed class FolderAdapter : IPlatformAdapter
             return;
         }
 
-        _index.MoveTree(oldRel, newRel);
-        lock (_snapshotLock)
+        // Watcher events arrive after the fact, and a rename the adapter made itself can be reported after it has
+        // put a placeholder back at the old name. Moving the old name's bookkeeping then would carry that new
+        // placeholder's mark onto the moved file, so the marks only follow a rename that still stands.
+        if (!File.Exists(oldFullPath) && !Directory.Exists(oldFullPath))
         {
-            RenameInSnapshot(oldRel, newRel);
+            RecordMove(oldRel, newRel);
         }
 
         _events.Writer.TryWrite(new LocalEvent(LocalEventKind.Renamed, newRel, oldRel));
@@ -405,7 +316,9 @@ public sealed class FolderAdapter : IPlatformAdapter
             using var create = new FileStream(full, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
         }
 
-        _index.SetPlaceholder(spec.Path, spec.Size, spec.Version);
+        var current = new FileInfo(full).LastWriteTimeUtc.Ticks;
+        var stamp = _index.GetPlaceholderStamp(spec.Path) is var known && known > 0 && known == current ? known : StampPlaceholder(full);
+        _index.SetPlaceholder(spec.Path, spec.Size, spec.Version, stamp);
         _index.RemoveClean(spec.Path);
         Remember(spec.Path);
         return Task.CompletedTask;
@@ -568,17 +481,36 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
 
         var info = new FileInfo(full);
-        if (!info.Exists || info.LinkTarget is not null)
+        if (info.LinkTarget is not null)
         {
             return LocalState.Missing;
         }
 
+        if (!info.Exists)
+        {
+            return StateOfMissing(path);
+        }
+
         var modified = new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
-        if (_index.GetPlaceholder(path) is { } placeholder)
+        var ticks = info.LastWriteTimeUtc.Ticks;
+        var movedFrom = RecentMoveFrom(path);
+        var placeholder = _index.GetPlaceholder(path);
+
+        // A placeholder that was renamed carries its stamp with it, so a zero-byte file whose stamp belongs to a
+        // placeholder that is no longer where it was is that placeholder, moved. Nothing here depends on timing.
+        if (placeholder is null && info.Length == 0
+            && _index.FindPlaceholderByStamp(ticks) is { } from && from != path && !PathExists(from))
+        {
+            RecordMove(from, path);
+            movedFrom = from;
+            placeholder = _index.GetPlaceholder(path);
+        }
+
+        if (placeholder is { } cold)
         {
             if (info.Length == 0)
             {
-                return new LocalState(true, NodeKind.File, false, false, placeholder.Size, modified);
+                return new LocalState(true, NodeKind.File, false, false, cold.Size, modified, movedFrom);
             }
 
             // Someone wrote into the placeholder: it is a real file now, with edits nothing has uploaded.
@@ -586,8 +518,170 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
 
         var clean = _index.GetClean(path);
-        var dirty = clean is null || clean.Value.Size != info.Length || clean.Value.MTimeTicks != info.LastWriteTimeUtc.Ticks;
-        return new LocalState(true, NodeKind.File, true, dirty, info.Length, modified);
+        if (clean is null && info.Length > 0)
+        {
+            // Likewise a hydrated file keeps its size and modification time through a rename.
+            var moved = _index.FindCleanPaths(info.Length, ticks).Where(p => p != path && !PathExists(p)).ToList();
+            if (moved.Count == 1)
+            {
+                RecordMove(moved[0], path);
+                movedFrom = moved[0];
+                clean = _index.GetClean(path);
+            }
+        }
+
+        var dirty = clean is null || clean.Value.Size != info.Length || clean.Value.MTimeTicks != ticks;
+        return new LocalState(true, NodeKind.File, true, dirty, info.Length, modified, movedFrom);
+    }
+
+    /// <summary>
+    /// A path with nothing at it. If the index remembers a file there, look for it elsewhere by the identity it
+    /// carries: a placeholder's stamp, or a hydrated file's size and modification time. A file found is a move; no
+    /// file found means the user deleted it, and the index forgets it.
+    /// </summary>
+    private LocalState StateOfMissing(string path)
+    {
+        if (RecentMoveTo(path) is { } already)
+        {
+            return LocalState.Missing with { MovedTo = already };
+        }
+
+        if (_index.GetPlaceholder(path) is not null)
+        {
+            var stamp = _index.GetPlaceholderStamp(path);
+            var found = stamp > 0 ? FindFile(info => info.Length == 0 && info.LastWriteTimeUtc.Ticks == stamp) : null;
+            if (found is not null)
+            {
+                RecordMove(path, found);
+                return LocalState.Missing with { MovedTo = found };
+            }
+
+            _index.RemovePath(path);
+            return LocalState.Missing;
+        }
+
+        if (_index.GetClean(path) is { } clean)
+        {
+            var found = FindFile(info => info.Length == clean.Size && info.LastWriteTimeUtc.Ticks == clean.MTimeTicks);
+            if (found is not null)
+            {
+                RecordMove(path, found);
+                return LocalState.Missing with { MovedTo = found };
+            }
+
+            _index.RemovePath(path);
+        }
+
+        return LocalState.Missing;
+    }
+
+    private bool PathExists(string path)
+    {
+        var full = Resolve(path);
+        return File.Exists(full) || Directory.Exists(full);
+    }
+
+    private void RecordMove(string from, string to)
+    {
+        _index.MoveTree(from, to);
+        lock (_snapshotLock)
+        {
+            RenameInSnapshot(from, to);
+        }
+
+        lock (_movesLock)
+        {
+            _movedTo[from] = to;
+            _movedFrom[to] = from;
+            _moveOrder.Enqueue(from);
+            while (_moveOrder.Count > RecentMoveLimit)
+            {
+                var oldest = _moveOrder.Dequeue();
+                if (_movedTo.Remove(oldest, out var target))
+                {
+                    _movedFrom.Remove(target);
+                }
+            }
+        }
+    }
+
+    private string? RecentMoveFrom(string path)
+    {
+        lock (_movesLock)
+        {
+            return _movedFrom.TryGetValue(path, out var from) && !PathExists(from) ? from : null;
+        }
+    }
+
+    private string? RecentMoveTo(string path)
+    {
+        lock (_movesLock)
+        {
+            return _movedTo.TryGetValue(path, out var to) && PathExists(to) ? to : null;
+        }
+    }
+
+    /// <summary>The first file with no index entry of its own that satisfies <paramref name="match"/>.</summary>
+    private string? FindFile(Func<FileInfo, bool> match)
+    {
+        var pending = new Stack<string>();
+        pending.Push(string.Empty);
+        while (pending.TryPop(out var folder))
+        {
+            IEnumerable<FileSystemInfo> children;
+            try
+            {
+                children = new DirectoryInfo(Resolve(folder)).EnumerateFileSystemInfos().ToList();
+            }
+            catch (DirectoryNotFoundException)
+            {
+                continue;
+            }
+
+            foreach (var child in children)
+            {
+                var rel = folder.Length == 0 ? child.Name : folder + "/" + child.Name;
+                if (IsStaging(child.Name) || child.LinkTarget is not null || _sink?.IsIgnored(rel) == true)
+                {
+                    continue;
+                }
+
+                if (child is DirectoryInfo)
+                {
+                    pending.Push(rel);
+                }
+                else if (child is FileInfo file && match(file)
+                    && _index.GetPlaceholder(rel) is null && _index.GetClean(rel) is null)
+                {
+                    return rel;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Gives a new placeholder file a modification time nothing else has, recorded in the index. A rename keeps the
+    /// time, so it is what lets a moved placeholder be told from a new empty file.
+    /// </summary>
+    private long StampPlaceholder(string full)
+    {
+        var origin = new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        long ticks = 0;
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            var seconds = RandomNumberGenerator.GetInt32(1, int.MaxValue);
+            var millis = RandomNumberGenerator.GetInt32(0, 1000);
+            File.SetLastWriteTimeUtc(full, origin.AddSeconds(seconds).AddMilliseconds(millis));
+            ticks = new FileInfo(full).LastWriteTimeUtc.Ticks;
+            if (_index.FindPlaceholderByStamp(ticks) is null)
+            {
+                break;
+            }
+        }
+
+        return ticks;
     }
 
     /// <inheritdoc />

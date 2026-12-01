@@ -1,5 +1,4 @@
 using System.Net.Sockets;
-using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 
@@ -33,12 +32,6 @@ internal sealed class DaemonControlServer : IAsyncDisposable
 
     public void Start()
     {
-        if (Encoding.UTF8.GetByteCount(_socketPath) > MaxSocketPathBytes)
-        {
-            throw new InvalidOperationException(
-                $"The control socket path '{_socketPath}' is longer than a Unix socket allows; use a shorter state directory.");
-        }
-
         // The single-instance lock is held by now, so a socket file left here is from a daemon that died.
         File.Delete(_socketPath);
 

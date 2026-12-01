@@ -138,7 +138,7 @@ public sealed class TwoDeviceTests : IAsyncLifetime
         Assert.Equal(edit, _server.ReadFile(_mount.Id, conflictName));
         Assert.Equal(original, _server.ReadFile(_mount.Id, "f.txt"));
         Assert.Equal(1, VersionOf("f.txt"));
-        await TestDevice.EventuallyAsync(() => StateOf(_b, "f.txt") == "placeholder", "the original to be a placeholder on b");
+        await _b.EventuallyStateAsync("f.txt", "placeholder");
         Assert.Equal(0, _b.LengthOf("f.txt"));
         await TestDevice.EventuallyAsync(() => _a.Exists(conflictName), "the conflict copy to reach a as a placeholder");
     }
@@ -171,7 +171,7 @@ public sealed class TwoDeviceTests : IAsyncLifetime
 
         var conflict = Directory.GetFiles(_b.Root, "clash (conflict b *).txt")[0];
         Assert.Equal(TestDevice.Random(777, seed: 1), File.ReadAllBytes(conflict));
-        await TestDevice.EventuallyAsync(() => StateOf(_b, "clash.txt") == "placeholder", "the server file to show as a placeholder");
+        await _b.EventuallyStateAsync("clash.txt", "placeholder");
         await TestDevice.EventuallyAsync(
             () => _server.AllPaths(_mount.Id).Any(p => p.StartsWith("clash (conflict b", StringComparison.Ordinal)), "the copy on the server");
     }

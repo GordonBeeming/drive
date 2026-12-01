@@ -18,6 +18,8 @@ internal static class MountCommands
         mount.Subcommands.Add(CreateShare(context));
         mount.Subcommands.Add(CreateMembers(context));
         mount.Subcommands.Add(CreateUnshare(context));
+        mount.Subcommands.Add(CreateAttach(context));
+        mount.Subcommands.Add(CreateDetach(context));
         return mount;
     }
 
@@ -69,6 +71,83 @@ internal static class MountCommands
         var unshare = new Command("unshare", "Remove a user's access to a mount. Owners only.") { mount, email };
         unshare.SetHandler(context, (parse, ct) => UnshareAsync(context, parse.GetRequiredValue(mount), parse.GetRequiredValue(email), ct));
         return unshare;
+    }
+
+    private static Command CreateAttach(CliContext context)
+    {
+        var mount = MountArgument();
+        var at = new Option<string>("--at") { Description = "Where the mount's files appear on this machine.", Required = true };
+        var adapter = new Option<string?>("--adapter")
+        {
+            Description = "folder keeps the files in an ordinary folder; fileprovider shows them in Finder (macOS). Defaults to fileprovider on macOS and folder elsewhere.",
+        };
+        adapter.AcceptOnlyFromAmong(StringComparer.OrdinalIgnoreCase, "folder", "fileprovider");
+        var attach = new Command("attach", "Start syncing a mount to this machine. The sync service must be running.") { mount, at, adapter };
+        attach.SetHandler(context, (parse, ct) => AttachAsync(context, parse.GetRequiredValue(mount), parse.GetRequiredValue(at), parse.GetValue(adapter), ct));
+        return attach;
+    }
+
+    private static Command CreateDetach(CliContext context)
+    {
+        var mount = MountArgument();
+        var detach = new Command("detach", "Stop syncing a mount here. Its files stay where they are.") { mount };
+        detach.SetHandler(context, (parse, ct) => DetachAsync(context, parse.GetRequiredValue(mount), ct));
+        return detach;
+    }
+
+    internal static async Task<int> AttachAsync(CliContext context, string mountRef, string atText, string? adapterText, CancellationToken cancellationToken)
+    {
+        var home = context.Environment("HOME") ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var at = DaemonPath.Parse(atText, Environment.CurrentDirectory, home);
+        if (at.Mount is not null)
+        {
+            throw new UsageException("--at takes a folder on this machine, not a mount path.");
+        }
+
+        var kind = adapterText is null
+            ? AdapterSelection.Decide(null, context.Environment(DriveEnvironment.SyncFolder), context.Paths.Platform)
+            : string.Equals(adapterText, "folder", StringComparison.OrdinalIgnoreCase) ? AdapterKind.Folder : AdapterKind.FileProvider;
+        if (kind == AdapterKind.FileProvider && !AdapterSelection.FileProviderAvailable)
+        {
+            throw new CommandFailedException($"{AdapterSelection.FileProviderUnavailable}. Attach with '--adapter folder' to keep the files in an ordinary folder.");
+        }
+
+        using var session = ApiSession.Open(context);
+        var mount = await MountResolver.ResolveAsync(session.Api, mountRef, cancellationToken).ConfigureAwait(false);
+
+        // The daemon reads the choice when it builds the mount's adapter, so it has to be on disk first.
+        var choices = new AdapterChoices(Path.Combine(context.Paths.StateDirectory, "adapters.json"));
+        var previous = choices.Get(mount.Id);
+        choices.Set(mount.Id, kind);
+        try
+        {
+            await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+            var result = await daemon.AttachAsync(mount.Id.ToString(), at.Path, null, cancellationToken).ConfigureAwait(false);
+            context.Console.Out.WriteLine($"Attached '{result.Name}' at {result.LocalPath}.");
+        }
+        catch
+        {
+            if (previous is { } restore)
+            {
+                choices.Set(mount.Id, restore);
+            }
+            else
+            {
+                choices.Remove(mount.Id);
+            }
+
+            throw;
+        }
+
+        return ExitCodes.Success;
+    }
+
+    internal static async Task<int> DetachAsync(CliContext context, string mountRef, CancellationToken cancellationToken)
+    {
+        await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+        await daemon.DetachAsync(mountRef, cancellationToken).ConfigureAwait(false);
+        context.Console.Out.WriteLine($"Detached '{mountRef}'. Its files are still where they were.");
+        return ExitCodes.Success;
     }
 
     private static Argument<string> MountArgument() => new("mount") { Description = "Mount name or id." };

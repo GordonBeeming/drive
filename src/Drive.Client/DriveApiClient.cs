@@ -33,6 +33,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
     private readonly TimeProvider _time;
     private readonly ILogger _logger;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
+    private int _sessionState = -1;
 
     public DriveApiClient(
         HttpClient http,
@@ -436,6 +437,11 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
 
             if (response.IsSuccessStatusCode)
             {
+                if (accessToken is not null)
+                {
+                    ReportSession(SessionState.Active, null);
+                }
+
                 return response;
             }
 
@@ -552,6 +558,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
                     return true;
                 }
 
+                ReportSession(SessionState.Expired, ex.Problem.Detail ?? ex.Problem.Title);
                 throw;
             }
         }
@@ -649,7 +656,19 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
         return new ApiProblem(ErrorCatalog.TypeUri(code), title, (int)status, detail, path, code);
     }
 
-    private static DriveApiException NotSignedIn() => new(ApiProblem.For(ErrorCodes.Unauthorized, "Not signed in. Run 'drive login'."));
+    private DriveApiException NotSignedIn()
+    {
+        ReportSession(SessionState.SignedOut, null);
+        return new DriveApiException(ApiProblem.For(ErrorCodes.Unauthorized, "Not signed in. Run 'drive login'."));
+    }
+
+    private void ReportSession(SessionState state, string? detail)
+    {
+        if (Interlocked.Exchange(ref _sessionState, (int)state) != (int)state)
+        {
+            _options.SessionObserver?.Invoke(state, detail);
+        }
+    }
 
     private static class Calls
     {

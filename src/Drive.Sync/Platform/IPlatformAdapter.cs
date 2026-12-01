@@ -43,13 +43,19 @@ public sealed record LocalEntry(string Path, NodeKind Kind, bool IsMaterialized)
 /// marked clean. A placeholder is never dirty.</param>
 /// <param name="Size">The content length for a materialised file, or the placeholder's logical size.</param>
 /// <param name="ModifiedAt">Last modification time, UTC.</param>
+/// <param name="MovedFrom">Set when this path holds a file the adapter recognises, by its own mark and not by timing, as
+/// the one that was at this earlier path: the file was moved or renamed here. The adapter has already carried its
+/// bookkeeping over, so the engine's job is to rename the node, never to treat this as a new file.</param>
+/// <param name="MovedTo">Set on a missing path when the file that was there has been found at this other path.</param>
 public sealed record LocalState(
     bool Exists,
     NodeKind Kind,
     bool IsMaterialized,
     bool IsDirty,
     long Size,
-    DateTimeOffset ModifiedAt)
+    DateTimeOffset ModifiedAt,
+    string? MovedFrom = null,
+    string? MovedTo = null)
 {
     /// <summary>The state of a path with nothing at it.</summary>
     public static LocalState Missing { get; } = new(false, NodeKind.File, false, false, 0, default);

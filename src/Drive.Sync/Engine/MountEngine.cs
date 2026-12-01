@@ -42,6 +42,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private RuleSet _ruleSet;
     private volatile string _state = "starting";
     private volatile string? _error;
+    private volatile MountRole _role = MountRole.Owner;
 
     public MountEngine(SyncContext ctx, AttachmentRow attachment, IPlatformAdapter adapter)
     {
@@ -72,6 +73,8 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     public string State => _state;
 
     public string? Error => _error;
+
+    private bool IsReader => _role == MountRole.Reader;
 
     private StateStore Store => _ctx.Store;
 

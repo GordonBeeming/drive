@@ -35,6 +35,13 @@ public sealed class DriveClientOptions
     /// <summary>An access token this close to expiry is refreshed before use rather than after a 401.</summary>
     public TimeSpan RefreshSkew { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// Told when the session's state changes: signed out (no stored tokens), expired (the server refused the
+    /// refresh token) or active again. The daemon uses it to say why nothing is syncing. It is called inline
+    /// on the failing call's thread, so it must not block or throw.
+    /// </summary>
+    public Action<SessionState, string?>? SessionObserver { get; set; }
+
     internal void Validate()
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ClientVersion);
@@ -45,4 +52,17 @@ public sealed class DriveClientOptions
         ArgumentOutOfRangeException.ThrowIfLessThan(RetryBaseDelay, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThan(RetryMaxDelay, TimeSpan.Zero);
     }
+}
+
+/// <summary>Whether the client currently holds a working session.</summary>
+public enum SessionState
+{
+    /// <summary>There are no stored tokens.</summary>
+    SignedOut = 0,
+
+    /// <summary>The server refused the stored refresh token; signing in again is the only way forward.</summary>
+    Expired = 1,
+
+    /// <summary>An authenticated call has succeeded.</summary>
+    Active = 2,
 }

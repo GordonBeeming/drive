@@ -53,7 +53,8 @@ public sealed class SyncDaemon : IAsyncDisposable
     }
 
     /// <summary>Where the control socket listens.</summary>
-    public string ControlSocketPath => DaemonControlClient.SocketPathFor(_options.StateDirectory);
+    public string ControlSocketPath =>
+        Control.ControlSocketPath.Resolve(_options.StateDirectory, _options.SocketFallbackRoot ?? Path.GetTempPath()).Path;
 
     /// <summary>This device's id, known once the daemon has started.</summary>
     public DeviceId? DeviceId => _ctx?.DeviceId;
@@ -83,6 +84,10 @@ public sealed class SyncDaemon : IAsyncDisposable
         _lockFile = AcquireLock(stateDirectory);
         try
         {
+            // A control socket the CLI cannot reach leaves the daemon unusable, so a socket path that cannot be made
+            // to fit stops the start here, before anything else is running, instead of syncing with no way in.
+            var socketPath = _options.EnableControlServer ? Control.ControlSocketPath.PrepareForServer(stateDirectory, _options.SocketFallbackRoot ?? Path.GetTempPath()) : null;
+
             _store = StateStore.Open(Path.Combine(stateDirectory, "state.db"));
             var deviceId = _options.DeviceId ?? (await _api.WhoAmIAsync(cancellationToken).ConfigureAwait(false)).DeviceId
                 ?? throw new InvalidOperationException("The API session has no device; sign in as a device first.");
@@ -96,10 +101,10 @@ public sealed class SyncDaemon : IAsyncDisposable
                 StartEngine(attachment);
             }
 
-            if (_options.EnableControlServer)
+            if (socketPath is not null)
             {
                 _control = new DaemonControlServer(
-                    DaemonControlClient.SocketPathFor(stateDirectory), HandleControlAsync, _loggerFactory.CreateLogger("Drive.Sync.Control"));
+                    socketPath, HandleControlAsync, _loggerFactory.CreateLogger("Drive.Sync.Control"));
                 _control.Start();
             }
 
