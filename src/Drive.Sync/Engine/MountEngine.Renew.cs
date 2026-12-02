@@ -11,8 +11,14 @@ internal sealed partial class MountEngine
 {
     private readonly Signal _renewSignal = new();
 
-    private void RememberLease(NodeId nodeId, DateTimeOffset? expiresAt) =>
+    private void RememberLease(NodeId nodeId, DateTimeOffset? expiresAt, long generation = 0)
+    {
         Store.SetLeaseUntil(MountId, nodeId, expiresAt?.ToUnixTimeMilliseconds() ?? 0);
+        if (generation > 0)
+        {
+            Store.SetLeaseGeneration(MountId, nodeId, generation);
+        }
+    }
 
     /// <summary>
     /// Keeps the leases of files that stay hot. A lease lapses after a day, and the server's sweep takes lapsed ones
@@ -69,7 +75,7 @@ internal sealed partial class MountEngine
                 var item = response.Items[i];
                 if (item.Lease is { } lease && (lease.Version is not { } newer || newer.Number <= row.VersionNumber))
                 {
-                    RememberLease(row.NodeId, lease.ExpiresAt);
+                    RememberLease(row.NodeId, lease.ExpiresAt, lease.Generation);
                     renewed++;
                     continue;
                 }

@@ -106,4 +106,32 @@ public sealed class LeaseRenewalTests
         Assert.Equal(151, device.Daemon.GetStatus(null, null).Mounts[0].FileStates["hot"]);
         Assert.InRange(server.BatchLeaseCalls - before, 1, 40);
     }
+
+    [Fact]
+    public async Task A_notice_for_an_older_grant_does_not_evict_a_file_whose_lease_was_granted_again()
+    {
+        var server = new FakeDriveServer();
+        var mount = server.CreateMount("generations");
+        await server.SeedFileAsync(mount.Id, "keep.txt", TestDevice.Random(900, seed: 1));
+        await using var device = await StartAsync(server);
+        await device.AttachAsync(mount);
+        await device.Daemon.PullAsync(null, device.PathOf("keep.txt"), true, CancellationToken.None);
+        await TestDevice.EventuallyAsync(() => device.StateOf("keep.txt") == "hot", "the file to be pulled");
+        var node = server.Find(mount.Id, "keep.txt") ?? throw new InvalidOperationException();
+        var other = server.CreateClient(DeviceId.New());
+
+        // Grant 2 goes to another device (this one is told and gives the copy up); grant 3 comes back to this one.
+        await other.RequestLeaseAsync(node.Id, CancellationToken.None);
+        await TestDevice.EventuallyAsync(() => device.StateOf("keep.txt") == "placeholder", "the copy to be given up");
+        await device.Daemon.PullAsync(null, device.PathOf("keep.txt"), true, CancellationToken.None);
+        await TestDevice.EventuallyAsync(() => device.StateOf("keep.txt") == "hot" && server.LeaseHolder(mount.Id, "keep.txt") == device.Id, "the file to be pulled again");
+
+        server.AnnounceRevocation(mount.Id, "keep.txt", device.Id, generation: 2);
+        await TestDevice.EventuallyAsync(() => device.Daemon.GetStatus(null, null).Mounts[0].Cursor >= server.HeadSeq(mount.Id), "the notice to be read");
+        Assert.Equal("hot", device.StateOf("keep.txt"));
+        Assert.Equal(900, device.LengthOf("keep.txt"));
+
+        server.AnnounceRevocation(mount.Id, "keep.txt", device.Id, generation: 3);
+        await TestDevice.EventuallyAsync(() => device.StateOf("keep.txt") == "placeholder", "the notice for the current grant to take effect");
+    }
 }

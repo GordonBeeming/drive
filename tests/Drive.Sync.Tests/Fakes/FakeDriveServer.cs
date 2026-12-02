@@ -126,7 +126,7 @@ public sealed class FakeDriveServer
             foreach (var (node, lease) in lapsed)
             {
                 m.Leases.Remove(node);
-                m.Append(ChangeKind.LeaseRevoked, DeviceId.From(Guid.Empty), node, null, null, null, null, lease.Device);
+                m.Append(ChangeKind.LeaseRevoked, DeviceId.From(Guid.Empty), node, null, null, null, null, lease.Device, m.LeaseGenerations.GetValueOrDefault(node));
             }
 
             return lapsed.Count;
@@ -189,6 +189,16 @@ public sealed class FakeDriveServer
         }
     }
 
+    /// <summary>Puts a revocation notice for a given lease generation on the feed without touching any lease, as a late or repeated notice looks.</summary>
+    public void AnnounceRevocation(MountId mount, string path, DeviceId target, long generation)
+    {
+        lock (_gate)
+        {
+            var info = Find(mount, path) ?? throw new InvalidOperationException("No such file.");
+            _mounts[mount].Append(ChangeKind.LeaseRevoked, DeviceId.From(Guid.NewGuid()), info.Id, null, null, null, null, target, generation);
+        }
+    }
+
     /// <summary>The server takes the lease from <paramref name="target"/> and says so on the feed, as the lease sweep does.</summary>
     public void ExpireLease(MountId mount, string path, DeviceId target)
     {
@@ -197,7 +207,7 @@ public sealed class FakeDriveServer
             var info = Find(mount, path) ?? throw new InvalidOperationException("No such file.");
             var m = _mounts[mount];
             m.Leases.Remove(info.Id);
-            m.Append(ChangeKind.LeaseRevoked, DeviceId.From(Guid.Empty), info.Id, null, null, null, null, target);
+            m.Append(ChangeKind.LeaseRevoked, DeviceId.From(Guid.Empty), info.Id, null, null, null, null, target, m.LeaseGenerations.GetValueOrDefault(info.Id));
         }
     }
 
@@ -565,10 +575,11 @@ public sealed class FakeMount(MountId id, string name)
     }
 
     public void Append(
-        ChangeKind kind, DeviceId origin, NodeId? node, NodeId? parent, string? name, NodeKind? nodeKind, VersionInfo? version, DeviceId? target)
+        ChangeKind kind, DeviceId origin, NodeId? node, NodeId? parent, string? name, NodeKind? nodeKind, VersionInfo? version, DeviceId? target,
+        long? leaseGeneration = null)
     {
         var seq = Changes.Count == 0 ? 1 : Changes[^1].Seq + 1;
-        Changes.Add(new Change(seq, kind, node, parent, name, nodeKind, version, origin, target, DateTimeOffset.UtcNow));
+        Changes.Add(new Change(seq, kind, node, parent, name, nodeKind, version, origin, target, DateTimeOffset.UtcNow, leaseGeneration));
         foreach (var waiter in _waiters.ToList())
         {
             waiter.TrySetResult();
@@ -855,7 +866,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
             }
 
             previous = held.Device;
-            m.Append(ChangeKind.LeaseRevoked, Device, n.Id, null, null, null, null, held.Device);
+            m.Append(ChangeKind.LeaseRevoked, Device, n.Id, null, null, null, null, held.Device, m.LeaseGenerations.GetValueOrDefault(n.Id));
             m.Leases.Remove(n.Id);
         }
 

@@ -487,6 +487,27 @@ internal sealed class StateStore : IDisposable
         }
     }
 
+    /// <summary>Remembers the generation of the lease just granted; it never goes down.</summary>
+    public void SetLeaseGeneration(MountId mountId, NodeId nodeId, long generation)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "UPDATE nodes SET lease_generation = MAX(lease_generation, @g) WHERE mount_id = @m AND node_id = @n",
+                ("g", generation), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    /// <summary>The generation of the lease last granted on the file, 0 when none is known.</summary>
+    public long GetLeaseGeneration(MountId mountId, NodeId nodeId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT lease_generation FROM nodes WHERE mount_id = @m AND node_id = @n", ("m", mountId), ("n", nodeId));
+            return cmd.ExecuteScalar() is { } v and not DBNull ? Convert.ToInt64(v, CultureInfo.InvariantCulture) : 0;
+        }
+    }
+
     /// <summary>Hot files whose lease lapses before <paramref name="beforeMs"/>, soonest first.</summary>
     public IReadOnlyList<NodeRow> ListHotFilesLeaseDueBefore(MountId mountId, long beforeMs, int limit)
     {

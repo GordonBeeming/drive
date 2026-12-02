@@ -96,6 +96,8 @@ internal sealed partial class MountEngine
         /// <summary>When the lease the declare took lapses.</summary>
         public DateTimeOffset? LeaseUntil { get; set; }
 
+        public long LeaseGeneration { get; set; }
+
         /// <summary>The journal says this edit's lease was taken from another device, so it goes to conflict recovery.</summary>
         public bool LeaseLost => Plan.LeaseLost;
     }
@@ -616,6 +618,7 @@ internal sealed partial class MountEngine
 
                 item.Plan = item.Plan with { Declared = true };
                 item.LeaseUntil = result.Lease?.ExpiresAt;
+                item.LeaseGeneration = result.Lease?.Generation ?? 0;
                 accepted.Add(item);
                 continue;
             }
@@ -913,7 +916,7 @@ internal sealed partial class MountEngine
                     if (result.Result is { } commit)
                     {
                         await FinishUploadAsync(item.Node.NodeId, commit.Version, item.Chunks, item.Snapshot, ct).ConfigureAwait(false);
-                        RememberLease(item.Node.NodeId, item.LeaseUntil);
+                        RememberLease(item.Node.NodeId, item.LeaseUntil, item.LeaseGeneration);
                         FinishDone(state, item.Transfer);
                     }
                     else if (result.ErrorCode == ErrorCodes.ChunksMissing && result.MissingChunks is { Count: > 0 } missing && round < ChunksMissingRounds)
