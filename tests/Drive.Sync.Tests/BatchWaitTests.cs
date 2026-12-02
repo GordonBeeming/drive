@@ -107,6 +107,9 @@ public sealed class BatchWaitTests : IAsyncLifetime
             () => _server.AllPaths(_mount.Id).Any(p => p.StartsWith("f3 (conflict a", StringComparison.Ordinal)),
             "the edit to be kept as a new file",
             context: () => _a.Dump(_server, _mount.Id));
+
+        // The copy's node exists before its content is committed.
+        await TestDevice.EventuallyAsync(() => Version(ConflictCopyOnServer()) == 1, "the copy's content to be committed");
         Assert.Equal(_edits["f3.txt"], _server.ReadFile(_mount.Id, ConflictCopyOnServer()));
         Assert.Equal(original, _server.ReadFile(_mount.Id, "f3.txt"));
         Assert.Equal(1, Version("f3.txt"));

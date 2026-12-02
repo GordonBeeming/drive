@@ -383,15 +383,23 @@ internal sealed partial class MountEngine
 
             try
             {
-                await Api.CreateNodeAsync(
-                    MountId,
-                    new CreateNodeRequest(current.NodeId, current.ParentId ?? RootId, current.Name, current.Kind),
-                    ct).ConfigureAwait(false);
+                await MountWriteAsync(
+                    async () => await Api.CreateNodeAsync(
+                        MountId,
+                        new CreateNodeRequest(current.NodeId, current.ParentId ?? RootId, current.Name, current.Kind),
+                        ct).ConfigureAwait(false),
+                    0, ct).ConfigureAwait(false);
                 Store.SetRemoteCreated(MountId, current.NodeId);
                 return Store.GetNode(MountId, current.NodeId);
             }
             catch (DriveApiException ex) when (ex.Code == ErrorCodes.NameConflict)
             {
+                if (TreeOpsPending(current, 0))
+                {
+                    // A delete or rename queued before this one may be about to free the name.
+                    throw new RescheduleException(_ctx.NowMs + 200);
+                }
+
                 // Someone else made a node with this name first. Ours moves aside under a conflict name.
                 await WithTreeLockAsync(() => RelocateRowAsConflictAsync(current, ct), ct).ConfigureAwait(false);
             }
