@@ -26,7 +26,7 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 
 builder.Services.AddSingleton(TimeProvider.System);
 
-builder.Services.AddDriveDatabase(retryOnFailure: true, commandTimeoutSeconds: 30);
+builder.Services.AddDriveDatabase(retryOnFailure: true, commandTimeoutSeconds: 60);
 
 builder.Services.AddDriveIdentity();
 builder.Services.AddSingleton<JwtKeys>();
@@ -76,7 +76,14 @@ builder.Services.AddDriveRateLimiting();
 
 var app = builder.Build();
 
-// A missing or short signing key should stop the process at start, not fail the first login.
+// A missing setting should stop the process at start with its name, not fail the first request that needs it.
+StartupChecks.Validate(app.Configuration, app.Environment);
+foreach (var key in StartupChecks.MissingRecommended(app.Configuration))
+{
+    app.Logger.LogWarning("The setting {Key} is not set. Behind a proxy, rate limits then share the proxy's address.", key);
+}
+
+// A short signing key is refused here too.
 _ = app.Services.GetRequiredService<JwtKeys>();
 
 app.UseMiddleware<ProblemMiddleware>();

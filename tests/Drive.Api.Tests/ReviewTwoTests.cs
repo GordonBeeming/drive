@@ -125,25 +125,31 @@ public sealed class ReviewTwoTests(ApiFactory factory) : IClassFixture<ApiFactor
     // ---- H5: refresh grace ----
 
     [Fact]
-    public async Task A_rotated_token_shown_again_inside_the_grace_gets_a_fresh_pair_and_later_reuse_revokes_the_family()
+    public async Task A_rotated_token_shown_again_inside_the_grace_gets_the_same_successor_and_later_reuse_revokes_the_family()
     {
         var user = await TestUser.CreateAsync(factory);
         var client = new ApiClient(factory.CreateClient());
         var first = user.Tokens.RefreshToken;
         var second = await client.PostAsync<TokenResponse>(Routes.Refresh, new RefreshRequest(first));
 
-        // The response was lost: the device presents the old token again.
+        // The response was lost: the device presents the old token again and is given the successor it was given before,
+        // so the family stays one chain that reuse detection can follow.
         var retry = await client.PostAsync<TokenResponse>(Routes.Refresh, new RefreshRequest(first));
-        Assert.NotEqual(second.RefreshToken, retry.RefreshToken);
+        Assert.Equal(second.RefreshToken, retry.RefreshToken);
         Assert.Equal(user.DeviceId, retry.DeviceId);
 
-        // Both pairs from the same family work, and a pair can be used to refresh again.
-        _ = await client.PostAsync<TokenResponse>(Routes.Refresh, new RefreshRequest(second.RefreshToken));
+        // And that token refreshes onward as usual.
+        var third = await client.PostAsync<TokenResponse>(Routes.Refresh, new RefreshRequest(second.RefreshToken));
+
+        // A second process that is slow and still holds the first token is given the newest live token of the chain.
+        var late = await client.PostAsync<TokenResponse>(Routes.Refresh, new RefreshRequest(first));
+        Assert.Equal(third.RefreshToken, late.RefreshToken);
+        Assert.Equal(1, factory.WithDb(db => db.RefreshTokens.Count(t => t.UserId == user.UserId.Value && t.DeviceId == user.DeviceId.Value && t.UsedAt == null && t.RevokedAt == null)));
 
         // Outside the grace the same reuse means the token leaked.
         factory.Clock.Advance(TimeSpan.FromSeconds(61));
         await client.ExpectAsync(HttpMethod.Post, Routes.Refresh, 401, ErrorCodes.Unauthorized, new RefreshRequest(first));
-        await client.ExpectAsync(HttpMethod.Post, Routes.Refresh, 401, ErrorCodes.Unauthorized, new RefreshRequest(retry.RefreshToken));
+        await client.ExpectAsync(HttpMethod.Post, Routes.Refresh, 401, ErrorCodes.Unauthorized, new RefreshRequest(third.RefreshToken));
     }
 
     [Fact]

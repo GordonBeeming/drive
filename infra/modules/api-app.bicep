@@ -16,8 +16,8 @@ param blobEndpoint string
 
 // All settings the API reads live in these two lists, so a new key is one line here.
 var secretSettings = [
-  { setting: 'Jwt__SigningKey', secret: 'jwt-signing-key-current' }
-  { setting: 'Jwt__PreviousSigningKey', secret: 'jwt-signing-key-previous' }
+  { setting: 'Drive__Auth__SigningKey', secret: 'jwt-signing-key-current' }
+  { setting: 'Drive__Auth__PreviousSigningKey', secret: 'jwt-signing-key-previous' }
 ]
 
 var plainSettings = [

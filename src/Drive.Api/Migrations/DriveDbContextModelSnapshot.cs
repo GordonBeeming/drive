@@ -16,7 +16,7 @@ partial class DriveDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261201183011_NodeNameKeys";
+    public override string LastMigrationId => "20261202055005_NodeNameKeyCutover";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -431,6 +431,9 @@ partial class DriveDbContextModelSnapshot : ModelSnapshot
                 b.Property<int>("Kind")
                     .HasColumnType("int");
 
+                b.Property<long>("LeaseGeneration")
+                    .HasColumnType("bigint");
+
                 b.Property<Guid>("MountId")
                     .HasColumnType("uniqueidentifier");
 
@@ -554,6 +557,9 @@ partial class DriveDbContextModelSnapshot : ModelSnapshot
                 b.Property<long>("BaseVersion")
                     .HasColumnType("bigint");
 
+                b.Property<int>("ChunkCount")
+                    .HasColumnType("int");
+
                 b.Property<Guid?>("CommittedVersionId")
                     .HasColumnType("uniqueidentifier");
 
@@ -566,10 +572,16 @@ partial class DriveDbContextModelSnapshot : ModelSnapshot
                 b.Property<DateTimeOffset>("ExpiresAt")
                     .HasColumnType("datetimeoffset");
 
+                b.Property<long>("LeaseGeneration")
+                    .HasColumnType("bigint");
+
                 b.Property<Guid>("MountId")
                     .HasColumnType("uniqueidentifier");
 
                 b.Property<Guid>("NodeId")
+                    .HasColumnType("uniqueidentifier");
+
+                b.Property<Guid?>("PreviousHolderId")
                     .HasColumnType("uniqueidentifier");
 
                 b.Property<string>("Sha256")
