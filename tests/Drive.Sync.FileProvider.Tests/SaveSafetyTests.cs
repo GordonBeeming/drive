@@ -292,6 +292,72 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
     }
 
     [Fact]
+    public async Task A_non_recursive_delete_of_a_folder_that_gained_a_child_deletes_nothing()
+    {
+        await mount.SeedAsync("shared/old.txt", 800, 90);
+        await mount.WaitForPlaceholderAsync("shared/old.txt");
+        var folderId = mount.ItemId("shared");
+
+        // The other device adds a file the system has not been told about; the system deletes the folder it thinks is
+        // empty, without the recursive option.
+        await mount.SeedAsync("shared/new.docx", 900, 91);
+        await mount.WaitForPlaceholderAsync("shared/new.docx");
+        var folder = (await Extension.StatAsync(folderId)).Item ?? throw new InvalidDataException("No folder.");
+
+        var (refused, _) = await Extension.SendAsync(new WireRequest
+        {
+            Op = WireOps.Delete, Item = folderId, BaseContentVersion = folder.ContentVersion, BaseMetaVersion = folder.MetaVersion,
+        });
+
+        Assert.False(refused.Ok);
+        Assert.Equal(WireErrorCodes.NotEmpty, refused.Error?.Code);
+        Assert.NotNull((await Extension.StatAsync(mount.ItemId("shared/new.docx"))).Item);
+        Assert.NotNull(mount.Server.Find(mount.Mount.Id, "shared/new.docx"));
+    }
+
+    [Fact]
+    public async Task A_recursive_delete_of_a_folder_removes_it_and_its_children()
+    {
+        var folder = await Extension.CreateAsync(WireIds.Root, "gone", null);
+        await Wait.UntilAsync(() => mount.Server.Find(mount.Mount.Id, "gone") is not null, "the folder on the server");
+        Directory.CreateDirectory(mount.System.FullPath("gone"));
+        var content = TestDevice.Random(800, 92);
+        await File.WriteAllBytesAsync(mount.System.FullPath("gone/a.txt"), content);
+        await Extension.CreateAsync(folder.Id, "a.txt", content);
+        await Wait.UntilAsync(() => mount.ServerVersion("gone/a.txt") == 1, "the child on the server");
+        var current = (await Extension.StatAsync(folder.Id)).Item ?? throw new InvalidDataException("No folder.");
+
+        await Extension.OkAsync(new WireRequest
+        {
+            Op = WireOps.Delete, Item = folder.Id, Recursive = true, BaseContentVersion = current.ContentVersion, BaseMetaVersion = current.MetaVersion,
+        });
+
+        await Wait.UntilAsync(() => mount.Server.Find(mount.Mount.Id, "gone") is null, "the folder gone from the server");
+    }
+
+    [Fact]
+    public async Task A_delete_based_on_an_older_server_version_is_a_conflict_not_a_delete()
+    {
+        await mount.SeedAsync("seven.txt", 1200, 93);
+        await mount.WaitForPlaceholderAsync("seven.txt");
+        var id = mount.ItemId("seven.txt");
+        var seen = (await Extension.StatAsync(id)).Item ?? throw new InvalidDataException("No item.");
+
+        // Version 7 arrives while the system still shows the version it was listed with.
+        await mount.Server.SeedFileAsync(mount.Mount.Id, "seven.txt", TestDevice.Random(1300, 94), mount.Other.Id);
+        await Wait.UntilAsync(async () => (await Extension.StatAsync(id)).Item?.ContentVersion != seen.ContentVersion, "the catalog to move on");
+
+        var (refused, _) = await Extension.SendAsync(new WireRequest
+        {
+            Op = WireOps.Delete, Item = id, BaseContentVersion = seen.ContentVersion, BaseMetaVersion = seen.MetaVersion,
+        });
+
+        Assert.False(refused.Ok);
+        Assert.Equal(WireErrorCodes.VersionConflict, refused.Error?.Code);
+        Assert.NotNull(mount.Server.Find(mount.Mount.Id, "seven.txt"));
+    }
+
+    [Fact]
     public async Task A_delete_that_knows_the_current_version_goes_through()
     {
         var (item, name) = await CleanFileAsync("current-delete.txt", TestDevice.Random(1500, 75));

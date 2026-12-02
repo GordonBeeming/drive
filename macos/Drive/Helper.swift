@@ -112,7 +112,7 @@ enum Helper {
             case "add-domain":
                 reply.path = try await addDomain(try required(request.domain, "domain"), displayName: request.displayName)
             case "remove-domain":
-                try await removeDomain(try required(request.domain, "domain"))
+                reply.path = try await removeDomain(try required(request.domain, "domain"))
             case "domain-path":
                 reply.path = try await existingDomainPath(try required(request.domain, "domain"))
             case "download":
@@ -198,9 +198,10 @@ enum Helper {
         throw HelperError(description: "the folder of domain \(identifier) did not appear: \(lastError.map(String.init(describing:)) ?? "not created")")
     }
 
-    private static func removeDomain(_ identifier: String) async throws {
-        guard let found = try await domain(for: identifier) else { return }
-        try await NSFileProviderManager.remove(found)
+    /// Removes the domain but keeps what the user changed and the system had not uploaded, and returns where it was put.
+    private static func removeDomain(_ identifier: String) async throws -> String? {
+        guard let found = try await domain(for: identifier) else { return nil }
+        return try await NSFileProviderManager.remove(found, mode: .preserveDirtyUserData)?.path
     }
 
     private static func existingDomainPath(_ identifier: String) async throws -> String? {

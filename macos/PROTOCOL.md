@@ -65,7 +65,7 @@ Item (`WireItem`):
 | `contentVersion` | `s<server version number>` while the content is the server's, `h<16 hex of the content hash>` for content made on this Mac. The system compares it to tell whether content changed. |
 | `metaVersion` | `m<sequence>`; changes on rename or move |
 
-Error codes: `not_found`, `exists`, `pending_upload`, `version_conflict`, `invalid`, `unavailable`, `internal`. The extension maps them:
+Error codes: `not_found`, `exists`, `pending_upload`, `version_conflict`, `not_empty`, `invalid`, `unavailable`, `internal`. The extension maps them:
 `version_conflict` to `.localVersionConflictingWithServer` (`.unsyncedEdits` before macOS 26), `not_found` to `.noSuchItem`, `exists` to `.filenameCollision`, `pending_upload` to `.unsyncedEdits` with the message as the
 localized description, `unavailable` and any socket failure to `.serverUnreachable`, `internal` and `invalid` to
 `.cannotSynchronize`; `invalid` on `changes` becomes `.syncAnchorExpired`. `.serverUnreachable` and `.cannotSynchronize`
@@ -124,7 +124,7 @@ poll saw the edit first, or the system replays a modify) changes nothing, so it 
 
 ### `delete`
 
-Request: `item`. Deleting a folder deletes everything below it. `not_found` is an error, which the extension treats as
+Request: `item`, `baseContentVersion`, `baseMetaVersion`, `recursive` (the system's own option). The delete is refused with `version_conflict` when either base version is not the item's current one (the extension answers `.deletionRejected`, so the system puts the item back), and a folder that has children is refused with `not_empty` unless `recursive` is true (`.directoryNotEmpty`), so a child the system has not listed yet is not deleted with its parent. `not_found` is an error, which the extension treats as
 success because the system may replay a delete. Backs `deleteItem`.
 
 ### Working set

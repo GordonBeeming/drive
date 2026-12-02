@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import os
 
 public enum DriveConfig {
@@ -12,7 +13,31 @@ public enum DriveConfig {
     /// is already about 70 of them.
     public static let socketFileName = "d.sock"
 
+    /// Checks that the app group written into Info.plist is one this process is signed for. A build that was signed
+    /// with one team and configured with another carries a group the system will not open, and the only symptom
+    /// otherwise is a daemon the extension cannot reach.
+    public static func verifyAppGroup() throws {
+        guard let group = appGroupIdentifier, !group.isEmpty else {
+            throw DaemonClientError.appGroupMismatch("Info.plist has no DriveAppGroup")
+        }
+        if group.hasPrefix("XXXXXXXXXX.") || group.hasPrefix(".") {
+            throw DaemonClientError.appGroupMismatch(
+                "the app group '\(group)' carries the placeholder team id; set DRIVE_TEAM_ID to the signing team before building")
+        }
+        guard let task = SecTaskCreateFromSelf(nil),
+              let value = SecTaskCopyValueForEntitlement(task, "com.apple.security.application-groups" as CFString, nil)
+        else {
+            throw DaemonClientError.appGroupMismatch("this process is not signed with an app group entitlement (expected '\(group)')")
+        }
+        let granted = (value as? [String]) ?? []
+        if !granted.contains(group) {
+            throw DaemonClientError.appGroupMismatch(
+                "Info.plist names the app group '\(group)' but this process is signed for \(granted.isEmpty ? "none" : granted.joined(separator: ", ")); the build and the signature use different teams")
+        }
+    }
+
     public static func socketPath() throws -> String {
+        try verifyAppGroup()
         guard let group = appGroupIdentifier,
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
         else {
@@ -24,6 +49,7 @@ public enum DriveConfig {
 
 public enum DaemonClientError: Error, CustomStringConvertible {
     case noContainer
+    case appGroupMismatch(String)
     case unreachable(TransportError)
     case transport(TransportError)
     case remote(WireError)
@@ -32,6 +58,7 @@ public enum DaemonClientError: Error, CustomStringConvertible {
     public var description: String {
         switch self {
         case .noContainer: return "app group container is not available"
+        case .appGroupMismatch(let detail): return "app group mismatch: \(detail)"
         case .unreachable(let e): return "daemon unreachable: \(e)"
         case .transport(let e): return "transport error: \(e)"
         case .remote(let e): return "daemon refused: \(e.code.rawValue): \(e.message)"

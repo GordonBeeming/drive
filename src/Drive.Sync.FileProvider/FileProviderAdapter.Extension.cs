@@ -388,6 +388,13 @@ public sealed partial class FileProviderAdapter
         }
         else
         {
+            if (request.HasContents == false)
+            {
+                // The system had no content for a file this daemon does not know; making one from nothing would upload an
+                // empty file in place of the user's.
+                return Fail(request, WireErrorCodes.Invalid, "A new file was created without content.");
+            }
+
             var staged = Path.Combine(_stagingDirectory, id + ".p");
             var (hash, length) = await StageAsync(payload, staged, ct).ConfigureAwait(false);
             var info = new FileInfo(staged);
@@ -765,9 +772,16 @@ public sealed partial class FileProviderAdapter
         // A delete is for the item as the system last saw it. When this device holds content of that file the system has
         // not seen (a newer save waiting for upload, or content of another version), the delete is for something
         // else, and carrying it out would destroy that content and queue the removal of the file on the server.
-        if (!row.IsDirectory && row.StagedKind == StagedKind.Pending && StaleBase(request, row))
+        if (StaleBase(request, row))
         {
-            return Fail(request, WireErrorCodes.VersionConflict, $"'{row.Name}' has a newer save that was not uploaded yet; it is not deleted.");
+            return Fail(request, WireErrorCodes.VersionConflict, $"'{row.Name}' changed since the delete was made; it is not deleted.");
+        }
+
+        // The system deletes a folder it believes is empty without the recursive option. A child that arrived and has not
+        // been listed to it yet is something it has never seen, and is not deleted with its parent.
+        if (row.IsDirectory && request.Recursive != true && _catalog.Children(id, null, 1).Count > 0)
+        {
+            return Fail(request, WireErrorCodes.NotEmpty, $"'{row.Name}' has items the system has not seen; it is not deleted.");
         }
 
         var path = _catalog.PathOf(id);
