@@ -3,7 +3,8 @@
 # status is Accepted (notarytool's own exit code is not reliable for an Invalid result).
 #
 # usage: macos-notarize.sh <file>
-# Env:   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD
+# Env:   SIGNING_KEYCHAIN and NOTARY_PROFILE (from macos-store-notary-credentials.sh); no password is
+#        ever passed to notarytool here.
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
@@ -11,11 +12,9 @@ if [[ $# -ne 1 ]]; then
   exit 64
 fi
 file="$1"
-: "${APPLE_ID:?APPLE_ID is not set for this environment}"
-: "${APPLE_TEAM_ID:?APPLE_TEAM_ID is not set for this environment}"
-: "${APPLE_APP_PASSWORD:?APPLE_APP_PASSWORD is not set for this environment}"
+: "${SIGNING_KEYCHAIN:?SIGNING_KEYCHAIN is required (run macos-import-certificate.sh first)}"
 
-creds=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
+creds=(--keychain-profile "${NOTARY_PROFILE:-drive-notary}" --keychain "$SIGNING_KEYCHAIN")
 
 rc=0
 result="$(xcrun notarytool submit "$file" "${creds[@]}" --wait --timeout 45m --output-format json)" || rc=$?
