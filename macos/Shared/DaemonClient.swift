@@ -104,16 +104,18 @@ public struct DaemonClient: Sendable {
             let reply = try socket.readHeader(WireReply.self)
             guard reply.id == request.id else { throw DaemonClientError.mismatchedReply }
 
-            if reply.payload > 0 {
-                if let download {
-                    FileManager.default.createFile(atPath: download.path, contents: nil)
+            // The destination exists after every successful download, an empty file included: File Provider is handed
+            // the URL and a missing file at it is an error, not an empty item.
+            if let download, reply.ok {
+                FileManager.default.createFile(atPath: download.path, contents: nil)
+                if reply.payload > 0 {
                     let out = try FileHandle(forWritingTo: download)
                     defer { try? out.close() }
                     try socket.readPayload(count: reply.payload) { try out.write(contentsOf: $0) }
-                } else {
-                    // Drain so the daemon's write does not fail; the bytes are not wanted.
-                    try socket.readPayload(count: reply.payload) { _ in }
                 }
+            } else if reply.payload > 0 {
+                // Drain so the daemon's write does not fail; the bytes are not wanted.
+                try socket.readPayload(count: reply.payload) { _ in }
             }
             if !reply.ok {
                 throw DaemonClientError.remote(reply.error ?? WireError(code: .internalError, message: "no error body"))
