@@ -49,6 +49,9 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
     public string? EvictFailure { get; set; }
 
+    /// <summary>Whether a download request is carried out. A test that wants hydrated content to stay staged turns it off.</summary>
+    public bool AutoDownload { get; set; } = true;
+
     /// <summary>How many of the next downloaded items fail, as the system's do for an item it has not heard of yet.</summary>
     public int FailNextDownloads { get; set; }
 
@@ -113,6 +116,11 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
             lock (_gate)
             {
                 Downloads.Add(id);
+            }
+
+            if (!AutoDownload)
+            {
+                continue;
             }
 
             if (FailNextDownloads > 0)

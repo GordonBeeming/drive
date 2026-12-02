@@ -969,37 +969,53 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     }
 
     /// <inheritdoc />
-    public async Task MarkCleanAsync(string path, CancellationToken cancellationToken)
+    public async Task MarkCleanAsync(string path, CancellationToken cancellationToken) =>
+        await MarkCleanCoreAsync(path, null, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc />
+    public Task<bool> MarkCleanAsync(string path, Drive.Contracts.ContentHash committed, CancellationToken cancellationToken) =>
+        MarkCleanCoreAsync(path, committed.Hex, cancellationToken);
+
+    private async Task<bool> MarkCleanCoreAsync(string path, string? committed, CancellationToken cancellationToken)
     {
         var row = _catalog.FindByPath(path);
-        if (row is null || row.IsDirectory)
+        if (row is null || row.IsDirectory || SourceOf(row, path) is not { } source)
         {
-            return;
+            return true;
         }
 
-        if (SourceOf(row, path) is not { } source)
-        {
-            return;
-        }
-
-        // The engine only calls this when the file it uploaded is still the file it sees, so what is read now is what
-        // was confirmed. Anything newer that was staged since (a different hash) stays pending and stays current.
+        // What is read now is the file as it is at this moment. When the engine says which content it committed and the
+        // file holds something else, a newer save landed while the upload finished: it is not the committed content, so
+        // nothing is recorded and nothing staged is released.
         var hash = await CurrentHashAsync(row, source, cancellationToken).ConfigureAwait(false);
+        if (committed is not null && !string.Equals(hash, committed, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
         var diskHasIt = _domainPath is not null
             && _fs.Stat(LocalFile(_domainPath, path)) is { IsDirectory: false, IsDataless: false } onDisk
             && string.Equals(
                 await ContentHash.OfFileAsync(LocalFile(_domainPath, path), cancellationToken).ConfigureAwait(false), hash, StringComparison.Ordinal)
             && onDisk.Size == source.Size;
         string? discard = null;
+        var applied = false;
         _catalog.Update(row.Id, r =>
         {
+            // The row may have moved on since it was read: only the generation that was confirmed is touched.
+            if (r.CurrentHash is not null && !string.Equals(r.CurrentHash, hash, StringComparison.Ordinal) && r.StagedKind == StagedKind.Pending)
+            {
+                return r;
+            }
+
+            applied = true;
             var confirmsPending = r.StagedKind == StagedKind.Pending && string.Equals(r.CurrentHash, hash, StringComparison.Ordinal);
             var release = confirmsPending && diskHasIt;
             discard = release ? r.StagedPath : null;
             return r with
             {
                 CleanHash = hash,
-                CurrentHash = string.Equals(r.CurrentHash, hash, StringComparison.Ordinal) || r.StagedKind != StagedKind.Pending ? hash : r.CurrentHash,
+                CurrentHash = hash,
                 StagedPath = release ? null : r.StagedPath,
                 StagedKind = release ? StagedKind.None : r.StagedKind,
             };
@@ -1009,6 +1025,8 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         {
             TryDelete(discard);
         }
+
+        return applied;
     }
 
     // ---- helpers ----

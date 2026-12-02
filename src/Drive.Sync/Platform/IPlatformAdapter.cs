@@ -249,6 +249,18 @@ public interface IPlatformAdapter : IAsyncDisposable
     /// after a commit.
     /// </summary>
     Task MarkCleanAsync(string path, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Records that the content with hash <paramref name="committed"/> is what the server has, only if the file still
+    /// holds exactly that content. Returns false, changing nothing, when it holds anything else (a save landed while the
+    /// upload finished); the engine then keeps the file dirty and uploads again. An adapter that cannot tell uses the
+    /// version without a hash.
+    /// </summary>
+    async Task<bool> MarkCleanAsync(string path, ContentHash committed, CancellationToken cancellationToken)
+    {
+        await MarkCleanAsync(path, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
 }
 
 /// <summary>

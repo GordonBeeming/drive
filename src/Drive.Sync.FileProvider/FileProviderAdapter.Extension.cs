@@ -41,7 +41,17 @@ public sealed partial class FileProviderAdapter
                 Header = reply.Header,
                 WritePayload = reply.WritePayload,
                 Delivered = reply.Delivered,
-                Finished = Exit,
+                Finished = () =>
+                {
+                    try
+                    {
+                        reply.Finished?.Invoke();
+                    }
+                    finally
+                    {
+                        Exit();
+                    }
+                },
             };
         }
         catch
@@ -203,7 +213,7 @@ public sealed partial class FileProviderAdapter
         try
         {
             var sink = await _sinkReady.Task.WaitAsync(ct).ConfigureAwait(false);
-            Source? source = null;
+            FileStream? pinned = null;
 
             // The engine drops a download that lost a race with a newer version or a lease change, and answers the open
             // without content; the node is a placeholder again, so asking again downloads it properly.
@@ -216,8 +226,10 @@ public sealed partial class FileProviderAdapter
                     return Fail(request, WireErrorCodes.NotFound, "The file was removed while it downloaded.");
                 }
 
-                source = StagedSourceOf(row);
-                if (source is not null)
+                // The staged file is opened here and held until the reply is written, so nothing that happens to the row in
+                // the meantime (a sweep, a newer generation) takes the bytes from under it.
+                pinned = OpenPinned(row);
+                if (pinned is not null)
                 {
                     break;
                 }
@@ -225,23 +237,20 @@ public sealed partial class FileProviderAdapter
                 await Task.Delay(TimeSpan.FromMilliseconds(100 * (attempt + 1)), _time, ct).ConfigureAwait(false);
             }
 
-            if (source is null || row is null)
+            if (pinned is null || row is null)
             {
                 _log.LogWarning("No content to serve for {Path} after the engine was asked {Attempts} times.", path, ReopenAttempts + 1);
                 return Fail(request, WireErrorCodes.Unavailable, "The file's content is not available on this device.");
             }
 
-            var reply = new WireReply { Id = request.Id, Item = ToWire(row), Payload = (ulong)source.Value.Size };
-            var file = source.Value.FilePath;
+            var reply = new WireReply { Id = request.Id, Item = ToWire(row), Payload = (ulong)pinned.Length };
+            var held = pinned;
             return new ExtensionReply
             {
                 Header = reply,
-                WritePayload = async (stream, token) =>
-                {
-                    await using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.Asynchronous);
-                    await WireFraming.CopyPayloadAsync(input, stream, reply.Payload, token).ConfigureAwait(false);
-                },
+                WritePayload = (stream, token) => WireFraming.CopyPayloadAsync(held, stream, reply.Payload, token),
                 Delivered = () => MarkDelivered(id),
+                Finished = held.Dispose,
             };
         }
         catch (PendingUploadException ex)
@@ -288,6 +297,24 @@ public sealed partial class FileProviderAdapter
             {
                 await Task.Delay(OpenRetryDelay, _time, ct).ConfigureAwait(false);
             }
+        }
+    }
+
+    /// <summary>Opens the staged content of a file for reading, or null when there is none (it may have just been removed).</summary>
+    private FileStream? OpenPinned(ItemRow row)
+    {
+        if (StagedSourceOf(row) is not { } source)
+        {
+            return null;
+        }
+
+        try
+        {
+            return new FileStream(source.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.Asynchronous);
+        }
+        catch (FileNotFoundException)
+        {
+            return null;
         }
     }
 
@@ -455,28 +482,45 @@ public sealed partial class FileProviderAdapter
         var fields = request.Fields ?? [];
         var oldPath = _catalog.PathOf(id) ?? string.Empty;
 
-        if (fields.Contains(WireFields.Name, StringComparer.Ordinal) || fields.Contains(WireFields.Parent, StringComparer.Ordinal))
+        // A request that changes the content and the name is checked as a whole before any of it is applied: a stale
+        // content delivery refuses the request, and a refused rename leaves the content where it was.
+        PreparedContents? prepared = null;
+        if (fields.Contains(WireFields.Contents, StringComparer.Ordinal) && !row.IsDirectory)
         {
-            var newParentId = fields.Contains(WireFields.Parent, StringComparer.Ordinal) ? ItemId(request.Parent) : row.Parent;
-            var newName = fields.Contains(WireFields.Name, StringComparer.Ordinal) ? request.Name ?? row.Name : row.Name;
-            var moved = Rename(row, newParentId, newName, out var failure);
-            if (failure is not null)
-            {
-                return Fail(request, failure.Value.Code, failure.Value.Message);
-            }
+            prepared = await PrepareContentsAsync(row, oldPath, payload, request.ContentMtime, request.BaseContentVersion, ct).ConfigureAwait(false);
+        }
 
-            row = moved;
-            var newPath = _catalog.PathOf(id) ?? string.Empty;
-            if (!string.Equals(oldPath, newPath, StringComparison.Ordinal))
+        try
+        {
+            if (fields.Contains(WireFields.Name, StringComparer.Ordinal) || fields.Contains(WireFields.Parent, StringComparer.Ordinal))
             {
-                await ReportAsync(new LocalEvent(LocalEventKind.Renamed, newPath, oldPath), ct).ConfigureAwait(false);
+                var newParentId = fields.Contains(WireFields.Parent, StringComparer.Ordinal) ? ItemId(request.Parent) : row.Parent;
+                var newName = fields.Contains(WireFields.Name, StringComparer.Ordinal) ? request.Name ?? row.Name : row.Name;
+                var moved = Rename(row, newParentId, newName, out var failure);
+                if (failure is not null)
+                {
+                    DiscardPrepared(prepared);
+                    return Fail(request, failure.Value.Code, failure.Value.Message);
+                }
+
+                row = moved;
+                var newPath = _catalog.PathOf(id) ?? string.Empty;
+                if (!string.Equals(oldPath, newPath, StringComparison.Ordinal))
+                {
+                    await ReportAsync(new LocalEvent(LocalEventKind.Renamed, newPath, oldPath), ct).ConfigureAwait(false);
+                }
             }
+        }
+        catch
+        {
+            DiscardPrepared(prepared);
+            throw;
         }
 
         var path = _catalog.PathOf(id) ?? oldPath;
-        if (fields.Contains(WireFields.Contents, StringComparer.Ordinal) && !row.IsDirectory)
+        if (prepared is not null)
         {
-            row = await ReplaceContentsAsync(row, path, payload, request.ContentMtime, request.BaseContentVersion, ct).ConfigureAwait(false);
+            row = await InstallContentsAsync(row, path, prepared, ct).ConfigureAwait(false);
             TrackSoon(path);
         }
 
@@ -486,6 +530,14 @@ public sealed partial class FileProviderAdapter
         }
 
         return ExtensionReply.Of(new WireReply { Id = request.Id, Item = ToWire(row) });
+    }
+
+    private void DiscardPrepared(PreparedContents? prepared)
+    {
+        if (prepared is { Kind: PreparedKind.Install, TempPath: { } temp })
+        {
+            TryDelete(temp);
+        }
     }
 
     private ItemRow Rename(ItemRow row, string newParentId, string newName, out (string Code, string Message)? failure)
@@ -555,7 +607,34 @@ public sealed partial class FileProviderAdapter
     /// Takes the new content of a file. Content the engine already has (the watcher saw the edit first, or the
     /// system replays a modify) changes nothing, so the engine is not asked to upload it twice.
     /// </summary>
+    /// <summary>What a delivery of content amounts to once it has been checked against the item as it is now.</summary>
+    private sealed record PreparedContents(PreparedKind Kind, string? TempPath, string Hash, long Length, double? ContentMtime);
+
+    private enum PreparedKind
+    {
+        /// <summary>The bytes are what the daemon already has.</summary>
+        Same,
+
+        /// <summary>A replay or an older save: the item keeps what it has.</summary>
+        Ignore,
+
+        /// <summary>New content, staged in a temporary file.</summary>
+        Install,
+    }
+
     private async Task<ItemRow> ReplaceContentsAsync(
+        ItemRow row, string path, Stream payload, double? contentMtime, string? baseContentVersion, CancellationToken ct)
+    {
+        var prepared = await PrepareContentsAsync(row, path, payload, contentMtime, baseContentVersion, ct).ConfigureAwait(false);
+        return await InstallContentsAsync(row, path, prepared, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Takes the delivered bytes and decides what they are, changing nothing about the item. A delivery that turns out to
+    /// be stale throws <see cref="StaleEditException"/> here, so a request that also renames the item can refuse before
+    /// either part has been applied.
+    /// </summary>
+    private async Task<PreparedContents> PrepareContentsAsync(
         ItemRow row, string path, Stream payload, double? contentMtime, string? baseContentVersion, CancellationToken ct)
     {
         var temp = Path.Combine(_stagingDirectory, Guid.NewGuid().ToString("N") + ".part");
@@ -571,44 +650,70 @@ public sealed partial class FileProviderAdapter
             throw;
         }
 
-        // Read the row again: the poll or the engine may have moved on while the bytes were arriving.
-        row = _catalog.Get(row.Id) ?? row;
-        var known = row.CurrentHash;
-        if (string.Equals(hash, known, StringComparison.Ordinal) || (known is null && string.Equals(hash, row.CleanHash, StringComparison.Ordinal)))
+        try
         {
-            TryDelete(temp);
-            return _catalog.Update(row.Id, r => r with { ContentVersion = ContentVersionOfHash(hash), CurrentHash = hash }) ?? row;
-        }
-
-        // A delivery that started from an older version than the one this daemon last gave the system is based on
-        // content that is no longer the file's. While newer content of this device's own is waiting for upload it is a
-        // replay of an earlier save and the newer save stays. Otherwise the file moved on under the edit (a remote
-        // version arrived), and uploading the edit as the next version would silently replace that version, so the
-        // system is told the versions conflict and keeps the edit itself.
-        if (!string.IsNullOrEmpty(baseContentVersion)
-            && !string.Equals(baseContentVersion, row.ContentVersion, StringComparison.Ordinal))
-        {
-            TryDelete(temp);
-            if (row.StagedKind == StagedKind.Pending)
+            // Read the row again: the poll or the engine may have moved on while the bytes were arriving.
+            row = _catalog.Get(row.Id) ?? row;
+            var known = row.CurrentHash;
+            if (string.Equals(hash, known, StringComparison.Ordinal) || (known is null && string.Equals(hash, row.CleanHash, StringComparison.Ordinal)))
             {
-                _log.LogDebug("Ignoring a replayed save of {Path}: it started from {Base}, the file is at {Current}.", path, baseContentVersion, row.ContentVersion);
-                return row;
+                TryDelete(temp);
+                return new PreparedContents(PreparedKind.Same, null, hash, length, contentMtime);
             }
 
-            throw new StaleEditException(path, baseContentVersion, row.ContentVersion);
+            // A delivery that started from an older version than the one this daemon last gave the system is based on
+            // content that is no longer the file's. While newer content of this device's own is waiting for upload it is a
+            // replay of an earlier save and the newer save stays. Otherwise the file moved on under the edit (a remote
+            // version arrived), and uploading the edit as the next version would silently replace that version, so the
+            // system is told the versions conflict and keeps the edit itself.
+            if (!string.IsNullOrEmpty(baseContentVersion)
+                && !string.Equals(baseContentVersion, row.ContentVersion, StringComparison.Ordinal))
+            {
+                TryDelete(temp);
+                if (row.StagedKind == StagedKind.Pending)
+                {
+                    _log.LogDebug("Ignoring a replayed save of {Path}: it started from {Base}, the file is at {Current}.", path, baseContentVersion, row.ContentVersion);
+                    return new PreparedContents(PreparedKind.Ignore, null, hash, length, contentMtime);
+                }
+
+                throw new StaleEditException(path, baseContentVersion, row.ContentVersion);
+            }
+
+            // The folder is also read by the poll. Bytes there that differ from this delivery and were saved after the
+            // delivered content was are a newer save; the delivery is the older one.
+            if (_domainPath is not null && contentMtime is { } delivered
+                && _fs.Stat(LocalFile(_domainPath, path)) is { IsDirectory: false, IsDataless: false } onDisk
+                && (onDisk.ModifiedTicks / (double)TimeSpan.TicksPerSecond) > delivered + 0.002
+                && !string.Equals(await ContentHash.OfFileAsync(LocalFile(_domainPath, path), ct).ConfigureAwait(false), hash, StringComparison.Ordinal))
+            {
+                _log.LogDebug("Ignoring a save of {Path} that the folder has since replaced with a newer one.", path);
+                TryDelete(temp);
+                return new PreparedContents(PreparedKind.Ignore, null, hash, length, contentMtime);
+            }
+
+            return new PreparedContents(PreparedKind.Install, temp, hash, length, contentMtime);
+        }
+        catch
+        {
+            TryDelete(temp);
+            throw;
+        }
+    }
+
+    /// <summary>Applies what <see cref="PrepareContentsAsync"/> decided.</summary>
+    private async Task<ItemRow> InstallContentsAsync(ItemRow row, string path, PreparedContents prepared, CancellationToken ct)
+    {
+        switch (prepared.Kind)
+        {
+            case PreparedKind.Same:
+                return _catalog.Update(row.Id, r => r with { ContentVersion = ContentVersionOfHash(prepared.Hash), CurrentHash = prepared.Hash }) ?? row;
+
+            case PreparedKind.Ignore:
+                return _catalog.Get(row.Id) ?? row;
         }
 
-        // The folder is also read by the poll. Bytes there that differ from this delivery and were saved after the
-        // delivered content was are a newer save; the delivery is the older one.
-        if (_domainPath is not null && contentMtime is { } delivered
-            && _fs.Stat(LocalFile(_domainPath, path)) is { IsDirectory: false, IsDataless: false } onDisk
-            && (onDisk.ModifiedTicks / (double)TimeSpan.TicksPerSecond) > delivered + 0.002
-            && !string.Equals(await ContentHash.OfFileAsync(LocalFile(_domainPath, path), ct).ConfigureAwait(false), hash, StringComparison.Ordinal))
-        {
-            _log.LogDebug("Ignoring a save of {Path} that the folder has since replaced with a newer one.", path);
-            TryDelete(temp);
-            return row;
-        }
+        var temp = prepared.TempPath ?? throw new InvalidOperationException("Content to install has no staged file.");
+        var hash = prepared.Hash;
 
         // Each delivery is its own immutable file, so an upload reading the previous one is never overwritten.
         var final = Path.Combine(_stagingDirectory, $"{row.Id}.{hash[..16]}.p");
@@ -620,14 +725,15 @@ public sealed partial class FileProviderAdapter
             previous = r.StagedPath is { } p && !string.Equals(p, final, StringComparison.Ordinal) && r.StagedKind != StagedKind.None ? p : null;
             return r with
             {
-                Size = length,
+                Size = prepared.Length,
                 ContentVersion = ContentVersionOfHash(hash),
                 CurrentHash = hash,
-                HashedSize = length,
+                HashedSize = prepared.Length,
                 HashedTicks = ticks,
+
                 // A delivery that says when its content was taken is held to that. One that does not is taken to be as
                 // new as its arrival, so a folder copy that was already there does not look like a newer save.
-                Mtime = contentMtime ?? NowMs / 1000.0,
+                Mtime = prepared.ContentMtime ?? NowMs / 1000.0,
                 StagedPath = final,
                 StagedKind = StagedKind.Pending,
             };
@@ -656,6 +762,14 @@ public sealed partial class FileProviderAdapter
             return Fail(request, WireErrorCodes.NotFound, "No such item.");
         }
 
+        // A delete is for the item as the system last saw it. When this device holds content of that file the system has
+        // not seen (a newer save waiting for upload, or content of another version), the delete is for something
+        // else, and carrying it out would destroy that content and queue the removal of the file on the server.
+        if (!row.IsDirectory && row.StagedKind == StagedKind.Pending && StaleBase(request, row))
+        {
+            return Fail(request, WireErrorCodes.VersionConflict, $"'{row.Name}' has a newer save that was not uploaded yet; it is not deleted.");
+        }
+
         var path = _catalog.PathOf(id);
         foreach (var removed in _catalog.RemoveSubtree(id, tombstone: false))
         {
@@ -669,6 +783,11 @@ public sealed partial class FileProviderAdapter
 
         return ExtensionReply.Of(new WireReply { Id = request.Id });
     }
+
+    private static bool StaleBase(WireRequest request, ItemRow row) =>
+        (!string.IsNullOrEmpty(request.BaseContentVersion) && !string.Equals(request.BaseContentVersion, row.ContentVersion, StringComparison.Ordinal))
+        || (!string.IsNullOrEmpty(request.BaseMetaVersion)
+            && !string.Equals(request.BaseMetaVersion, "m" + row.MetaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal));
 
     private async Task ReportAsync(LocalEvent localEvent, CancellationToken ct)
     {

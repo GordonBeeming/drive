@@ -581,10 +581,14 @@ public sealed partial class FileProviderAdapter
         }
     }
 
-    internal void SweepStaged()
+    internal void SweepStaged(Action? afterSnapshot = null)
     {
         var referenced = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var row in _catalog.Staged())
+        var snapshot = _catalog.Staged();
+
+        // Tests use this to let a save land between what the sweep read and what it clears.
+        afterSnapshot?.Invoke();
+        foreach (var row in snapshot)
         {
             if (row.StagedPath is not { } staged)
             {
@@ -593,8 +597,28 @@ public sealed partial class FileProviderAdapter
 
             if (row.StagedKind == StagedKind.Hydrated && row.StagedUntilMs <= NowMs)
             {
-                TryDelete(staged);
-                _catalog.Update(row.Id, r => r with { StagedPath = null, StagedKind = StagedKind.None, StagedUntilMs = 0 });
+                // The row was read a moment ago. A save can have installed a newer staged generation since, and that one
+                // is not this sweep's to clear, so the row is only changed (and the old file only removed) if it still
+                // holds exactly what was seen.
+                var cleared = false;
+                _catalog.Update(row.Id, r =>
+                {
+                    if (r.StagedKind != StagedKind.Hydrated || !string.Equals(r.StagedPath, staged, StringComparison.Ordinal) || r.StagedUntilMs > NowMs)
+                    {
+                        return r;
+                    }
+
+                    cleared = true;
+                    return r with { StagedPath = null, StagedKind = StagedKind.None, StagedUntilMs = 0 };
+                });
+                if (cleared)
+                {
+                    TryDelete(staged);
+                }
+                else if (_catalog.Get(row.Id) is { StagedPath: { } current })
+                {
+                    referenced.Add(current);
+                }
             }
             else
             {

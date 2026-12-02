@@ -215,6 +215,121 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
     }
 
     [Fact]
+    public async Task Marking_clean_for_content_that_is_no_longer_current_changes_nothing_and_says_so()
+    {
+        var first = TestDevice.Random(2000, 71);
+        var (item, name) = await CleanFileAsync("window.txt", first);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        mount.Server.Hook = async (device, call, ct) =>
+        {
+            if (device == mount.OurDevice && Hooks.IsChunkUpload(call))
+            {
+                await gate.Task.WaitAsync(ct);
+            }
+        };
+        try
+        {
+            // Upload A completes while save B has just landed: B is the current content, A is what was committed.
+            var saved = TestDevice.Random(2100, 72);
+            await Extension.ModifyContentsAsync(item.Id, saved, item.ContentVersion, Now());
+
+            var applied = await mount.Adapter.MarkCleanAsync(name, Drive.Contracts.ContentHash.Compute(first), CancellationToken.None);
+
+            Assert.False(applied);
+            var state = await mount.Adapter.GetStateAsync(name, CancellationToken.None);
+            Assert.True(state.IsDirty);
+            await using (var stream = await mount.Adapter.OpenReadAsync(name, CancellationToken.None))
+            {
+                using var read = new MemoryStream();
+                await stream.CopyToAsync(read);
+                Assert.Equal(saved, read.ToArray());
+            }
+
+            Assert.True(await mount.Adapter.MarkCleanAsync(name, Drive.Contracts.ContentHash.Compute(saved), CancellationToken.None));
+            Assert.False((await mount.Adapter.GetStateAsync(name, CancellationToken.None)).IsDirty);
+        }
+        finally
+        {
+            gate.TrySetResult();
+            mount.Server.Hook = null;
+        }
+    }
+
+    [Fact]
+    public async Task A_delete_based_on_an_older_version_does_not_remove_a_newer_pending_save()
+    {
+        var (item, name) = await CleanFileAsync("stale-delete.txt", TestDevice.Random(2000, 73));
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        mount.Server.Hook = async (device, call, ct) =>
+        {
+            if (device == mount.OurDevice && Hooks.IsChunkUpload(call))
+            {
+                await gate.Task.WaitAsync(ct);
+            }
+        };
+        try
+        {
+            var saved = TestDevice.Random(2100, 74);
+            await Extension.ModifyContentsAsync(item.Id, saved, item.ContentVersion, Now());
+
+            var (stale, _) = await Extension.SendAsync(new WireRequest
+            {
+                Op = WireOps.Delete, Item = item.Id, BaseContentVersion = item.ContentVersion, BaseMetaVersion = item.MetaVersion,
+            });
+
+            Assert.False(stale.Ok);
+            Assert.Equal(WireErrorCodes.VersionConflict, stale.Error?.Code);
+            Assert.NotNull((await Extension.StatAsync(item.Id)).Item);
+            gate.TrySetResult();
+            await Wait.UntilAsync(
+                () => mount.Server.ReadFile(mount.Mount.Id, name)?.AsSpan().SequenceEqual(saved) == true, "the newer save to reach the server");
+        }
+        finally
+        {
+            gate.TrySetResult();
+            mount.Server.Hook = null;
+        }
+    }
+
+    [Fact]
+    public async Task A_delete_that_knows_the_current_version_goes_through()
+    {
+        var (item, name) = await CleanFileAsync("current-delete.txt", TestDevice.Random(1500, 75));
+        var current = (await Extension.StatAsync(item.Id)).Item ?? throw new InvalidDataException("No item.");
+
+        await Extension.OkAsync(new WireRequest
+        {
+            Op = WireOps.Delete, Item = item.Id, BaseContentVersion = current.ContentVersion, BaseMetaVersion = current.MetaVersion,
+        });
+
+        await Wait.UntilAsync(() => mount.Server.Find(mount.Mount.Id, name) is null, "the file gone from the server");
+    }
+
+    [Fact]
+    public async Task A_rename_that_arrives_with_a_stale_content_update_changes_neither()
+    {
+        await mount.SeedAsync("both.txt", 1500, 80);
+        await mount.WaitForPlaceholderAsync("both.txt");
+        var id = mount.ItemId("both.txt");
+        await mount.System.DownloadAsync(id);
+        var based = (await Extension.StatAsync(id)).Item?.ContentVersion ?? throw new InvalidDataException("No item.");
+        var remote = TestDevice.Random(1600, 81);
+        await mount.Server.SeedFileAsync(mount.Mount.Id, "both.txt", remote, mount.Other.Id);
+        await Wait.UntilAsync(async () => (await Extension.StatAsync(id)).Item?.ContentVersion != based, "the catalog to move to the newer version");
+
+        var (reply, _) = await Extension.SendAsync(
+            new WireRequest
+            {
+                Op = WireOps.Modify, Item = id, Fields = [WireFields.Name, WireFields.Contents], Name = "both-renamed.txt", BaseContentVersion = based,
+            },
+            TestDevice.Random(1700, 82));
+
+        Assert.False(reply.Ok);
+        Assert.Equal(WireErrorCodes.VersionConflict, reply.Error?.Code);
+        Assert.Equal("both.txt", (await Extension.StatAsync(id)).Item?.Name);
+    }
+
+    [Fact]
     public async Task Marking_clean_keeps_a_newer_pending_save()
     {
         var (item, name) = await CleanFileAsync("keep-pending.txt", TestDevice.Random(2000, 17));
