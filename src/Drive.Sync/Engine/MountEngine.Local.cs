@@ -121,7 +121,7 @@ internal sealed partial class MountEngine
             }
 
             // One batch is one pass: what it finds missing is deleted together, after the bulk check.
-            var pass = new DeletePass(allowBulk: false, fullScan: false);
+            var pass = new DeletePass(confirmed: null, fullScan: false);
             try
             {
                 _pass = pass;
@@ -164,7 +164,7 @@ internal sealed partial class MountEngine
 
     private async Task CommitSettledDeletesAsync(CancellationToken ct)
     {
-        var pass = new DeletePass(allowBulk: false, fullScan: false);
+        var pass = new DeletePass(confirmed: null, fullScan: false);
         foreach (var (nodeId, path) in _settlingDeletes)
         {
             pass.Missing[nodeId] = path;
@@ -259,6 +259,13 @@ internal sealed partial class MountEngine
 
         if (!local.Exists)
         {
+            if (local.Unavailable)
+            {
+                // Not seen because something on the way cannot be read now: unknown, not deleted.
+                _log.LogInformation("{Path} cannot be read right now; leaving it as it is.", path);
+                return;
+            }
+
             if (node is not null)
             {
                 await HandleLocalMissingAsync(node, path, ct).ConfigureAwait(false);
@@ -494,11 +501,11 @@ internal sealed partial class MountEngine
     /// <summary>
     /// Walks the local tree and the stored tree together, so changes made while the daemon was off are found. The walk
     /// is one pass: what it finds missing is deleted at the end, together, unless the bulk check holds it (or
-    /// <paramref name="allowBulk"/> says the user confirmed). Returns how many nodes were deleted.
+    /// <paramref name="confirmed"/> names the held set the user confirmed). Returns how many nodes were deleted.
     /// </summary>
-    private async Task<int> ReconcileTreeAsync(bool allowBulk, CancellationToken ct)
+    private async Task<int> ReconcileTreeAsync(HashSet<NodeId>? confirmed, CancellationToken ct)
     {
-        var pass = new DeletePass(allowBulk, fullScan: true);
+        var pass = new DeletePass(confirmed, fullScan: true);
         _pass = pass;
         try
         {

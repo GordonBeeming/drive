@@ -185,7 +185,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             await RetryForeverAsync("resume conflicts", ResumeConflictsAsync, ct).ConfigureAwait(false);
             await RetryForeverAsync("catch up", EnsureBootstrappedAsync, ct).ConfigureAwait(false);
             await _adapter.StartAsync(this, ct).ConfigureAwait(false);
-            await RetryForeverAsync("scan local tree", token => ReconcileTreeAsync(allowBulk: false, token), ct).ConfigureAwait(false);
+            await RetryForeverAsync("scan local tree", token => ReconcileTreeAsync(confirmed: null, token), ct).ConfigureAwait(false);
             if (_viewReset)
             {
                 await _adapter.EstablishRootAsync(ct).ConfigureAwait(false);

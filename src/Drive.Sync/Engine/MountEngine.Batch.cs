@@ -255,10 +255,10 @@ internal sealed partial class MountEngine
             throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
         }
 
-        if (node.VersionNumber > 0 && chunks.Hash == node.Hash)
+        if (node.VersionNumber > 0 && chunks.Hash == node.Hash
+            && await _adapter.MarkCleanAsync(path, chunks.Hash, after.Generation, ct).ConfigureAwait(false))
         {
             // The bytes are what the server has; whatever made the file look modified changed nothing.
-            await _adapter.MarkCleanAsync(path, ct).ConfigureAwait(false);
             Store.InTransaction(() =>
             {
                 Store.SetState(MountId, node.NodeId, NodeState.Hot);

@@ -150,7 +150,12 @@ public sealed class DomainTests : IAsyncLifetime
         await _daemon.WaitUntilReadyAsync(CancellationToken.None);
 
         Assert.True(_factory.LastAdapter?.StateWasReset);
-        Assert.Equal(LocalRootStatus.Reset, (await _factory.LastAdapter!.CheckRootAsync(CancellationToken.None)).Status);
+
+        // Rebuilt from the server: the view is this mount's again, and nothing was queued for deletion on the way.
+        Assert.Equal(LocalRootStatus.Ready, (await _factory.LastAdapter!.CheckRootAsync(CancellationToken.None)).Status);
+        var status = _daemon.GetStatus(mount.Id.ToString(), null).Mounts[0];
+        Assert.Equal(0, status.QueueDepth);
+        Assert.Equal("ready", status.State);
         Assert.NotNull(_server.Find(mount.Id, "keep.txt"));
         Assert.NotNull(_server.Find(mount.Id, "dir/also.txt"));
         Assert.Equal("placeholder", _daemon.GetStatus(mount.Id.ToString(), "keep.txt").Path?.State);

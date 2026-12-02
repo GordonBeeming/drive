@@ -18,39 +18,58 @@ namespace Drive.Sync.Engine;
 internal sealed partial class MountEngine
 {
     /// <summary>The local deletions one look at the tree found, applied together once the look is over.</summary>
-    private sealed class DeletePass(bool allowBulk, bool fullScan)
+    /// <param name="confirmed">The held set the user confirmed (its top nodes), or null. Only those bypass the bulk check.</param>
+    /// <param name="fullScan">Whether the pass looked at the whole tree, so it can clear a hold.</param>
+    private sealed class DeletePass(HashSet<NodeId>? confirmed, bool fullScan)
     {
-        public bool AllowBulk { get; } = allowBulk;
+        public HashSet<NodeId>? Confirmed { get; } = confirmed;
 
         public bool FullScan { get; } = fullScan;
 
         public Dictionary<NodeId, string> Missing { get; } = [];
     }
 
-    private sealed record ScanRequest(bool AllowBulk, TaskCompletionSource<int>? Done);
+    /// <summary>A whole-tree look: a scheduled recheck (no token) or a confirmation of the held set named by its token.</summary>
+    private sealed record ScanRequest(string? HeldToken, TaskCompletionSource<int>? Done);
+
+    /// <summary>The deletions being held: how many nodes, the top nodes the user would confirm, and the token naming them.</summary>
+    private sealed record HeldSet(long Total, HashSet<NodeId> Top, string Token);
+
+    // At least this many nodes and at least this share of the mount is held even below BulkDeleteMinimum: losing all or
+    // nearly all of a small mount is the case the hold exists for. Below it (one or two files in a tiny mount) a
+    // deletion is too small to tell from an ordinary one.
+    private const int NearlyAllMinimum = 3;
+    private const double NearlyAllShare = 0.9;
 
     private DeletePass? _pass;
 
     // Deletions found by live passes, waiting for the tree to stop losing things. Owned by the event loop.
     private readonly Dictionary<NodeId, string> _settlingDeletes = [];
     private long _settlingDueMs;
-    private ScanRequest? _scanRequest;
-    private long _heldDeletes;
+    private readonly Queue<ScanRequest> _scanRequests = new();
+    private volatile HeldSet? _hold;
+    private string? _lastConfirmedToken;
     private long _nextHeldRecheckMs;
 
     /// <summary>How many local deletions are waiting for <c>drive confirm-deletes</c>.</summary>
-    public long HeldDeletes => Interlocked.Read(ref _heldDeletes);
+    public long HeldDeletes => _hold?.Total ?? 0;
+
+    /// <summary>The token naming the held set, which a confirmation must quote; null when nothing is held.</summary>
+    public string? HeldToken => _hold?.Token;
 
     /// <summary>
-    /// Applies the deletions this mount is holding: looks at the whole tree again and deletes on the server whatever is
-    /// still missing, however much it is. Returns how many nodes were deleted.
+    /// Applies exactly the held set named by <paramref name="heldToken"/>: looks at the whole tree again and deletes on
+    /// the server whatever of that set is still missing. A token for a set that has since changed is refused, so a
+    /// confirmation never releases deletions the user was not shown. Confirmations queue: two callers each get an
+    /// answer. Returns how many nodes were deleted.
     /// </summary>
-    public async Task<int> ConfirmDeletesAsync(CancellationToken ct)
+    public async Task<int> ConfirmDeletesAsync(string heldToken, CancellationToken ct)
     {
-        var request = new ScanRequest(true, new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously));
+        ArgumentException.ThrowIfNullOrWhiteSpace(heldToken);
+        var request = new ScanRequest(heldToken, new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously));
         lock (_eventLock)
         {
-            _scanRequest = request;
+            _scanRequests.Enqueue(request);
         }
 
         _eventSignal.Set();
@@ -62,18 +81,17 @@ internal sealed partial class MountEngine
     {
         lock (_eventLock)
         {
-            if (_scanRequest is { } request)
+            if (_scanRequests.TryDequeue(out var request))
             {
-                _scanRequest = null;
                 return request;
             }
         }
 
-        if (HeldDeletes > 0 && now >= Interlocked.Read(ref _nextHeldRecheckMs))
+        if (_hold is not null && now >= Interlocked.Read(ref _nextHeldRecheckMs))
         {
             // Held deletions are looked at again now and then: a volume that came back, or files that were restored,
             // clear the hold by themselves.
-            return new ScanRequest(false, null);
+            return new ScanRequest(null, null);
         }
 
         return null;
@@ -83,15 +101,47 @@ internal sealed partial class MountEngine
     {
         try
         {
+            HashSet<NodeId>? confirmed = null;
+            if (request.HeldToken is { } token)
+            {
+                var hold = _hold;
+                if (hold is null || hold.Token != token)
+                {
+                    if (token == _lastConfirmedToken)
+                    {
+                        // Another confirmation of the same set got there first.
+                        request.Done?.TrySetResult(0);
+                        return;
+                    }
+
+                    throw new SyncRequestException(
+                        Control.ControlErrors.BadRequest,
+                        hold is null
+                            ? "No deletions are held for this mount now."
+                            : $"The held deletions have changed since that confirmation was shown; `drive status` shows the current set ({hold.Total}, confirm with {hold.Token}).");
+                }
+
+                confirmed = hold.Top;
+            }
+
             // A whole-tree look finds everything that is missing, so it supersedes the deletions still settling.
             _settlingDeletes.Clear();
-            var applied = await ReconcileTreeAsync(request.AllowBulk, ct).ConfigureAwait(false);
+            var applied = await ReconcileTreeAsync(confirmed, ct).ConfigureAwait(false);
+            if (request.HeldToken is { } done && _hold?.Token != done)
+            {
+                _lastConfirmedToken = done;
+            }
+
             request.Done?.TrySetResult(applied);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             request.Done?.TrySetCanceled(ct);
             throw;
+        }
+        catch (SyncRequestException ex)
+        {
+            request.Done?.TrySetException(ex);
         }
         catch (Exception ex)
         {
@@ -124,11 +174,13 @@ internal sealed partial class MountEngine
     }
 
     /// <summary>
-    /// Applies a pass's deletions, unless together they look like a lost folder rather than a user's choice: at least
-    /// <see cref="DriveSyncOptions.BulkDeleteMinimum"/> nodes and at least half of the mount. Those are held, the mount
-    /// shows as paused, and nothing reaches the server until the files come back or the user confirms. (A root that is
-    /// missing or replaced never gets this far: the root check stops the mount first.) The caller holds the tree lock.
-    /// Returns how many nodes were deleted.
+    /// Applies a pass's deletions, unless the local view cannot vouch for them or together they look like a lost folder
+    /// rather than a user's choice. First the root must still be this mount's: a root that went away while the mount ran
+    /// holds everything, however little. Then the deletions are held when they cover at least
+    /// <see cref="DriveSyncOptions.BulkDeleteMinimum"/> nodes and half of the mount, or at least
+    /// <see cref="NearlyAllMinimum"/> nodes and nearly all of it. Held deletions show the mount as paused with a token,
+    /// and nothing reaches the server until the files come back or the user confirms that exact set. The caller holds
+    /// the tree lock. Returns how many nodes were deleted.
     /// </summary>
     private async Task<int> CommitPassAsync(DeletePass pass, CancellationToken ct)
     {
@@ -142,9 +194,9 @@ internal sealed partial class MountEngine
                 continue;
             }
 
-            // Looked at again: anything that came back during the pass is not deleted.
+            // Looked at again: anything that came back during the pass, or that cannot be read now, is not deleted.
             var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
-            if (!local.Exists && local.MovedTo is null)
+            if (!local.Exists && local.MovedTo is null && !local.Unavailable)
             {
                 missing.Add((row, path));
             }
@@ -152,10 +204,7 @@ internal sealed partial class MountEngine
 
         var ids = missing.Select(m => m.Row.NodeId).ToHashSet();
         var top = missing.Where(m => !HasAncestorIn(m.Row, ids)).ToList();
-        var subtrees = top.Select(m => (m.Row, m.Path, Rows: Store.GetSubtree(MountId, m.Row.NodeId))).ToList();
-        var total = subtrees.Sum(s => (long)s.Rows.Count);
-
-        if (total == 0)
+        if (top.Count == 0)
         {
             if (pass.FullScan)
             {
@@ -165,15 +214,28 @@ internal sealed partial class MountEngine
             return 0;
         }
 
-        var mountTotal = Math.Max(1, Store.CountNodes(MountId) - 1);
-        if (!pass.AllowBulk && total >= _ctx.Options.BulkDeleteMinimum && total * 2 >= mountTotal)
+        var root = await _adapter.CheckRootAsync(ct).ConfigureAwait(false);
+        if (root.Status != LocalRootStatus.Ready)
         {
-            await HoldAsync(total, mountTotal, ct).ConfigureAwait(false);
+            // The view the deletions came from cannot be trusted: nothing is deleted, whatever the count.
+            Hold(top, root.Detail ?? "the mount folder cannot be vouched for");
             return 0;
         }
 
-        foreach (var (row, _, rows) in subtrees)
+        // A confirmed set is applied as it was shown; anything missing beyond it is judged on its own.
+        var confirmed = pass.Confirmed is { } set ? top.Where(m => set.Contains(m.Row.NodeId)).ToList() : [];
+        var rest = top.Except(confirmed).ToList();
+        var restTotal = rest.Sum(m => (long)Store.GetSubtree(MountId, m.Row.NodeId).Count);
+        var mountTotal = Math.Max(1, Store.CountNodes(MountId) - 1);
+        var bulk = (restTotal >= _ctx.Options.BulkDeleteMinimum && restTotal * 2 >= mountTotal)
+            || (restTotal >= NearlyAllMinimum && restTotal >= mountTotal * NearlyAllShare);
+        var apply = bulk ? confirmed : top;
+
+        var applied = 0L;
+        foreach (var (row, _) in apply)
         {
+            var rows = Store.GetSubtree(MountId, row.NodeId);
+            applied += rows.Count;
             var reachedServer = row.RemoteCreated
                 || Store.ListTransfersForNode(MountId, row.NodeId).Any(t => t.State == TransferState.Running);
             Store.InTransaction(() =>
@@ -186,14 +248,29 @@ internal sealed partial class MountEngine
             });
         }
 
-        _workSignal.Set();
-        if (pass.FullScan)
+        if (applied > 0)
+        {
+            _workSignal.Set();
+        }
+
+        if (bulk)
+        {
+            Hold(rest, string.Create(CultureInfo.InvariantCulture, $"{restTotal} of the mount's {mountTotal}"));
+        }
+        else if (pass.FullScan || pass.Confirmed is not null)
         {
             ClearHold();
         }
 
-        return (int)total;
+        return (int)applied;
     }
+
+    /// <summary>
+    /// Sends no server delete while the root cannot vouch for the local view. Checked again by the dispatcher just before
+    /// a delete goes out, because the root can go away between a pass and the send.
+    /// </summary>
+    private async Task<bool> RootVouchesForDeletesAsync(CancellationToken ct) =>
+        (await _adapter.CheckRootAsync(ct).ConfigureAwait(false)).Status == LocalRootStatus.Ready;
 
     private bool HasAncestorIn(NodeRow row, HashSet<NodeId> ids)
     {
@@ -211,27 +288,38 @@ internal sealed partial class MountEngine
         return false;
     }
 
-    private async Task HoldAsync(long total, long mountTotal, CancellationToken ct)
+    private void Hold(IReadOnlyList<(NodeRow Row, string Path)> top, string why)
     {
-        var root = await _adapter.CheckRootAsync(ct).ConfigureAwait(false);
-        var why = root.Status is LocalRootStatus.Ready or LocalRootStatus.Reset
-            ? string.Create(CultureInfo.InvariantCulture, $"{total} of the mount's {mountTotal}")
-            : root.Detail;
-        Interlocked.Exchange(ref _heldDeletes, total);
+        var total = top.Sum(m => (long)Store.GetSubtree(MountId, m.Row.NodeId).Count);
+        var ids = top.Select(m => m.Row.NodeId).ToHashSet();
+        var token = TokenFor(ids);
+        _hold = new HeldSet(total, ids, token);
         Interlocked.Exchange(ref _nextHeldRecheckMs, _ctx.NowMs + (long)_ctx.Options.RootRecheckInterval.TotalMilliseconds);
         _state = "paused";
         _error = string.Create(
             CultureInfo.InvariantCulture,
-            $"{total} files and folders are missing from '{LocalPath}' ({why}). Nothing was deleted on the server. If you deleted them, run `drive confirm-deletes {MountName}`; if not, put them back and they sync as before.");
+            $"{total} files and folders are missing from '{LocalPath}' ({why}). Nothing was deleted on the server. If you deleted them, run `drive confirm-deletes {MountName} {token}`; if not, put them back and they sync as before.");
         _log.LogWarning("{Error}", _error);
+    }
+
+    /// <summary>A short name for a held set: the same nodes give the same token, any change gives another.</summary>
+    private static string TokenFor(IEnumerable<NodeId> ids)
+    {
+        var text = string.Join(',', ids.Select(i => i.ToString()).Order(StringComparer.Ordinal));
+        return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..10];
     }
 
     private void ClearHold()
     {
-        if (Interlocked.Exchange(ref _heldDeletes, 0) > 0 && _state == "paused")
+        if (_hold is not null)
         {
-            _state = "ready";
-            _error = null;
+            _hold = null;
+            if (_state == "paused")
+            {
+                _state = "ready";
+                _error = null;
+            }
+
             _log.LogInformation("No local deletions are held for {Mount} any more.", MountName);
         }
     }
@@ -269,17 +357,17 @@ internal sealed partial class MountEngine
     /// </summary>
     private async Task SettleWrittenPlaceholderAsync(NodeRow row, string path, VersionInfo? newer, CancellationToken ct)
     {
-        var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
+        var (chunks, generation) = await HashWithGenerationAsync(path, ct).ConfigureAwait(false);
         if (newer is not null && chunks.Hash == newer.Hash)
         {
-            await AdoptAsync(row, path, newer.Id, newer.Number, newer.Hash, newer.Size, chunks, ct).ConfigureAwait(false);
+            await AdoptAsync(row, path, newer.Id, newer.Number, newer.Hash, newer.Size, chunks, generation, ct).ConfigureAwait(false);
             return;
         }
 
         if (row.VersionNumber > 0 && chunks.Hash == row.Hash)
         {
-            await AdoptAsync(row, path, row.VersionId, row.VersionNumber, row.Hash, row.Size, chunks, ct).ConfigureAwait(false);
-            if (newer is not null)
+            if (await AdoptAsync(row, path, row.VersionId, row.VersionNumber, row.Hash, row.Size, chunks, generation, ct).ConfigureAwait(false)
+                && newer is not null)
             {
                 // The old version's bytes, and the server has moved on: an ordinary clean copy losing its lease.
                 await HandleLeaseLostAsync(Store.GetNode(MountId, row.NodeId) ?? row, newer, ct).ConfigureAwait(false);
@@ -293,16 +381,37 @@ internal sealed partial class MountEngine
         await ConflictCopyAsync(row, newer, ct).ConfigureAwait(false);
     }
 
-    private async Task AdoptAsync(
-        NodeRow row, string path, VersionId? versionId, long number, ContentHash hash, long size, Chunking.FileChunks chunks, CancellationToken ct)
+    /// <summary>
+    /// Hashes the file at <paramref name="path"/> and returns the content generation those bytes had, or null when the
+    /// file changed while it was hashed (then no claim about its content can be made).
+    /// </summary>
+    private async Task<(Chunking.FileChunks Chunks, string? Generation)> HashWithGenerationAsync(string path, CancellationToken ct)
     {
-        await _adapter.MarkCleanAsync(path, ct).ConfigureAwait(false);
+        var before = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+        var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
+        var after = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+        var stable = before.Generation is not null && string.Equals(before.Generation, after.Generation, StringComparison.Ordinal);
+        return (chunks, stable ? after.Generation : null);
+    }
+
+    private async Task<bool> AdoptAsync(
+        NodeRow row, string path, VersionId? versionId, long number, ContentHash hash, long size, Chunking.FileChunks chunks, string? generation,
+        CancellationToken ct)
+    {
+        if (!await _adapter.MarkCleanAsync(path, chunks.Hash, generation, ct).ConfigureAwait(false))
+        {
+            // It changed after it was hashed: not adopted. The next look sees a written-into placeholder again.
+            QueuePath(path, TimeSpan.Zero);
+            return false;
+        }
+
         Store.InTransaction(() =>
         {
             Store.SetContent(MountId, row.NodeId, NodeState.Hot, versionId, number, hash, size, _ctx.NowMs);
             Store.ReplaceChunks(MountId, row.NodeId, ToRefs(chunks));
             Store.DeleteQueuedTransfers(MountId, row.NodeId, TransferKind.Upload);
         });
+        return true;
     }
 
     /// <summary>
