@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Stand-in for `gh api <path> [--jq expr]` that answers from JSON files in $FIXTURES, named after the
+# path below repos/<owner>/<repo>/ with slashes turned into underscores. A missing file is a 404.
+set -euo pipefail
+[[ "$1" == api ]] || { echo "fake-gh-fixtures: unexpected: $*" >&2; exit 99; }
+path="${2#repos/*/*/}"
+file="${FIXTURES:?}/${path//\//_}.json"
+jq_expr=""
+if [[ "${3:-}" == "--jq" ]]; then jq_expr="$4"; fi
+if [[ ! -f "$file" ]]; then
+  echo "gh: Not Found (HTTP 404)" >&2
+  exit 1
+fi
+if [[ -n "$jq_expr" ]]; then jq -r "$jq_expr" "$file"; else cat "$file"; fi

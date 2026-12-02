@@ -86,13 +86,15 @@ jobs:
         run: |
           set -euo pipefail
           owner="${REPO_OWNER,,}"
+          # The commit the release version is bound to; both attestations must name it.
+          commit="$(gh api "repos/${REPOSITORY}/commits/v${INPUT_VERSION}" --jq .sha)"
           echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           for image in drive-api drive-migrator; do
             name="ghcr.io/${owner}/${image}"
             digest="$(scripts/image-digest.sh "${name}:${INPUT_VERSION}")"
             gh attestation verify "oci://${name}@${digest}" --repo "${REPOSITORY}" \
-              --signer-workflow "${REPOSITORY}/.github/workflows/release.yml"
-            echo "${name}:${INPUT_VERSION} is ${digest}" >> "$GITHUB_STEP_SUMMARY"
+              --signer-workflow "${REPOSITORY}/.github/workflows/release.yml" --source-digest "${commit}"
+            echo "${name}:${INPUT_VERSION} is ${digest} (built from ${commit})" >> "$GITHUB_STEP_SUMMARY"
             case "${image}" in
               drive-api) echo "API_DIGEST=${digest}" >> "$GITHUB_ENV"; echo "API_IMAGE=${name}@${digest}" >> "$GITHUB_ENV" ;;
               drive-migrator) echo "MIGRATOR_DIGEST=${digest}" >> "$GITHUB_ENV"; echo "MIGRATOR_IMAGE=${name}@${digest}" >> "$GITHUB_ENV" ;;
@@ -109,33 +111,13 @@ jobs:
       - name: Install the containerapp extension
         run: az extension add --name containerapp --upgrade --yes --only-show-errors
 
-      # Bicep is given the digests that are running now, so it never rolls anything. The migrator digest
-      # comes from the sweep job, not the migrate job: the rollout script moves the migrate job first and
-      # the sweep job only after the migration succeeded, so after a failed run the sweep still shows the
-      # last good image and Bicep cannot drag it forward. Names come from the previous deployment's
-      # outputs; a first deployment has none, so the new digests are used.
+      # Bicep is told to keep exactly what is installed now, so only the rollout script moves anything,
+      # and only after the migration. Fails closed when the installed images can't be read as digests.
       - name: Resolve the digests Bicep should keep
         run: |
           set -euo pipefail
-          outputs="$(az deployment sub show --name "drive-${INPUT_ENVIRONMENT}" --query properties.outputs --output json 2> /dev/null || echo '{}')"
-          rg="$(jq -r '.resourceGroupName.value // empty' <<< "${outputs}")"
-          api="$(jq -r '.apiAppName.value // empty' <<< "${outputs}")"
-          sweep="$(jq -r '.sweepJobName.value // empty' <<< "${outputs}")"
-          api_digest="${API_DIGEST}"
-          migrator_digest="${MIGRATOR_DIGEST}"
-          if [[ -n "${rg}" && -n "${api}" && -n "${sweep}" ]]; then
-            image="$(az containerapp show --resource-group "${rg}" --name "${api}" \
-              --query 'properties.template.containers[0].image' --output tsv 2> /dev/null || true)"
-            if [[ "${image}" == *@sha256:* ]]; then api_digest="${image##*@}"; fi
-            image="$(az containerapp job show --resource-group "${rg}" --name "${sweep}" \
-              --query 'properties.template.containers[0].image' --output tsv 2> /dev/null || true)"
-            if [[ "${image}" == *@sha256:* ]]; then migrator_digest="${image##*@}"; fi
-          fi
-          {
-            echo "KEEP_API_DIGEST=${api_digest}"
-            echo "KEEP_MIGRATOR_DIGEST=${migrator_digest}"
-          } >> "$GITHUB_ENV"
-          echo "Bicep keeps api ${api_digest} and migrator ${migrator_digest}." | tee -a "$GITHUB_STEP_SUMMARY"
+          scripts/resolve-installed-digests.sh | tee -a "$GITHUB_ENV"
+          tail -n 2 "$GITHUB_ENV" | sed 's/^/Bicep keeps /' >> "$GITHUB_STEP_SUMMARY"
 
       # Secure parameters are only sent when asked for: each one set writes a new Key Vault secret
       # version. They go in a private file, never on the command line, and only the ones that have a value.
@@ -211,6 +193,8 @@ jobs:
 
       # Never rolls the API unless the migration execution succeeded; see the script for the exit codes.
       - name: Migrate, then roll the API
+        env:
+          REVISION_SUFFIX: d${{ github.run_id }}x${{ github.run_attempt }}
         run: scripts/deploy-migrate-and-roll.sh
 
       - name: Smoke check the public API

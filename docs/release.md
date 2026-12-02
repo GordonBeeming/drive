@@ -9,7 +9,7 @@ Three workflows do the work: `ci.yml` on every pull request and push to main, `r
    Alternatively run the Release workflow from `main` with the version as input; it creates the tag on that commit.
 3. `release.yml` then runs these jobs:
    - `version` binds the version to the commit: the tag `v1.2.3` must not exist or must already point at this commit, and a dispatched release creates the tag before anything is published. Tags are never moved, so a version can't be released from two different commits.
-   - `images` builds and pushes `ghcr.io/<owner>/drive-api` and `ghcr.io/<owner>/drive-migrator`, each tagged `1.2.3` and `latest`, with a signed provenance attestation. If the `1.2.3` tag already exists (a re-run for the same commit), the existing image is reused instead of pushed again. `latest` only points at the newest build for people who want to try it; nothing in the deploy path reads it.
+   - `images` builds and pushes `ghcr.io/<owner>/drive-api` and `ghcr.io/<owner>/drive-migrator`, each tagged `1.2.3` and `latest`, with a signed provenance attestation. If the `1.2.3` tag already exists (a re-run for the same commit), the existing image is reused instead of pushed again, and a missing attestation on it is created. Every image, new or reused, must pass `gh attestation verify` with this repository, `release.yml` as signer and the release commit as source before the job ends. `latest` only points at the newest build for people who want to try it; nothing in the deploy path reads it.
    - `cli` publishes the Native AOT `drive` binary for osx-arm64 and osx-x64.
    - `macos` joins the two into one universal binary, builds `Drive.app`, embeds the binary, signs, notarizes, staples, wraps it in a DMG, notarizes the DMG, and verifies it.
    - `release` creates the GitHub release with `Drive-1.2.3.dmg` and `SHA256SUMS`. If the release already exists it only accepts a DMG with identical bytes; assets are never replaced.
@@ -22,9 +22,9 @@ If a job fails part way, fix the cause and re-run the failed jobs. The tap push 
 
 Run the Deploy workflow from `main` (any other branch is skipped), pick the environment and give a released version. Leave `set_secrets` off for a routine deploy: no secret parameters are sent and Key Vault is untouched. Tick it to write or rotate the Key Vault secrets: the five secrets above that have a value are passed to Bicep (each becomes the parameter named in camelCase, for example `JWT_SIGNING_KEY_CURRENT` to `jwtSigningKeyCurrent`), the others are left alone, and the run fails if none is set. The what-if summary lists only the change type and resource id of each resource, never parameter values. The job:
 
-1. Resolves the version tag of each image to a digest once, verifies the digest's provenance attestation was signed by `release.yml` of this repository, and writes both digests to the job summary. Everything after this step uses digests (`name@sha256:...`), never tags.
+1. Resolves the version tag of each image to a digest once, verifies the digest's provenance attestation was signed by `release.yml` of this repository for the commit the version tag points at, and writes both digests to the job summary. Everything after this step uses digests (`name@sha256:...`), never tags.
 2. Logs in to Azure with OIDC. The federated credential's subject is `repo:<owner>/drive:environment:<environment>`.
-3. Runs `az deployment sub what-if` and writes the changes to the job summary, then `az deployment sub create`. Bicep is given the digests that are already running, so it never rolls the API. The migrator digest it keeps is the sweep job's, because the rollout script only moves the sweep job after a successful migration.
+3. Runs `az deployment sub what-if` and writes the changes to the job summary, then `az deployment sub create`. Bicep is given the digests that are already running, so it never rolls the API. The migrator digest it keeps is the sweep job's, because the rollout script only moves the sweep job after a successful migration. If the installed images can't be read as digests (a failed lookup, a tag-form image), the job stops and says how to pin them by hand; only a first-ever deployment, with no earlier deployment record, uses the new digests. The first deployment creates the API before the schema exists, so the rollout script always creates a new revision (`--revision-suffix`) once the migration has succeeded.
 4. Runs `scripts/deploy-migrate-and-roll.sh`: points the `migrate` job at the new migrator image, starts it, and polls the execution until it ends or `MIGRATE_TIMEOUT_SECONDS` (900) passes. On failure it prints the job's logs from Log Analytics and exits non-zero without touching the API. On success it moves the nightly `sweep` job to the same image, then updates the API container app and waits for the new revision to be provisioned, running and healthy.
 5. Calls `https://<API_PUBLIC_HOSTNAME>/health` through the public hostname, retrying for about a minute.
 
@@ -96,6 +96,8 @@ gh api -X POST repos/OWNER/drive/rulesets --input - <<'JSON'
 JSON
 ```
 
+`scripts/check-repo-settings.sh owner/drive` asserts all of the above through `gh api` (deployment branches on `dev`, `uat`, `prod` and `release`, required reviewers on `release`, the tag ruleset) and prints what is missing. Run it once the repository is on GitHub and after any settings change.
+
 The ruleset deliberately leaves tag creation open: the dispatched release creates its tag with `GITHUB_TOKEN`. A pushed tag is still refused by the `version` job unless its commit is on `main`.
 
 ## The tap deploy key
@@ -117,6 +119,7 @@ The cask is pushed to `GordonBeeming/homebrew-tap` with a key that can write to 
 - **Unsigned Xcode build, signed afterwards.** `xcodebuild` runs with signing off so the app is signed once, after the CLI is in. Entitlements come from each target's `CODE_SIGN_ENTITLEMENTS`; set `APP_ENTITLEMENTS` or `EXTENSION_ENTITLEMENTS` to override.
 - **Tools in the signing job are pinned.** xcodegen is downloaded from its GitHub release and checked against a SHA-256 kept in `scripts/install-xcodegen.sh`, not installed with Homebrew.
 - **Key Vault access.** Each identity gets Key Vault Secrets User on the vault, limited by a condition to its own secrets: the API reads the two JWT signing keys, the migrator job the bootstrap admin email and password, cloudflared the tunnel token. The condition matches names, so it holds even when a deployment writes no secrets.
+- **Secrets stay out of process arguments.** The Apple app password is saved into the temporary signing keychain with `notarytool store-credentials`, answered through a pseudo-terminal so it arrives on stdin, and every later `notarytool` call uses `--keychain-profile`. `security import` is the exception: it takes the `.p12` passphrase only as `-P` on the command line or through a GUI prompt, with no environment or stdin form. That one command runs on an ephemeral runner during a job that has no other concurrent steps, so nothing untrusted can read the process list, and the password is masked in logs. The password flow is tested with a stub terminal prompt, not against Apple.
 - **Provenance.** Images carry a GitHub build provenance attestation (`gh attestation verify oci://ghcr.io/<owner>/drive-api:1.2.3 --owner <owner>`). Buildx's own provenance is off so the tags stay plain single-platform manifests.
 
 ## Verify an installed build

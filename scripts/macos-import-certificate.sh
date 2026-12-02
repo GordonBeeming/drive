@@ -22,6 +22,9 @@ security create-keychain -p "$keychain_password" "$keychain"
 # Long lock timeout so the keychain does not lock mid-notarization.
 security set-keychain-settings -lut 21600 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
+# security accepts the .p12 passphrase only as -P on the command line or through a GUI prompt; it has no
+# environment variable or stdin form. This is the one place a secret is an argument. The runner is
+# ephemeral and runs one job, so nothing untrusted can inspect processes during this one command.
 security import "$p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
 
