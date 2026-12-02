@@ -1,17 +1,46 @@
 #!/usr/bin/env bash
-# Stand-in for `gh api`. FAKE_GH_TAG_SHA is the commit the tag resolves to; empty means no such tag;
-# FAKE_GH_ERROR makes the lookup fail with a non-404 error.
+# Stand-in for `gh api` that answers like GitHub's documented git refs endpoints.
+#   FAKE_GH_TAG_SHA       sha the tag ref points at; empty means no such ref
+#   FAKE_GH_TAG_TYPE      commit (default) or tag (annotated: the ref points at a tag object)
+#   FAKE_GH_TAG_OBJECT    commit the annotated tag object points at
+#   FAKE_GH_ERROR         makes the ref lookup fail with a 403
+#   FAKE_GH_CREATE        created (default), exists (422 Reference already exists), empty (409)
+# commits/<ref> answers 422 for a missing tag, as the real endpoint does, to prove it is not used.
 set -euo pipefail
 echo "$*" >> "${FAKE_GH_LOG:?}"
-if [[ "$1 $2" == "api -X" ]]; then
-  exit 0
-fi
-if [[ -n "${FAKE_GH_ERROR:-}" ]]; then
-  echo "gh: HTTP 403: rate limited" >&2
-  exit 1
-fi
-if [[ -z "${FAKE_GH_TAG_SHA:-}" ]]; then
-  echo "gh: Not Found (HTTP 404)" >&2
-  exit 1
-fi
-echo "$FAKE_GH_TAG_SHA"
+
+args=("$@")
+method=GET
+[[ "${args[1]}" == "-X" ]] && method="${args[2]}"
+path=""
+for a in "${args[@]:1}"; do
+  if [[ "$a" == repos/* ]]; then path="$a"; break; fi
+done
+jq_expr=""
+for ((i = 0; i < ${#args[@]}; i++)); do
+  [[ "${args[$i]}" == "--jq" ]] && jq_expr="${args[$((i + 1))]}"
+done
+emit() { if [[ -n "$jq_expr" ]]; then jq -r "$jq_expr" <<< "$1"; else echo "$1"; fi; }
+
+case "$method $path" in
+  "POST "*/git/refs)
+    case "${FAKE_GH_CREATE:-created}" in
+      created) exit 0 ;;
+      exists) echo "gh: Reference already exists (HTTP 422)" >&2; exit 1 ;;
+      empty) echo "gh: Git Repository is empty. (HTTP 409)" >&2; exit 1 ;;
+    esac
+    ;;
+  "GET "*/git/ref/tags/*)
+    if [[ -n "${FAKE_GH_ERROR:-}" ]]; then echo "gh: Forbidden (HTTP 403)" >&2; exit 1; fi
+    if [[ -z "${FAKE_GH_TAG_SHA:-}" ]]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+    emit "{\"ref\":\"refs/tags/v1.2.3\",\"object\":{\"type\":\"${FAKE_GH_TAG_TYPE:-commit}\",\"sha\":\"$FAKE_GH_TAG_SHA\"}}"
+    ;;
+  "GET "*/git/tags/*)
+    emit "{\"object\":{\"type\":\"commit\",\"sha\":\"${FAKE_GH_TAG_OBJECT:?}\"}}"
+    ;;
+  "GET "*/commits/*)
+    echo "gh: Validation Failed (HTTP 422)" >&2
+    exit 1
+    ;;
+  *) echo "fake-gh: unexpected: $*" >&2; exit 99 ;;
+esac

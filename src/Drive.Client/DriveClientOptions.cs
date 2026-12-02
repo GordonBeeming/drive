@@ -17,6 +17,14 @@ public sealed class DriveClientOptions
     /// </summary>
     public TimeSpan TransferTimeout { get; set; } = TimeSpan.FromMinutes(2);
 
+    /// <summary>
+    /// Limit for the batch calls (create, lease, declare, commit). A batch of hundreds of items can legitimately
+    /// take longer than an ordinary call: the server takes one write per mount at a time, so a batch can wait for
+    /// the mount lock (the server answers 503 with Retry-After when that wait runs out) before it works. This sits
+    /// well above that wait. A batch is never retried inside the client; the engine owns backoff and batch size.
+    /// </summary>
+    public TimeSpan BatchTimeout { get; set; } = TimeSpan.FromMinutes(3);
+
     /// <summary>How long the server holds a change feed request open. It is a contract constant; tests shrink it.</summary>
     public TimeSpan LongPollHold { get; set; } = TimeSpan.FromSeconds(DriveLimits.LongPollSeconds);
 
@@ -54,6 +62,7 @@ public sealed class DriveClientOptions
         ArgumentOutOfRangeException.ThrowIfLessThan(MaxAttempts, 1);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(RequestTimeout, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(TransferTimeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(BatchTimeout, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(LongPollHold, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThan(RetryBaseDelay, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThan(RetryMaxDelay, TimeSpan.Zero);

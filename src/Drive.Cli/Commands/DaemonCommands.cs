@@ -279,6 +279,8 @@ internal static class DaemonCommands
         return ExitCodes.Success;
     }
 
+    private const int MaxColdAfterDays = 36_500;
+
     internal static async Task<int> RuleSetAsync(
         CliContext context,
         string mount,
@@ -292,9 +294,10 @@ internal static class DaemonCommands
             throw new UsageException("Nothing to change. Pass --marker, --ignore or --cold-after.");
         }
 
-        if (coldAfterDays is < 0)
+        // Large enough to mean "never", small enough that the service can turn it into a time span.
+        if (coldAfterDays is < 0 or > MaxColdAfterDays)
         {
-            throw new UsageException("--cold-after must be 0 or more days.");
+            throw new UsageException($"--cold-after must be between 0 and {MaxColdAfterDays} days.");
         }
 
         if ((markers ?? []).Concat(ignores ?? []).Any(string.IsNullOrWhiteSpace))
@@ -342,7 +345,7 @@ internal static class DaemonCommands
 
         var file = new SessionStatusFile(Path.Combine(context.Paths.StateDirectory, "session.json")).Read();
         return file is { State: SessionStatus.Expired }
-            ? (false, $"session expired ({file.Message}). Run 'drive login'.")
+            ? (false, $"signed out: {file.Message} Run 'drive login'.")
             : (true, "signed in");
     }
 }

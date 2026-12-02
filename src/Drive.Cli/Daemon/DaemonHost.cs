@@ -86,6 +86,7 @@ internal sealed class DaemonHost : BackgroundService
                     delay = RetryDelay;
                 }
 
+                TrimLog();
                 await Task.Delay(delay, stoppingToken).ConfigureAwait(false);
             }
         }
@@ -120,6 +121,35 @@ internal sealed class DaemonHost : BackgroundService
             await DevDeviceBootstrap.AttachAsync(_dev, _running.Api, _choices, daemon, cancellationToken).ConfigureAwait(false);
             _running.DevAttached = true;
             _log.LogInformation("The dev mount is attached at {Folder}.", _dev.SyncFolder);
+        }
+    }
+
+    private DateTimeOffset _nextLogCheck;
+
+    /// <summary>
+    /// Keeps the service log bounded while the service runs. launchd owns the file, so it is copied and
+    /// truncated in place; the check runs about once a minute because it only needs to catch slow growth.
+    /// </summary>
+    private void TrimLog()
+    {
+        var now = _context.Clock.GetUtcNow();
+        if (now < _nextLogCheck)
+        {
+            return;
+        }
+
+        _nextLogCheck = now.AddMinutes(1);
+        try
+        {
+            LogRotation.CopyTruncateIfNeeded(_context.Paths.ServiceLogFile);
+        }
+        catch (IOException ex)
+        {
+            _log.LogWarning("Could not rotate the service log: {Message}", ex.Message);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            _log.LogWarning("Could not rotate the service log: {Message}", ex.Message);
         }
     }
 

@@ -25,9 +25,8 @@ internal static class Failure
     public static bool IsOffline(Exception ex) => ex switch
     {
         HttpRequestException => true,
-        // The API client reports "unreachable" and "no answer in time" as its own exception type. This project depends
-        // on the contracts only, so it is recognised by name; both mean the same as the network exceptions above.
-        { } e when e.GetType().FullName == "Drive.Client.DriveConnectionException" => true,
+        // The API client reports "unreachable" and "no answer in time" through the contract's marker.
+        IConnectionFailure => true,
         SocketException => true,
         TimeoutException => true,
         IOException { InnerException: SocketException } => true,

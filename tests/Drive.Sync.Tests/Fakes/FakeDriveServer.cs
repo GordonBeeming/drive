@@ -519,6 +519,10 @@ public sealed class FakeMount(MountId id, string name)
 
     public Dictionary<NodeId, FakeNode> Nodes { get; } = new() { };
 
+    public Dictionary<NodeId, long> LeaseGenerations { get; } = [];
+
+    public Dictionary<UploadSessionId, (DeviceId? PreviousHolder, long Generation)> DeclaredLeases { get; } = [];
+
     public Dictionary<ContentHash, byte[]> Chunks { get; } = [];
 
     public Dictionary<NodeId, FakeLease> Leases { get; } = [];
@@ -857,12 +861,16 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
 
         if (!m.Leases.TryGetValue(n.Id, out var lease))
         {
+            // A new grant: after another device held it, or after a release, a lapse or a revocation. The count never goes down.
+            m.LeaseGenerations[n.Id] = m.LeaseGenerations.GetValueOrDefault(n.Id) + 1;
             lease = new FakeLease { Device = Device, State = LeaseState.Held };
             m.Leases[n.Id] = lease;
         }
 
         lease.ExpiresAt = DateTimeOffset.UtcNow + server.LeaseLength;
-        return new LeaseInfo(n.Id, Device, lease.State, lease.ExpiresAt, n.Versions.Count == 0 ? null : n.Versions[^1].Info, previous);
+        return new LeaseInfo(
+            n.Id, Device, lease.State, lease.ExpiresAt, n.Versions.Count == 0 ? null : n.Versions[^1].Info, previous,
+            m.LeaseGenerations.GetValueOrDefault(n.Id));
     }
 
     public async Task<BatchLeaseResponse> RequestLeasesAsync(MountId mountId, BatchLeaseRequest request, CancellationToken cancellationToken)
@@ -1244,6 +1252,18 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
                     new DeclareIntentRequest(item.UploadSessionId, item.BaseVersion, item.Hash, item.Size, item.Chunks),
                     cancellationToken);
                 missing.AddRange(intent.MissingChunks.Where(seenMissing.Add));
+                // What the first answer said is what a replay says again, even though the lease was already ours by then.
+                lease = server.WithMount(mountId, m =>
+                {
+                    if (m.DeclaredLeases.TryGetValue(item.UploadSessionId, out var first))
+                    {
+                        return lease with { PreviousHolder = first.PreviousHolder, Generation = first.Generation };
+                    }
+
+                    m.DeclaredLeases[item.UploadSessionId] = (lease.PreviousHolder, lease.Generation);
+                    return lease;
+                });
+
                 results.Add(new BatchIntentResult(item.UploadSessionId, item.NodeId, intent.ExpiresAt, lease with { State = LeaseState.Declared, PreviousHolder = server.ReportPreviousHolder ? lease.PreviousHolder : null }, null));
             }
             catch (DriveApiException ex)

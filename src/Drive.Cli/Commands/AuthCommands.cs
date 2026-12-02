@@ -106,7 +106,12 @@ internal static class AuthCommands
             }
         }
 
-        context.Tokens.Clear();
+        // Clear under the refresh lock: a refresh answered after this must find the store empty and store nothing.
+        await using (await CredentialLock.AcquireAsync(context.Tokens, cancellationToken).ConfigureAwait(false))
+        {
+            context.Tokens.Clear();
+        }
+
         context.Console.Out.WriteLine("Signed out.");
         if (warning is not null)
         {

@@ -52,8 +52,13 @@ internal static class LoginFlow
             deviceId = registered.Device.Id;
         }
 
-        context.Tokens.Save(ToStored(tokens));
-        context.Config.Save(new DriveConfig(apiUrl.GetLeftPart(UriPartial.Authority), deviceId, deviceName));
+        // Wait out any refresh of the previous session that is still in flight, then replace it.
+        await using (await CredentialLock.AcquireAsync(context.Tokens, cancellationToken).ConfigureAwait(false))
+        {
+            context.Tokens.Save(ToStored(tokens));
+            context.Config.Save(new DriveConfig(apiUrl.GetLeftPart(UriPartial.Authority), deviceId, deviceName));
+        }
+
         return deviceId.Value;
     }
 
