@@ -465,14 +465,23 @@ internal sealed class ItemCatalog : IDisposable
         });
     }
 
-    /// <summary>Inserts or replaces a row.</summary>
+    /// <summary>
+    /// Inserts a row or updates the row with the same identifier. A different row already holding the same parent and
+    /// name is not replaced: that is a unique-index violation, so two writers that both create the same name cannot
+    /// make one of the items vanish.
+    /// </summary>
     public void Save(ItemRow row)
     {
         lock (_gate)
         {
             using var cmd = _db.CreateCommand();
             cmd.CommandText =
-                $"INSERT OR REPLACE INTO items ({Columns}) VALUES ($id,$parent,$name,$dir,$size,$version,$cv,$mv,$mtime,$clean,$cur,$hs,$ht,$sp,$sk,$su,$cs,$eid)";
+                $"INSERT INTO items ({Columns}) VALUES ($id,$parent,$name,$dir,$size,$version,$cv,$mv,$mtime,$clean,$cur,$hs,$ht,$sp,$sk,$su,$cs,$eid) "
+                + "ON CONFLICT(id) DO UPDATE SET parent = excluded.parent, name = excluded.name, is_dir = excluded.is_dir, size = excluded.size, "
+                + "version = excluded.version, content_ver = excluded.content_ver, meta_ver = excluded.meta_ver, mtime = excluded.mtime, "
+                + "clean_hash = excluded.clean_hash, cur_hash = excluded.cur_hash, hash_size = excluded.hash_size, hash_ticks = excluded.hash_ticks, "
+                + "staged_path = excluded.staged_path, staged_kind = excluded.staged_kind, staged_until = excluded.staged_until, "
+                + "change_seq = excluded.change_seq, engine_id = excluded.engine_id";
             cmd.Parameters.AddWithValue("$id", row.Id);
             cmd.Parameters.AddWithValue("$parent", row.Parent);
             cmd.Parameters.AddWithValue("$name", row.Name);

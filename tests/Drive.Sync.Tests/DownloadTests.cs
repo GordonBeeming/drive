@@ -282,7 +282,8 @@ public sealed class DownloadTests : IAsyncLifetime
         var edit = TestDevice.Random(777);
         File.WriteAllBytes(_b.PathOf("race.txt"), edit);
         release.SetResult();
-        await pull;
+        var refused = await Assert.ThrowsAsync<Drive.Sync.Engine.SyncRequestException>(() => pull);
+        Assert.Equal(Drive.Sync.Control.ControlErrors.NotLocal, refused.Code);
 
         string? copy = null;
         await TestDevice.EventuallyAsync(

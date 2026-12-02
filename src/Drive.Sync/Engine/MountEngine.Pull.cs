@@ -208,7 +208,13 @@ internal sealed partial class MountEngine
     /// </summary>
     public async Task<PullResult> PullAsync(string path, bool wait, CancellationToken ct)
     {
-        var node = FindByPath(path) ?? throw new SyncRequestException(ControlErrors.PathNotFound, $"'{path}' is not in this mount.");
+        // A placeholder appears on disk a moment before its node is stored (in that order on purpose: a crash in
+        // between leaves a placeholder nothing owns, never a stored node whose path is missing, which would read as a
+        // deletion). Whatever is applying the server's tree holds the tree lock across both, so waiting for it closes
+        // the gap for an open that names the new file.
+        var node = FindByPath(path)
+            ?? await WithTreeLockAsync(() => Task.FromResult(FindByPath(path)), ct).ConfigureAwait(false)
+            ?? throw new SyncRequestException(ControlErrors.PathNotFound, $"'{path}' is not in this mount.");
         if (_rules.IsIgnored(path))
         {
             throw new SyncRequestException(ControlErrors.BadRequest, $"'{path}' is ignored by this mount's rules.");
@@ -242,6 +248,16 @@ internal sealed partial class MountEngine
                 if (wait)
                 {
                     await HydrateNowAsync(node, path, ct).ConfigureAwait(false);
+
+                    // A hydration can end without content: another device took the file while it downloaded, or
+                    // bytes were written into the placeholder meanwhile. An open is never answered as if it had
+                    // content; it fails and can be tried again.
+                    if (Store.GetNode(MountId, node.NodeId) is not { State: NodeState.Hot or NodeState.Dirty or NodeState.Uploading })
+                    {
+                        throw new SyncRequestException(
+                            ControlErrors.NotLocal, $"'{path}' could not be made local just now (another device or another write got to it first); try again.");
+                    }
+
                     hydrated = true;
                 }
                 else
@@ -467,9 +483,12 @@ internal sealed partial class MountEngine
                 {
                     await _adapter.EvictAsync(SpecFor(path, row), ct).ConfigureAwait(false);
                 }
-                catch (ConcurrentEditException)
+                catch (IOException ex)
                 {
-                    // Written to after the look above; the adapter kept it, and the next look uploads the edit.
+                    // Not evictable now: written to after the look above (ConcurrentEditException), or the adapter has
+                    // edits of its own it has not handed over. Nothing changed; the file stays as it is and is looked
+                    // at again, which uploads an edit if there is one.
+                    _log.LogInformation(ex, "{Path} was not evicted; looking at it again.", path);
                     QueuePath(path, TimeSpan.Zero);
                     return false;
                 }

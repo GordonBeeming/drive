@@ -39,13 +39,16 @@ public sealed class RobustnessTests
     {
         var server = new FakeDriveServer { RequestBodyLimit = 9_000 };
         var mount = server.CreateMount("big");
-        await using var device = await TestDevice.StartAsync(server, "a", tweak: o => o.QuietPeriod = TimeSpan.FromMilliseconds(400));
+        await using var device = await TestDevice.StartAsync(server, "a", tweak: o => o.QuietPeriod = TimeSpan.FromSeconds(5));
         for (var i = 0; i < 60; i++)
         {
             device.Write($"dir{i % 3}/{new string('n', 60)}{i}.txt", TestDevice.Random(600_000 + i, seed: i));
         }
 
+        // Every upload is registered before any is due, then all fall due at once: one claim holds all sixty, so the
+        // first batch is always too large, however long registering them took on a busy machine.
         await device.AttachAsync(mount);
+        device.Clock.Advance(TimeSpan.FromSeconds(10));
 
         await TestDevice.EventuallyAsync(() => server.Commits == 60, "all sixty files to commit", seconds: 90);
         Assert.True(server.RefusedTooLarge > 0, "the server never saw a request that was too large");

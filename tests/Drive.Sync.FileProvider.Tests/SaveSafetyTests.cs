@@ -1,3 +1,4 @@
+using Drive.Sync.Platform;
 using Drive.Sync.FileProvider.Tests.Support;
 using Drive.Sync.FileProvider.Wire;
 using Drive.Sync.Tests.Fakes;
@@ -19,14 +20,14 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
     {
         await File.WriteAllBytesAsync(mount.System.FullPath(name), content);
         var item = await Extension.CreateAsync(WireIds.Root, name, content);
-        await TestDevice.EventuallyAsync(() => mount.ServerVersion(name) == 1, $"{name} on the server");
-        await TestDevice.EventuallyAsync(
+        await Wait.UntilAsync(() => mount.ServerVersion(name) == 1, $"{name} on the server");
+        await Wait.UntilAsync(
             () => mount.Ours.GetStatus(null, Path.Combine(mount.LinkPath, name)).Path?.State == "hot", $"{name} clean");
         return (item, name);
     }
 
     private Task PollUntilAsync(Func<bool> condition, string what) =>
-        TestDevice.EventuallyAsync(async () =>
+        Wait.UntilAsync(async () =>
         {
             await mount.Adapter.PollNowAsync();
             return condition();
@@ -41,7 +42,7 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
         // The system's callback carries the new bytes; its folder copy has not caught up.
         await Extension.ModifyContentsAsync(item.Id, saved);
 
-        await TestDevice.EventuallyAsync(() => mount.ServerVersion(name) == 2, "the acknowledged save on the server");
+        await Wait.UntilAsync(() => mount.ServerVersion(name) == 2, "the acknowledged save on the server");
         Assert.Equal(saved, mount.Server.ReadFile(mount.Mount.Id, name));
     }
 
@@ -52,7 +53,7 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         mount.Server.Hook = async (device, call, ct) =>
         {
-            if (device == mount.OurDevice && call == "UploadChunksAsync")
+            if (device == mount.OurDevice && Hooks.IsChunkUpload(call))
             {
                 await gate.Task.WaitAsync(ct);
             }
@@ -61,13 +62,13 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
         {
             var declared = mount.Server.IntentsDeclared;
             await Extension.ModifyContentsAsync(item.Id, TestDevice.Random(2400, 4));
-            await TestDevice.EventuallyAsync(() => mount.Server.IntentsDeclared > declared, "the first save to start uploading");
+            await Wait.UntilAsync(() => mount.Server.IntentsDeclared > declared, "the first save to start uploading");
             var second = TestDevice.Random(2600, 5);
 
             await Extension.ModifyContentsAsync(item.Id, second);
             gate.TrySetResult();
 
-            await TestDevice.EventuallyAsync(
+            await Wait.UntilAsync(
                 () => mount.Server.ReadFile(mount.Mount.Id, name)?.AsSpan().SequenceEqual(second) == true, "the newer save to be the server's content");
         }
         finally
@@ -89,7 +90,7 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
         var replayed = await Extension.ModifyContentsAsync(item.Id, first, item.ContentVersion);
 
         Assert.Equal(afterSecond.ContentVersion, replayed.ContentVersion);
-        await TestDevice.EventuallyAsync(
+        await Wait.UntilAsync(
             () => mount.Server.ReadFile(mount.Mount.Id, name)?.AsSpan().SequenceEqual(second) == true, "the newer save on the server");
         await Task.Delay(500);
         Assert.Equal(second, mount.Server.ReadFile(mount.Mount.Id, name));
@@ -135,7 +136,7 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
         await mount.Adapter.PollNowAsync();
         await mount.Adapter.PollNowAsync();
 
-        await TestDevice.EventuallyAsync(() => mount.ServerVersion(name) == 2, "the delivered save on the server");
+        await Wait.UntilAsync(() => mount.ServerVersion(name) == 2, "the delivered save on the server");
         Assert.Equal(saved, mount.Server.ReadFile(mount.Mount.Id, name));
     }
 
@@ -151,7 +152,7 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
         // The other device's newer version arrives and this device lets go of its copy before the late save does.
         var remote = TestDevice.Random(1600, 31);
         await mount.Server.SeedFileAsync(mount.Mount.Id, "moved-on.txt", remote, mount.Other.Id);
-        await TestDevice.EventuallyAsync(async () => (await Extension.StatAsync(id)).Item?.ContentVersion != based, "the catalog to move to the newer version");
+        await Wait.UntilAsync(async () => (await Extension.StatAsync(id)).Item?.ContentVersion != based, "the catalog to move to the newer version");
 
         var (reply, _) = await Extension.SendAsync(
             new WireRequest { Op = WireOps.Modify, Item = id, Fields = [WireFields.Contents], BaseContentVersion = based }, TestDevice.Random(1700, 32));
@@ -170,11 +171,47 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
         await File.WriteAllBytesAsync(mount.System.FullPath(name), saved);
         var evictions = mount.System.Evictions.Count;
 
-        await Assert.ThrowsAsync<IOException>(() => mount.Adapter.EvictAsync(
+        await Assert.ThrowsAsync<ConcurrentEditException>(() => mount.Adapter.EvictAsync(
             new Drive.Sync.Platform.PlaceholderSpec(name, Drive.Contracts.Nodes.NodeKind.File, 1200, 1), CancellationToken.None));
 
         Assert.Equal(evictions, mount.System.Evictions.Count);
         Assert.Equal(saved, await File.ReadAllBytesAsync(mount.System.FullPath(name)));
+    }
+
+    [Fact]
+    public async Task A_delivery_without_a_time_is_not_replaced_by_an_older_folder_copy_the_poll_saw_first()
+    {
+        var (item, name) = await CleanFileAsync("no-time.txt", TestDevice.Random(2000, 51));
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        mount.Server.Hook = async (device, call, ct) =>
+        {
+            if (device == mount.OurDevice && Hooks.IsChunkUpload(call))
+            {
+                await gate.Task.WaitAsync(ct);
+            }
+        };
+        try
+        {
+            var older = TestDevice.Random(2050, 52);
+            var newest = TestDevice.Random(2090, 53);
+            await File.WriteAllBytesAsync(mount.System.FullPath(name), older);
+            await mount.Adapter.PollNowAsync();
+            await Extension.ModifyContentsAsync(item.Id, older, item.ContentVersion);
+            await Extension.ModifyContentsAsync(item.Id, newest);
+
+            // The folder still holds the older save; looking at it must not undo the newest one.
+            await mount.Adapter.PollNowAsync();
+            await mount.Adapter.PollNowAsync();
+            gate.TrySetResult();
+
+            await Wait.UntilAsync(
+                () => mount.Server.ReadFile(mount.Mount.Id, name)?.AsSpan().SequenceEqual(newest) == true, "the newest save on the server");
+        }
+        finally
+        {
+            gate.TrySetResult();
+            mount.Server.Hook = null;
+        }
     }
 
     [Fact]
@@ -184,7 +221,7 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         mount.Server.Hook = async (device, call, ct) =>
         {
-            if (device == mount.OurDevice && call == "UploadChunksAsync")
+            if (device == mount.OurDevice && Hooks.IsChunkUpload(call))
             {
                 await gate.Task.WaitAsync(ct);
             }
@@ -194,12 +231,12 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
             var declared = mount.Server.IntentsDeclared;
             await File.WriteAllBytesAsync(mount.System.FullPath(name), TestDevice.Random(2050, 18));
             await Extension.ModifyContentsAsync(item.Id, TestDevice.Random(2050, 18), item.ContentVersion, Now());
-            await TestDevice.EventuallyAsync(() => mount.Server.IntentsDeclared > declared, "the upload to start");
+            await Wait.UntilAsync(() => mount.Server.IntentsDeclared > declared, "the upload to start");
             var newest = TestDevice.Random(2090, 19);
             await Extension.ModifyContentsAsync(item.Id, newest);
             gate.TrySetResult();
 
-            await TestDevice.EventuallyAsync(
+            await Wait.UntilAsync(
                 () => mount.Server.ReadFile(mount.Mount.Id, name)?.AsSpan().SequenceEqual(newest) == true, "the newest save on the server");
         }
         finally

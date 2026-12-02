@@ -79,7 +79,7 @@ public sealed class ConflictTests : IAsyncLifetime
     private async Task<string> HydrateAsync(string name)
     {
         await _system.ApplyChangesAsync();
-        await TestDevice.EventuallyAsync(async () =>
+        await Wait.UntilAsync(async () =>
         {
             await _system.ApplyChangesAsync();
             return File.Exists(_system.FullPath(name));
@@ -98,14 +98,14 @@ public sealed class ConflictTests : IAsyncLifetime
         var edited = TestDevice.Random(3300, 22);
         await File.WriteAllBytesAsync(_system.FullPath(name), edited);
         await _adapter.PollNowAsync();
-        await _other.Daemon.PullAsync(null, _other.PathOf(name), true, CancellationToken.None);
+        await _other.PullAsync(name);
         return edited;
     }
 
     private async Task AssertConflictInFolderAsync(string name, byte[] edited)
     {
         string? conflict = null;
-        await TestDevice.EventuallyAsync(async () =>
+        await Wait.UntilAsync(async () =>
         {
             await _system.ApplyChangesAsync();
             conflict = await ConflictNameAsync();
@@ -113,7 +113,7 @@ public sealed class ConflictTests : IAsyncLifetime
         }, "the conflict copy in the folder");
         Assert.Equal(edited, await File.ReadAllBytesAsync(_system.FullPath(conflict!)));
         Assert.False(_system.IsDataless(conflict!));
-        await TestDevice.EventuallyAsync(async () =>
+        await Wait.UntilAsync(async () =>
         {
             await _system.ApplyChangesAsync();
             return _system.IsDataless(name);
@@ -131,7 +131,7 @@ public sealed class ConflictTests : IAsyncLifetime
 
         await AssertConflictInFolderAsync("doc.txt", edited);
         var conflict = (await ConflictNameAsync()) ?? throw new InvalidOperationException("No conflict copy.");
-        await TestDevice.EventuallyAsync(
+        await Wait.UntilAsync(
             () => _server.Find(_mount.Id, conflict)?.Version is not null && _server.ReadFile(_mount.Id, conflict)?.AsSpan().SequenceEqual(edited) == true,
             "the conflict copy on the server as a new file");
         Assert.Equal(original, _server.ReadFile(_mount.Id, "doc.txt"));
@@ -146,7 +146,7 @@ public sealed class ConflictTests : IAsyncLifetime
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _server.Hook = async (device, call, ct) =>
         {
-            if (device == _device && call == "UploadChunksAsync")
+            if (device == _device && Hooks.IsChunkUpload(call))
             {
                 await gate.Task.WaitAsync(ct);
             }
@@ -162,7 +162,7 @@ public sealed class ConflictTests : IAsyncLifetime
             _server.Hook = null;
             await StartAsync();
 
-            await TestDevice.EventuallyAsync(
+            await Wait.UntilAsync(
                 () => _server.ReadFile(_mount.Id, conflict)?.AsSpan().SequenceEqual(edited) == true, "the conflict copy on the server after the restart");
             Assert.Equal(edited, await File.ReadAllBytesAsync(_system.FullPath(conflict)));
             Assert.True(_system.IsDataless("restart.txt"));
@@ -182,7 +182,7 @@ public sealed class ConflictTests : IAsyncLifetime
         var edited = await LoseTheLeaseWithAnEditAsync("slow.txt");
 
         // The system has not applied the rename: the file in the folder is still at the original name.
-        await TestDevice.EventuallyAsync(async () => await ConflictNameAsync() is not null, "the conflict item in the catalog");
+        await Wait.UntilAsync(async () => await ConflictNameAsync() is not null, "the conflict item in the catalog");
         var conflict = (await ConflictNameAsync()) ?? throw new InvalidOperationException("No conflict copy.");
         var state = await _adapter.GetStateAsync(conflict, CancellationToken.None);
         using var stream = await _adapter.OpenReadAsync(conflict, CancellationToken.None);

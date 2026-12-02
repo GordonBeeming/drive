@@ -59,6 +59,11 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private bool _disposed;
     private bool _detached;
 
+    // Requests being served (and their after-reply callbacks). Disposal waits for them, so none touches a closed catalog.
+    private readonly object _activeLock = new();
+    private int _active;
+    private TaskCompletionSource? _idle;
+
     internal FileProviderAdapter(PlatformAdapterContext context, FileProviderRuntime runtime)
     {
         _context = context;
@@ -229,6 +234,46 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         $"'{link}' already exists and is not a link to a Drive folder. Importing an existing folder into "
         + "a File Provider mount is not supported yet; move it aside or choose another path.";
 
+    /// <summary>Registers a request as running. False once the adapter is disposing, when nothing new may start.</summary>
+    private bool TryEnter()
+    {
+        lock (_activeLock)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            _active++;
+            return true;
+        }
+    }
+
+    private void Exit()
+    {
+        lock (_activeLock)
+        {
+            if (--_active == 0)
+            {
+                _idle?.TrySetResult();
+            }
+        }
+    }
+
+    private Task WaitForRequestsAsync()
+    {
+        lock (_activeLock)
+        {
+            if (_active == 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            _idle ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            return _idle.Task;
+        }
+    }
+
     /// <inheritdoc />
     public async Task DetachAsync(CancellationToken cancellationToken)
     {
@@ -296,6 +341,16 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             {
                 // Stopping.
             }
+        }
+
+        try
+        {
+            // A request that never reports it is finished must not keep a mount from stopping.
+            await WaitForRequestsAsync().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            _log.LogWarning("Requests for {Domain} were still running when it stopped.", _domain);
         }
 
         _catalog.Dispose();
@@ -657,8 +712,10 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
 
         if (row.StagedKind == StagedKind.Pending)
         {
-            _log.LogWarning("Not evicting {Path}: it holds edits the engine has not uploaded.", placeholder.Path);
-            return;
+            // Answering "done" would let the engine forget the content while the edit is still only here; failing makes it look
+            // again, find the edit, and keep it.
+            // The seam's "not evictable now": the engine looks at the file again instead of treating it as clean.
+            throw new ConcurrentEditException(placeholder.Path);
         }
 
         var domainPath = await EnsureDomainAsync(cancellationToken).ConfigureAwait(false);
@@ -671,7 +728,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
                 await ContentHash.OfFileAsync(LocalFile(domainPath, placeholder.Path), cancellationToken).ConfigureAwait(false),
                 row.CleanHash, StringComparison.Ordinal))
         {
-            throw new IOException($"'{placeholder.Path}' was changed after it was last uploaded; it is not removed.");
+            throw new ConcurrentEditException(placeholder.Path);
         }
 
         var announce = IsUnconfirmed(row);

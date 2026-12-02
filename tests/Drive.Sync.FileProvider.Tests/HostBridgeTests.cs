@@ -1,5 +1,6 @@
 using System.Net.Sockets;
 using Drive.Sync.FileProvider.Host;
+using Drive.Sync.FileProvider.Tests.Support;
 using Drive.Sync.FileProvider.Wire;
 
 namespace Drive.Sync.FileProvider.Tests;
@@ -15,7 +16,7 @@ public sealed class HostBridgeTests : IAsyncLifetime
         Directory.CreateDirectory(_dir);
         _bridge = new HostHelperBridge(new HostHelperOptions
         {
-            SocketPath = SocketPath, ConnectTimeout = TimeSpan.FromMilliseconds(400), RequestTimeout = TimeSpan.FromSeconds(10), MaxBatch = 500,
+            SocketPath = SocketPath, ConnectTimeout = TimeSpan.FromSeconds(Wait.Seconds), RequestTimeout = TimeSpan.FromSeconds(Wait.Seconds), MaxBatch = 500,
         });
         _bridge.Start();
         return Task.CompletedTask;
@@ -149,14 +150,19 @@ public sealed class HostBridgeTests : IAsyncLifetime
     [Fact]
     public async Task With_no_helper_connected_a_request_fails_after_the_connect_timeout()
     {
-        await Assert.ThrowsAsync<HostUnavailableException>(() => _bridge.SignalWorkingSetAsync("m", CancellationToken.None));
+        await using var impatient = new HostHelperBridge(new HostHelperOptions
+        {
+            SocketPath = Path.Combine(_dir, "impatient.sock"), ConnectTimeout = TimeSpan.FromMilliseconds(200),
+        });
+        impatient.Start();
+
+        await Assert.ThrowsAsync<HostUnavailableException>(() => impatient.SignalWorkingSetAsync("m", CancellationToken.None));
     }
 
     [Fact]
     public async Task A_request_made_before_the_helper_connects_is_sent_once_it_does()
     {
         var pending = _bridge.AddDomainAsync("late", "Late", CancellationToken.None);
-        await Task.Delay(100);
 
         await using var helper = await ConnectHelperAsync(_ => new HelperReply { Path = "/late" });
 
@@ -168,7 +174,7 @@ public sealed class HostBridgeTests : IAsyncLifetime
     {
         var first = await ConnectHelperAsync(_ => null);
         var held = _bridge.RemoveDomainAsync("m", CancellationToken.None);
-        await Task.Delay(100);
+        await Wait.UntilAsync(() => first.Seen.Count == 1, "the helper to have the request");
 
         await first.DisposeAsync();
 

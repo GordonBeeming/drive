@@ -89,6 +89,9 @@ public static class ControlErrors
     /// <summary>Another device is uploading the file.</summary>
     public const string PendingUpload = "pending_upload";
 
+    /// <summary>A file asked for with wait could not be made local this time (a race lost to another device or write).</summary>
+    public const string NotLocal = "not_local";
+
     /// <summary>No daemon answered on the control socket.</summary>
     public const string Unreachable = "daemon_unreachable";
 

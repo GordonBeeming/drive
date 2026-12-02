@@ -1,0 +1,59 @@
+using Drive.Sync.FileProvider.Catalog;
+using Microsoft.Data.Sqlite;
+
+namespace Drive.Sync.FileProvider.Tests;
+
+public sealed class CatalogTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "fk" + Guid.NewGuid().ToString("N")[..8]);
+    private readonly ItemCatalog _catalog;
+
+    public CatalogTests()
+    {
+        Directory.CreateDirectory(_dir);
+        _catalog = ItemCatalog.Open(Path.Combine(_dir, "c.db"));
+    }
+
+    public void Dispose()
+    {
+        _catalog.Dispose();
+        Directory.Delete(_dir, recursive: true);
+    }
+
+    private static ItemRow Row(string id, string name) => new() { Id = id, Parent = ItemCatalog.RootId, Name = name, IsDirectory = false };
+
+    [Fact]
+    public void A_second_item_under_the_same_name_is_refused_and_the_first_is_kept()
+    {
+        _catalog.Save(Row("first", "same.txt") with { Size = 10 });
+
+        Assert.Throws<SqliteException>(() => _catalog.Save(Row("second", "same.txt")));
+
+        Assert.Equal(10, _catalog.Get("first")?.Size);
+        Assert.Null(_catalog.Get("second"));
+    }
+
+    [Fact]
+    public void Saving_an_existing_identifier_updates_it_in_place()
+    {
+        _catalog.Save(Row("a", "a.txt"));
+
+        _catalog.Save(Row("a", "renamed.txt") with { Size = 5 });
+
+        var row = _catalog.Get("a");
+        Assert.Equal("renamed.txt", row?.Name);
+        Assert.Equal(5, row?.Size);
+        Assert.Single(_catalog.Children(ItemCatalog.RootId, null, 10));
+    }
+
+    [Fact]
+    public void A_new_catalog_says_it_was_created_and_an_existing_one_does_not()
+    {
+        Assert.True(_catalog.WasCreated);
+        _catalog.Dispose();
+
+        using var again = ItemCatalog.Open(Path.Combine(_dir, "c.db"));
+
+        Assert.False(again.WasCreated);
+    }
+}
