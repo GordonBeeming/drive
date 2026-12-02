@@ -3,7 +3,7 @@ using System.Collections.Concurrent;
 namespace Drive.EndToEnd.Tests.Harness;
 
 /// <summary>One request the daemon's client made, as the test harness saw it.</summary>
-public sealed record RequestRecord(string Method, string Path, int Status, long RequestBytes)
+public sealed record RequestRecord(string Method, string Path, int Status, long RequestBytes, double Seconds = 0)
 {
     // A chunk pack goes to a session or, for batches, to the mount.
     public bool IsChunkUpload => Method == "PUT" && Path.EndsWith("/chunks", StringComparison.Ordinal)
@@ -50,15 +50,18 @@ public sealed class CountingHandler(HttpMessageHandler inner) : DelegatingHandle
 
         var bytes = request.Content?.Headers.ContentLength ?? 0;
         var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
-            _records.Enqueue(new RequestRecord(request.Method.Method, path, (int)response.StatusCode, bytes));
+            _records.Enqueue(new RequestRecord(
+                request.Method.Method, path, (int)response.StatusCode, bytes, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds));
             return response;
         }
         catch (Exception)
         {
-            _records.Enqueue(new RequestRecord(request.Method.Method, path, 0, bytes));
+            _records.Enqueue(new RequestRecord(
+                request.Method.Method, path, 0, bytes, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds));
             throw;
         }
     }

@@ -75,5 +75,17 @@ internal static class Schema
         CREATE INDEX ix_transfers_due ON transfers (state, not_before, priority);
         CREATE INDEX ix_transfers_node ON transfers (mount_id, node_id);
         """,
+
+        // 2: when each hot file's lease lapses, so it can be renewed before then.
+        """
+        ALTER TABLE nodes ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX ix_nodes_lease ON nodes (mount_id, state, lease_until);
+        """,
+
+        // 3: the key under which a name counts as the same file on this machine, so a clash is an index lookup.
+        """
+        ALTER TABLE nodes ADD COLUMN name_key TEXT NOT NULL DEFAULT '';
+        CREATE INDEX ix_nodes_name_key ON nodes (mount_id, parent_id, name_key);
+        """,
     ];
 }

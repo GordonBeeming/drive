@@ -54,4 +54,58 @@ public sealed class RulesTests
         Assert.Equal(RuleSet.Defaults.RootMarkers, merged.RootMarkers);
         Assert.Equal(TimeSpan.FromDays(7), Matcher(merged).ColdAfter);
     }
+
+    [Theory]
+    [InlineData(".env", true)]
+    [InlineData("app/.env", true)]
+    [InlineData("a/b/c/.env", true)]
+    [InlineData("app/env", false)]
+    public void A_double_star_prefix_matches_at_the_top_of_the_mount_too(string path, bool ignored)
+    {
+        Assert.Equal(ignored, Matcher(new RuleSet(IgnoreGlobs: ["**/.env"])).IsIgnored(path));
+    }
+
+    [Theory]
+    [InlineData("node_modules/x.js", true)]
+    [InlineData("packages/web/node_modules/x.js", true)]
+    [InlineData("src/node_modules", true)]
+    [InlineData("src/my_node_modules/x.js", false)]
+    public void A_name_with_a_trailing_slash_means_a_folder_of_that_name_at_any_depth(string path, bool ignored)
+    {
+        Assert.Equal(ignored, Matcher(new RuleSet(IgnoreGlobs: ["node_modules/"])).IsIgnored(path));
+    }
+
+    [Theory]
+    [InlineData("build/out/a.o", true)]
+    [InlineData("src/build/out/a.o", false)]
+    [InlineData("/dist/x.js", false)]
+    public void A_pattern_with_a_slash_inside_it_is_matched_from_the_top_of_the_mount(string path, bool ignored)
+    {
+        Assert.Equal(ignored, Matcher(new RuleSet(IgnoreGlobs: ["build/out"])).IsIgnored(path));
+    }
+
+    [Fact]
+    public void A_pattern_with_a_nested_path_after_a_double_star_matches_wherever_that_path_occurs()
+    {
+        var matcher = Matcher(new RuleSet(IgnoreGlobs: ["**/target/debug"]));
+
+        Assert.True(matcher.IsIgnored("target/debug/x"));
+        Assert.True(matcher.IsIgnored("crates/a/target/debug/x"));
+        Assert.False(matcher.IsIgnored("crates/a/target/release/x"));
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(36_501)]
+    [InlineData(int.MaxValue)]
+    public void A_cold_after_age_that_cannot_be_a_time_span_is_refused_before_it_is_stored(int days)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RuleSet(ColdAfterDays: days).Validate());
+    }
+
+    [Fact]
+    public void A_huge_stored_age_still_builds_a_matcher()
+    {
+        Assert.Equal(TimeSpan.FromDays(36_500), Matcher(new RuleSet(ColdAfterDays: int.MaxValue)).ColdAfter);
+    }
 }

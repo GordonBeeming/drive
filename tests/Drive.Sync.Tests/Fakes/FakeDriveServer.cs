@@ -87,10 +87,86 @@ public sealed class FakeDriveServer
         }
     }
 
+    /// <summary>
+    /// Whether a batch declare names the device it took a lease from. The real route has not always done so; a test
+    /// turns it off to show the engine does not depend on it.
+    /// </summary>
+    public bool ReportPreviousHolder { get; set; } = true;
+
+    /// <summary>Adds <paramref name="count"/> empty files to a folder in one step, for tests that need a very wide folder.</summary>
+    public void SeedManyEmptyFiles(MountId mount, string folder, int count)
+    {
+        lock (_gate)
+        {
+            var m = _mounts[mount];
+            var actor = DeviceId.From(Guid.Empty);
+            var parent = m.EnsureFolder(m.Nodes[m.RootId], folder, actor);
+            for (var i = 0; i < count; i++)
+            {
+                var node = new FakeNode(NodeId.New(), parent.Id, $"file-{i:000000}.txt", NodeKind.File);
+                m.Nodes[node.Id] = node;
+                m.Append(ChangeKind.NodeCreated, actor, node.Id, parent.Id, node.Name, NodeKind.File, null, null);
+                var version = new VersionInfo(VersionId.New(), node.Id, 1, ContentHash.Compute([]), 0, actor, DateTimeOffset.UtcNow);
+                node.Versions.Add(new FakeVersion(version, []));
+                m.Append(ChangeKind.VersionCommitted, actor, node.Id, null, null, null, version, null);
+            }
+        }
+    }
+
+    /// <summary>How long a lease lasts before the sweep may take it back. The real one is 24 hours.</summary>
+    public TimeSpan LeaseLength { get; set; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>The server's sweep: takes back every held lease that has lapsed and says so on the feed, naming no device.</summary>
+    public int SweepLapsedLeases(MountId mount)
+    {
+        lock (_gate)
+        {
+            var m = _mounts[mount];
+            var lapsed = m.Leases.Where(kv => kv.Value.State == LeaseState.Held && kv.Value.ExpiresAt < DateTimeOffset.UtcNow).ToList();
+            foreach (var (node, lease) in lapsed)
+            {
+                m.Leases.Remove(node);
+                m.Append(ChangeKind.LeaseRevoked, DeviceId.From(Guid.Empty), node, null, null, null, null, lease.Device);
+            }
+
+            return lapsed.Count;
+        }
+    }
+
     /// <summary>The largest request body the server accepts, as serialized JSON. The real limit is 8 MiB.</summary>
     public int RequestBodyLimit { get; set; } = DriveLimits.RequestMaxBytes;
 
     public int RefusedTooLarge { get; private set; }
+
+    /// <summary>How long change feed answers are held back before they are returned, to simulate a feed that is behind.</summary>
+    public TimeSpan FeedDelay { get; set; }
+
+    private int _writesInFlight;
+
+    /// <summary>The most mount writes (batches, deletes, renames, leases) the server had in flight at the same moment.</summary>
+    public int MaxConcurrentWrites { get; private set; }
+
+    internal IDisposable TrackWrite()
+    {
+        lock (_gate)
+        {
+            _writesInFlight++;
+            MaxConcurrentWrites = Math.Max(MaxConcurrentWrites, _writesInFlight);
+        }
+
+        return new WriteScope(this);
+    }
+
+    private sealed class WriteScope(FakeDriveServer server) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (server._gate)
+            {
+                server._writesInFlight--;
+            }
+        }
+    }
 
     internal void NoteTooLarge()
     {
@@ -443,6 +519,10 @@ public sealed class FakeMount(MountId id, string name)
 
     public Dictionary<NodeId, FakeNode> Nodes { get; } = new() { };
 
+    public Dictionary<NodeId, long> LeaseGenerations { get; } = [];
+
+    public Dictionary<UploadSessionId, (DeviceId? PreviousHolder, long Generation)> DeclaredLeases { get; } = [];
+
     public Dictionary<ContentHash, byte[]> Chunks { get; } = [];
 
     public Dictionary<NodeId, FakeLease> Leases { get; } = [];
@@ -519,7 +599,6 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
         }
     }
 
-    private static readonly TimeSpan LeaseLength = TimeSpan.FromMinutes(10);
 
     public DeviceId Device { get; } = device;
 
@@ -721,6 +800,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
 
         if (wait is null)
         {
+            await DelayFeedAsync(cancellationToken);
             return page;
         }
 
@@ -733,6 +813,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
             // Nothing arrived while the request was held open.
         }
 
+        await DelayFeedAsync(cancellationToken);
         return server.WithMount(mountId, m =>
         {
             var items = m.Changes.Where(c => c.Seq > since).Take(DriveLimits.PageSize).ToList();
@@ -741,6 +822,14 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
                 ? new ChangePage([], since, head, false)
                 : new ChangePage(items, items[^1].Seq, head, items[^1].Seq < head);
         });
+    }
+
+    private async Task DelayFeedAsync(CancellationToken ct)
+    {
+        if (server.FeedDelay > TimeSpan.Zero)
+        {
+            await Task.Delay(server.FeedDelay, ct);
+        }
     }
 
     public async Task<LeaseInfo> RequestLeaseAsync(NodeId nodeId, CancellationToken cancellationToken)
@@ -772,12 +861,16 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
 
         if (!m.Leases.TryGetValue(n.Id, out var lease))
         {
+            // A new grant: after another device held it, or after a release, a lapse or a revocation. The count never goes down.
+            m.LeaseGenerations[n.Id] = m.LeaseGenerations.GetValueOrDefault(n.Id) + 1;
             lease = new FakeLease { Device = Device, State = LeaseState.Held };
             m.Leases[n.Id] = lease;
         }
 
-        lease.ExpiresAt = DateTimeOffset.UtcNow + LeaseLength;
-        return new LeaseInfo(n.Id, Device, lease.State, lease.ExpiresAt, n.Versions.Count == 0 ? null : n.Versions[^1].Info, previous);
+        lease.ExpiresAt = DateTimeOffset.UtcNow + server.LeaseLength;
+        return new LeaseInfo(
+            n.Id, Device, lease.State, lease.ExpiresAt, n.Versions.Count == 0 ? null : n.Versions[^1].Info, previous,
+            m.LeaseGenerations.GetValueOrDefault(n.Id));
     }
 
     public async Task<BatchLeaseResponse> RequestLeasesAsync(MountId mountId, BatchLeaseRequest request, CancellationToken cancellationToken)
@@ -1093,6 +1186,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<BatchCreateNodesResponse> CreateNodesAsync(MountId mountId, BatchCreateNodesRequest request, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(CreateNodesAsync), cancellationToken);
+        using var write = server.TrackWrite();
         if (request.Items.Count > DriveLimits.BatchNodesMax)
         {
             throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
@@ -1119,6 +1213,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<BatchDeclareIntentsResponse> DeclareIntentsAsync(MountId mountId, BatchDeclareIntentsRequest request, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(DeclareIntentsAsync), cancellationToken);
+        using var write = server.TrackWrite();
         if (request.Items.Count > DriveLimits.BatchIntentsMax || request.Items.Sum(i => i.Chunks.Count) > DriveLimits.BatchChunkRefsMax)
         {
             throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
@@ -1157,7 +1252,19 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
                     new DeclareIntentRequest(item.UploadSessionId, item.BaseVersion, item.Hash, item.Size, item.Chunks),
                     cancellationToken);
                 missing.AddRange(intent.MissingChunks.Where(seenMissing.Add));
-                results.Add(new BatchIntentResult(item.UploadSessionId, item.NodeId, intent.ExpiresAt, lease with { State = LeaseState.Declared }, null));
+                // What the first answer said is what a replay says again, even though the lease was already ours by then.
+                lease = server.WithMount(mountId, m =>
+                {
+                    if (m.DeclaredLeases.TryGetValue(item.UploadSessionId, out var first))
+                    {
+                        return lease with { PreviousHolder = first.PreviousHolder, Generation = first.Generation };
+                    }
+
+                    m.DeclaredLeases[item.UploadSessionId] = (lease.PreviousHolder, lease.Generation);
+                    return lease;
+                });
+
+                results.Add(new BatchIntentResult(item.UploadSessionId, item.NodeId, intent.ExpiresAt, lease with { State = LeaseState.Declared, PreviousHolder = server.ReportPreviousHolder ? lease.PreviousHolder : null }, null));
             }
             catch (DriveApiException ex)
             {
@@ -1171,6 +1278,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<BatchCommitResponse> CommitUploadsAsync(MountId mountId, BatchCommitRequest request, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(CommitUploadsAsync), cancellationToken);
+        using var write = server.TrackWrite();
         if (request.UploadSessionIds.Count > DriveLimits.BatchCommitMax)
         {
             throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);

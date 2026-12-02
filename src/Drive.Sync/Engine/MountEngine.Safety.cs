@@ -260,7 +260,7 @@ internal sealed partial class MountEngine
                 Store.DeleteNodes(MountId, rows.Select(r => r.NodeId));
                 if (reachedServer)
                 {
-                    Store.Enqueue(MountId, TransferKind.Delete, row.NodeId, 1, _ctx.NowMs);
+                    Store.Enqueue(MountId, TransferKind.Delete, row.NodeId, 1, _ctx.NowMs, FreedKey(row.ParentId, row.Name));
                 }
             });
         }
@@ -460,13 +460,8 @@ internal sealed partial class MountEngine
     // ---- names this file system cannot tell apart ----
 
     /// <summary>A sibling, other than <paramref name="self"/>, whose name is the same file here as <paramref name="name"/>.</summary>
-    private NodeRow? FindTwin(NodeId parentId, string name, NodeId self)
-    {
-        var key = _adapter.NameKey(name);
-        return Store.ListChildren(MountId, parentId).FirstOrDefault(c =>
-            c.NodeId != self && c.State != NodeState.Collided && !string.Equals(c.Name, name, StringComparison.Ordinal)
-            && string.Equals(_adapter.NameKey(c.Name), key, StringComparison.Ordinal));
-    }
+    private NodeRow? FindTwin(NodeId parentId, string name, NodeId self) =>
+        Store.FindByNameKey(MountId, parentId, _adapter.NameKey(name), name, self);
 
     private void LogCollided(string path, NodeRow twin)
     {
