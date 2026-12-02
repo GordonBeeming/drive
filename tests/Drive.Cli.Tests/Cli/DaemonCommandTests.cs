@@ -49,7 +49,7 @@ public sealed class DaemonCommandTests
 
         Assert.Equal(0, await cli.RunAsync("status"));
 
-        Assert.Contains("session expired (The refresh token was revoked.)", cli.Console.StdOut);
+        Assert.Contains("signed out: The refresh token was revoked. Run \'drive login\'.", cli.Console.StdOut);
     }
 
     [Fact]

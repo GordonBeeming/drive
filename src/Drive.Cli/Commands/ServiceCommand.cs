@@ -185,7 +185,17 @@ internal static class ServiceCommand
             context.Console.Out.WriteLine($"Last exit: {code}");
         }
 
+        if (report.BinaryPath is not null)
+        {
+            context.Console.Out.WriteLine($"Binary:    {report.BinaryPath}{(report.BinaryExists ? string.Empty : " (missing)")}");
+        }
+
         context.Console.Out.WriteLine($"Log:       {report.LogFile}");
+        if (!report.BinaryExists)
+        {
+            context.Console.Error.WriteLine("warning: the service points at a binary that no longer exists. Run 'drive service install' to repair it.");
+        }
+
         return ExitCodes.Success;
     }
 

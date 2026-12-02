@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace Drive.Client.Storage;
@@ -28,9 +29,10 @@ public sealed class FileTokenStore(string path) : ITokenStore
                     $"The token file '{FilePath}' is readable by other users. Run 'chmod 600' on it or sign in again.");
             }
 
+            byte[]? bytes = null;
             try
             {
-                var bytes = File.ReadAllBytes(FilePath);
+                bytes = File.ReadAllBytes(FilePath);
                 return JsonSerializer.Deserialize(bytes, ClientJsonContext.Default.StoredTokens)
                     ?? throw new TokenStoreException($"The token file '{FilePath}' is empty. Sign in again.");
             }
@@ -41,6 +43,13 @@ public sealed class FileTokenStore(string path) : ITokenStore
             catch (IOException ex)
             {
                 throw new TokenStoreException($"The token file '{FilePath}' cannot be read.", ex);
+            }
+            finally
+            {
+                if (bytes is not null)
+                {
+                    CryptographicOperations.ZeroMemory(bytes);
+                }
             }
         }
     }
@@ -58,6 +67,10 @@ public sealed class FileTokenStore(string path) : ITokenStore
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 throw new TokenStoreException($"The token file '{FilePath}' cannot be written.", ex);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(bytes);
             }
         }
     }

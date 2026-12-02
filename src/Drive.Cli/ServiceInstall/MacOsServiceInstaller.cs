@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Xml.Linq;
 using System.Runtime.InteropServices;
 using Drive.Client.Storage;
 using Drive.Contracts;
@@ -30,8 +31,7 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
     public async Task InstallAsync(ServiceInstallRequest request, CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(options.LaunchAgentsDirectory);
-        Directory.CreateDirectory(options.Paths.LogsDirectory);
-        LogRotation.RotateIfNeeded(options.Paths.ServiceLogFile);
+        PrepareLog();
 
         var environment = new Dictionary<string, string>(StringComparer.Ordinal);
         if (!string.IsNullOrEmpty(request.StateDirectoryOverride))
@@ -81,7 +81,15 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
             throw new ServiceInstallException("The service is not installed. Run 'drive service install' first.");
         }
 
-        LogRotation.RotateIfNeeded(options.Paths.ServiceLogFile);
+        // A plist that names a binary which has since moved (an upgrade, a removed app) would be loaded and then
+        // fail to launch every ten seconds with nothing on screen, so say so here instead.
+        if (InstalledBinary() is { } binary && !File.Exists(binary))
+        {
+            throw new ServiceInstallException(
+                $"The service is set to run '{binary}', which no longer exists (moved or upgraded). Run 'drive service install' to point it at this install.");
+        }
+
+        PrepareLog();
 
         if (!await IsLoadedAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -111,6 +119,7 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
         var print = await runner.RunAsync(Launchctl, ["print", options.Target], cancellationToken).ConfigureAwait(false);
         var state = print.Succeeded ? LaunchctlPrint.Parse(print.StandardOutput) : null;
 
+        var binary = installed ? InstalledBinary() : null;
         return new ServiceStatusReport(
             options.Label,
             installed,
@@ -119,7 +128,57 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
             state?.Pid,
             state?.LastExitCode,
             options.PlistPath,
-            options.Paths.ServiceLogFile);
+            options.Paths.ServiceLogFile,
+            binary,
+            binary is null || File.Exists(binary));
+    }
+
+    /// <summary>The binary the installed plist runs, read back from the file launchd will use. Null when unreadable.</summary>
+    internal string? InstalledBinary()
+    {
+        try
+        {
+            var plist = XDocument.Load(options.PlistPath);
+            var keys = plist.Descendants("key");
+            var arguments = keys.FirstOrDefault(k => k.Value == "ProgramArguments")?.ElementsAfterSelf().FirstOrDefault();
+            return arguments?.Elements("string").FirstOrDefault()?.Value;
+        }
+        catch (Exception ex) when (ex is IOException or System.Xml.XmlException)
+        {
+            // A missing or damaged plist is reported by status as not installed or not loadable; this is only a hint.
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Rotates the log if it is large, then makes sure the folder and file are readable by this user only.
+    /// launchd creates a missing log with the default mode, which would let other users read file names and
+    /// errors from the sync service, so the file exists first with the right mode.
+    /// </summary>
+    private void PrepareLog()
+    {
+        var logs = options.Paths.LogsDirectory;
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(logs);
+            LogRotation.RotateIfNeeded(options.Paths.ServiceLogFile);
+            return;
+        }
+
+        const UnixFileMode folderMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        Directory.CreateDirectory(logs, folderMode);
+        File.SetUnixFileMode(logs, folderMode);
+        LogRotation.RotateIfNeeded(options.Paths.ServiceLogFile);
+
+        var file = options.Paths.ServiceLogFile;
+        if (!File.Exists(file))
+        {
+            using var created = new FileStream(
+                file,
+                new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.ReadWrite, UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite });
+        }
+
+        File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
     /// <summary>The numeric id of the user running this process, which names their launchd GUI domain.</summary>

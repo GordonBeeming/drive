@@ -31,7 +31,9 @@ internal sealed record ServiceStatusReport(
     int? Pid,
     int? LastExitCode,
     string DefinitionPath,
-    string LogFile);
+    string LogFile,
+    string? BinaryPath = null,
+    bool BinaryExists = true);
 
 /// <summary>A service operation failed or is not available on this platform. The message is for the user.</summary>
 internal sealed class ServiceInstallException : Exception
