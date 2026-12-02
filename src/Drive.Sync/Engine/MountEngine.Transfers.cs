@@ -171,7 +171,7 @@ internal sealed partial class MountEngine
         {
             try
             {
-                var response = await Api.RequestLeasesAsync(MountId, new BatchLeaseRequest(slice), ct).ConfigureAwait(false);
+                var response = await MountWriteAsync(() => Api.RequestLeasesAsync(MountId, new BatchLeaseRequest(slice), ct), 0, ct).ConfigureAwait(false);
                 foreach (var item in response.Items)
                 {
                     result[item.NodeId] = new PrefetchedLease(item.Lease, item.ErrorCode);
@@ -216,7 +216,7 @@ internal sealed partial class MountEngine
 
         try
         {
-            return await Api.RequestLeaseAsync(nodeId, ct).ConfigureAwait(false);
+            return await MountWriteAsync(() => Api.RequestLeaseAsync(nodeId, ct), 0, ct, urgent: true).ConfigureAwait(false);
         }
         catch (DriveApiException ex) when (ex.Code == ErrorCodes.PendingUpload)
         {
@@ -245,7 +245,11 @@ internal sealed partial class MountEngine
                         await DownloadAsync(prefetched, transfer, ct).ConfigureAwait(false);
                         break;
                     case TransferKind.Delete:
-                        await Api.DeleteNodeAsync(transfer.NodeId, ct).ConfigureAwait(false);
+                        await MountWriteAsync(async () =>
+                        {
+                            await Api.DeleteNodeAsync(transfer.NodeId, ct).ConfigureAwait(false);
+                            return 0;
+                        }, 0, ct).ConfigureAwait(false);
                         break;
                     case TransferKind.Rename:
                         await RenameRemoteAsync(transfer, ct).ConfigureAwait(false);
@@ -391,7 +395,7 @@ internal sealed partial class MountEngine
 
             try
             {
-                await Api.UpdateNodeAsync(row.NodeId, new UpdateNodeRequest(row.Name, parentId), ct).ConfigureAwait(false);
+                await MountWriteAsync(() => Api.UpdateNodeAsync(row.NodeId, new UpdateNodeRequest(row.Name, parentId), ct), 0, ct).ConfigureAwait(false);
                 return;
             }
             catch (DriveApiException ex) when (ex.Code == ErrorCodes.NotFound)

@@ -92,6 +92,33 @@ public sealed class FakeDriveServer
 
     public int RefusedTooLarge { get; private set; }
 
+    private int _writesInFlight;
+
+    /// <summary>The most mount writes (batches, deletes, renames, leases) the server had in flight at the same moment.</summary>
+    public int MaxConcurrentWrites { get; private set; }
+
+    internal IDisposable TrackWrite()
+    {
+        lock (_gate)
+        {
+            _writesInFlight++;
+            MaxConcurrentWrites = Math.Max(MaxConcurrentWrites, _writesInFlight);
+        }
+
+        return new WriteScope(this);
+    }
+
+    private sealed class WriteScope(FakeDriveServer server) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (server._gate)
+            {
+                server._writesInFlight--;
+            }
+        }
+    }
+
     internal void NoteTooLarge()
     {
         lock (_gate)
@@ -1093,6 +1120,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<BatchCreateNodesResponse> CreateNodesAsync(MountId mountId, BatchCreateNodesRequest request, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(CreateNodesAsync), cancellationToken);
+        using var write = server.TrackWrite();
         if (request.Items.Count > DriveLimits.BatchNodesMax)
         {
             throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
@@ -1119,6 +1147,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<BatchDeclareIntentsResponse> DeclareIntentsAsync(MountId mountId, BatchDeclareIntentsRequest request, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(DeclareIntentsAsync), cancellationToken);
+        using var write = server.TrackWrite();
         if (request.Items.Count > DriveLimits.BatchIntentsMax || request.Items.Sum(i => i.Chunks.Count) > DriveLimits.BatchChunkRefsMax)
         {
             throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
@@ -1171,6 +1200,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     public async Task<BatchCommitResponse> CommitUploadsAsync(MountId mountId, BatchCommitRequest request, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(CommitUploadsAsync), cancellationToken);
+        using var write = server.TrackWrite();
         if (request.UploadSessionIds.Count > DriveLimits.BatchCommitMax)
         {
             throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);

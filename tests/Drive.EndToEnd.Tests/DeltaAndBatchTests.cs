@@ -71,6 +71,12 @@ public sealed class DeltaAndBatchTests(E2EHost host, ITestOutputHelper output)
 
         var h = s.A.Handler;
         var counts = (s, h.Count(r => r.IsLease), h.Count(r => r.IsIntent), h.Count(r => r.IsChunkUpload), h.Count(r => r.IsCommit), h.Count(r => !r.IsFeed));
+        foreach (var group in h.Records.Where(r => !r.IsFeed).GroupBy(r => r.Method + " " + System.Text.RegularExpressions.Regex.Replace(r.Path, "[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{64}", "{id}")))
+        {
+            var times = group.Select(r => r.Seconds).Order().ToList();
+            output.WriteLine($"  {group.Key}: {times.Count} calls, median {times[times.Count / 2]:0.00}s, max {times[^1]:0.00}s, total {times.Sum():0.0}s, statuses {string.Join(",", group.Select(r => r.Status).Distinct())}");
+        }
+
         output.WriteLine($"{Files} files: {counts.Item2} lease calls, {counts.Item3} intents, {counts.Item4} chunk uploads, {counts.Item5} commits, {counts.Item6} non-feed requests");
         return counts;
     }

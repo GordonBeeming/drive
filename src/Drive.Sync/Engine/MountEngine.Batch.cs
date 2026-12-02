@@ -33,6 +33,45 @@ internal sealed partial class MountEngine
     // batch is halved.
     private const long RequestBudgetBytes = 6L * 1024 * 1024;
 
+    private static readonly TimeSpan SlowCall = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan QuickCall = TimeSpan.FromSeconds(2);
+
+    /// <summary>Items per batch call right now: between 10 and the API's limit, adapted to how fast calls are answered.</summary>
+    private int BatchCap => Math.Clamp(Volatile.Read(ref _batchCap), 10, DriveLimits.BatchIntentsMax);
+
+    /// <summary>
+    /// Runs one write to the mount on its own: the API serialises writes per mount, so sending another while one is in
+    /// flight only makes it queue on the server. When <paramref name="items"/> is given the call's duration moves the batch size.
+    /// </summary>
+    private async Task<T> MountWriteAsync<T>(Func<Task<T>> call, int items, CancellationToken ct, bool urgent = false)
+    {
+        // A call for a handful of files, or any single write, is what a person is waiting for: it goes ahead of queued batches.
+        await _mountWrites.WaitAsync(urgent || items <= 5, ct).ConfigureAwait(false);
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
+        {
+            return await call().ConfigureAwait(false);
+        }
+        finally
+        {
+            var took = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            if (items > 0)
+            {
+                var cap = BatchCap;
+                if (took > SlowCall)
+                {
+                    Volatile.Write(ref _batchCap, Math.Max(10, cap / 2));
+                }
+                else if (took < QuickCall && items >= cap)
+                {
+                    Volatile.Write(ref _batchCap, Math.Min(DriveLimits.BatchIntentsMax, cap * 2));
+                }
+            }
+
+            _mountWrites.Release();
+        }
+    }
+
     private static long EstimateBytes(string name, int chunks) => 400 + (6L * name.Length) + (130L * chunks);
 
     private static bool IsTooLarge(DriveApiException ex) => ex.Code == ErrorCodes.LimitExceeded || ex.Status == 413;
@@ -141,7 +180,7 @@ internal sealed partial class MountEngine
 
         items = await CreateFoldersAsync(folderTransfers, items, state, ct).ConfigureAwait(false);
 
-        foreach (var group in GroupForUpload(items))
+        foreach (var group in GroupForUpload(items, BatchCap))
         {
             await UploadGroupAsync(group, state, ct).ConfigureAwait(false);
         }
@@ -317,7 +356,7 @@ internal sealed partial class MountEngine
                 .Select(x => x.Row ?? throw new InvalidOperationException())
                 .ToList();
             needed.Clear();
-            foreach (var slice in SliceByBytes(ordered))
+            foreach (var slice in SliceByBytes(ordered, BatchCap))
             {
                 var results = await CreateNodesSplitAsync(slice, ct).ConfigureAwait(false);
                 for (var i = 0; i < slice.Length; i++)
@@ -388,14 +427,14 @@ internal sealed partial class MountEngine
         return usable;
     }
 
-    private static IEnumerable<NodeRow[]> SliceByBytes(IReadOnlyList<NodeRow> nodes)
+    private static IEnumerable<NodeRow[]> SliceByBytes(IReadOnlyList<NodeRow> nodes, int cap)
     {
         var slice = new List<NodeRow>();
         var bytes = 0L;
         foreach (var node in nodes)
         {
             var size = EstimateBytes(node.Name, 0);
-            if (slice.Count > 0 && (slice.Count >= DriveLimits.BatchNodesMax || bytes + size > RequestBudgetBytes))
+            if (slice.Count > 0 && (slice.Count >= Math.Min(cap, DriveLimits.BatchNodesMax) || bytes + size > RequestBudgetBytes))
             {
                 yield return [.. slice];
                 slice.Clear();
@@ -419,7 +458,7 @@ internal sealed partial class MountEngine
         {
             var request = new BatchCreateNodesRequest(
                 slice.Select(n => new CreateNodeRequest(n.NodeId, n.ParentId ?? RootId, n.Name, n.Kind)).ToList());
-            return [.. (await Api.CreateNodesAsync(MountId, request, ct).ConfigureAwait(false)).Items];
+            return [.. (await MountWriteAsync(() => Api.CreateNodesAsync(MountId, request, ct), slice.Length, ct).ConfigureAwait(false)).Items];
         }
         catch (DriveApiException ex) when (IsTooLarge(ex))
         {
@@ -437,7 +476,7 @@ internal sealed partial class MountEngine
 
     // ---- declare, send, commit ----
 
-    private static IEnumerable<List<UploadItem>> GroupForUpload(IReadOnlyList<UploadItem> items)
+    private static IEnumerable<List<UploadItem>> GroupForUpload(IReadOnlyList<UploadItem> items, int cap)
     {
         var group = new List<UploadItem>();
         var refs = 0;
@@ -447,7 +486,7 @@ internal sealed partial class MountEngine
         {
             var big = item.Chunks.Size >= LargeFileBytes;
             var itemBody = EstimateBytes(item.Node.Name, item.Plan.Chunks.Count);
-            var wouldOverflow = group.Count >= DriveLimits.BatchIntentsMax
+            var wouldOverflow = group.Count >= cap
                 || refs + item.Plan.Chunks.Count > DriveLimits.BatchChunkRefsMax
                 || bytes + item.Chunks.Size > BatchContentBytes
                 || body + itemBody > RequestBudgetBytes;
@@ -494,7 +533,7 @@ internal sealed partial class MountEngine
         BatchDeclareIntentsResponse response;
         try
         {
-            response = await Api.DeclareIntentsAsync(MountId, request, ct).ConfigureAwait(false);
+            response = await MountWriteAsync(() => Api.DeclareIntentsAsync(MountId, request, ct), group.Count, ct).ConfigureAwait(false);
         }
         catch (DriveApiException ex) when (IsTooLarge(ex))
         {
@@ -811,10 +850,12 @@ internal sealed partial class MountEngine
         for (var round = 0; round <= ChunksMissingRounds && pending.Count > 0; round++)
         {
             var again = new List<(UploadItem Item, IReadOnlyList<ContentHash> Missing)>();
-            foreach (var slice in pending.Chunk(DriveLimits.BatchCommitMax))
+            foreach (var slice in pending.Chunk(Math.Min(BatchCap, DriveLimits.BatchCommitMax)))
             {
-                var response = await Api.CommitUploadsAsync(
-                    MountId, new BatchCommitRequest(slice.Select(i => i.Plan.SessionId).ToList()), ct).ConfigureAwait(false);
+                var response = await MountWriteAsync(
+                    () => Api.CommitUploadsAsync(MountId, new BatchCommitRequest(slice.Select(i => i.Plan.SessionId).ToList()), ct),
+                    slice.Length,
+                    ct).ConfigureAwait(false);
                 for (var i = 0; i < slice.Length; i++)
                 {
                     var item = slice[i];

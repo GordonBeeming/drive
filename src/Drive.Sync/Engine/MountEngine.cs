@@ -46,6 +46,13 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private volatile string? _error;
     private volatile MountRole _role = MountRole.Owner;
     private volatile bool _signedOut;
+
+    // The API runs every write to a mount one at a time, holding the mount's row for the whole transaction, so two
+    // batches sent at once make the second wait inside the server until its own 30 second command timeout. The engine
+    // therefore sends one write at a time per mount and waits its turn here, where a wait costs nothing. How many items
+    // go in one call follows how long the last one took, so a busy server gets calls it can answer in seconds.
+    private readonly WriteGate _mountWrites = new();
+    private int _batchCap = 200;
     private Task _treeChain = Task.CompletedTask;
 
     // Set while the adapter's view of the mount was reset: missing paths are put back, never deleted.
