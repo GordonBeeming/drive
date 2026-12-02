@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Channels;
+using Drive.Contracts;
 using Drive.Contracts.Nodes;
 using Drive.Sync.Platform;
 using Microsoft.Extensions.Logging;
@@ -157,6 +158,7 @@ public sealed class FolderAdapter : IPlatformAdapter
             return Task.FromResult(new LocalRootState(LocalRootStatus.Foreign, $"The folder '{_root}' belongs to another mount ({marker})."));
         }
 
+        RecoverAsides();
         return Task.FromResult(_index.GetMeta(MountMetaKey) == _mountId
             ? LocalRootState.ReadyState
             : new LocalRootState(LocalRootStatus.Reset, $"The adapter's records for '{_root}' were lost; rebuilding them from the server."));
@@ -177,6 +179,7 @@ public sealed class FolderAdapter : IPlatformAdapter
             WriteMarker();
         }
 
+        RecoverAsides();
         _index.SetMeta(MountMetaKey, _mountId);
         return Task.CompletedTask;
     }
@@ -206,7 +209,7 @@ public sealed class FolderAdapter : IPlatformAdapter
                 stream.Flush(flushToDisk: true);
             }
 
-            _fs.Rename(staging, MarkerName, replace: true);
+            _fs.ReplaceOwn(staging, MarkerName);
         }
         catch
         {
@@ -517,7 +520,7 @@ public sealed class FolderAdapter : IPlatformAdapter
                 _index.SetPlaceholder(spec.Path, spec.Size, spec.Version, stamp);
                 _index.RemoveClean(spec.Path);
                 Step?.Invoke("placeholder:recorded");
-                _fs.Rename(staging, spec.Path, replace: false);
+                _fs.Rename(staging, spec.Path);
             }
             catch
             {
@@ -585,13 +588,26 @@ public sealed class FolderAdapter : IPlatformAdapter
 
             // Checked as late as possible: a write that lands after the engine looked but before this point is kept.
             RefuseIfEdited(path);
+            var expected = _fs.Stat(path);
+            var stamp = _index.GetPlaceholder(path) is not null ? _index.GetPlaceholderStamp(path) : (long?)null;
+            var clean = _index.GetClean(path);
 
             // The clean record goes first and the content second: a crash between them leaves the old file (a
             // placeholder, or the old clean copy, which then reads as changed and is hashed, never lost).
             _index.SetClean(path, length, mtime);
             recorded = true;
             Step?.Invoke("hydrate:recorded");
-            _fs.Rename(staging, path, replace: true);
+
+            // Replaced only if what is there is still the placeholder or the clean copy that was checked: an editor's
+            // save that lands at any moment is moved back, never overwritten.
+            var outcome = ReplaceContent(staging, path, expected, displaced =>
+                displaced is null
+                || (displaced is { IsFolder: false, Length: 0 } d && stamp == d.MTimeTicks)
+                || (displaced is { IsFolder: false } c && clean is { } k && k.Size == c.Length && k.MTimeTicks == c.MTimeTicks));
+            if (outcome == ReplaceOutcome.Refused)
+            {
+                throw new ConcurrentEditException(path);
+            }
         }
         catch
         {
@@ -607,6 +623,61 @@ public sealed class FolderAdapter : IPlatformAdapter
         Step?.Invoke("hydrate:swapped");
         _index.RemovePlaceholder(path);
         Remember(path);
+    }
+
+    /// <summary>
+    /// Swaps <paramref name="staging"/> in for <paramref name="path"/> through <see cref="FolderFs.ReplaceChecked"/>,
+    /// with the aside name journalled first so a crash between its steps is finished by <see cref="RecoverAsides"/>.
+    /// </summary>
+    private ReplaceOutcome ReplaceContent(string staging, string path, FsEntry? expected, Func<FsEntry?, bool> displacedIsExpected)
+    {
+        var aside = StagingBeside(path);
+        _index.AddAside(aside, path, expected?.Length ?? -1, expected?.MTimeTicks ?? -1);
+        try
+        {
+            Step?.Invoke("replace:journalled");
+            return _fs.ReplaceChecked(staging, path, aside, displacedIsExpected);
+        }
+        finally
+        {
+            if (_fs.Stat(aside) is null)
+            {
+                _index.RemoveAside(aside);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Finishes replacements a crash interrupted. A displaced entry whose name is empty goes back; one whose name holds
+    /// the new file is removed only if it is exactly what was checked before the swap, and otherwise is kept under a
+    /// visible recovered name. Runs before anything reads the tree.
+    /// </summary>
+    private void RecoverAsides()
+    {
+        foreach (var (aside, target, size, mtime) in _index.ListAsides())
+        {
+            if (_fs.Stat(aside) is { IsFolder: false } displaced)
+            {
+                if (_fs.Stat(target) is null)
+                {
+                    _fs.Rename(aside, target);
+                }
+                else if (displaced.Length == size && displaced.MTimeTicks == mtime)
+                {
+                    _fs.Unlink(aside);
+                }
+                else
+                {
+                    var slash = target.LastIndexOf('/');
+                    var leaf = slash < 0 ? target : target[(slash + 1)..];
+                    var recovered = FolderFs.RecoveredName(leaf);
+                    _fs.Rename(aside, slash < 0 ? recovered : target[..slash] + "/" + recovered);
+                    _log.LogWarning("Kept content found beside {Path} after an interrupted replace as {Recovered}.", target, recovered);
+                }
+            }
+
+            _index.RemoveAside(aside);
+        }
     }
 
     private void RestoreClean(string path, (long Size, long MTimeTicks)? previous)
@@ -683,7 +754,13 @@ public sealed class FolderAdapter : IPlatformAdapter
                 throw new ConcurrentEditException(path);
             }
 
-            _fs.Rename(staging, path, replace: true);
+            // And the swap itself checks again what it displaces, so a save that replaces the file after that look
+            // (an editor's atomic rename) goes back where it was instead of being overwritten.
+            var outcome = ReplaceContent(staging, path, now, displaced => displaced is { IsFolder: false } d && MatchesClean(path, d));
+            if (outcome == ReplaceOutcome.Refused)
+            {
+                throw new ConcurrentEditException(path);
+            }
         }
         catch
         {
@@ -755,7 +832,7 @@ public sealed class FolderAdapter : IPlatformAdapter
             return Task.CompletedTask;
         }
 
-        _fs.Rename(fromPath, toPath, replace: false);
+        _fs.Rename(fromPath, toPath);
         _index.MoveTree(fromPath, toPath);
         lock (_snapshotLock)
         {
@@ -789,6 +866,25 @@ public sealed class FolderAdapter : IPlatformAdapter
             handle.Dispose();
             throw;
         }
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// The clean record is written with the size and time the generation names, not with what is read now. A save that
+    /// lands after the check therefore still reads as changed, so the check and the record cannot be split by a write.
+    /// </remarks>
+    public Task<bool> MarkCleanAsync(string path, ContentHash committedHash, string? observedGeneration, CancellationToken cancellationToken)
+    {
+        if (observedGeneration is null || _fs.Stat(path) is not { IsFolder: false } entry
+            || !string.Equals(GenerationOf(entry), observedGeneration, StringComparison.Ordinal)
+            || (_index.GetPlaceholder(path) is not null && entry.Length == 0))
+        {
+            return Task.FromResult(false);
+        }
+
+        _index.SetClean(path, entry.Length, entry.MTimeTicks);
+        _index.RemovePlaceholder(path);
+        return Task.FromResult(true);
     }
 
     /// <inheritdoc />
@@ -839,7 +935,7 @@ public sealed class FolderAdapter : IPlatformAdapter
         {
             if (entry.Length == 0)
             {
-                return new LocalState(true, NodeKind.File, false, false, cold.Size, modified, movedFrom);
+                return new LocalState(true, NodeKind.File, false, false, cold.Size, modified, movedFrom, Generation: GenerationOf(entry));
             }
 
             // Someone wrote into the placeholder: it is a real file now. If its size and time are a recorded clean
@@ -863,7 +959,7 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
 
         var dirty = clean is null || clean.Value.Size != entry.Length || clean.Value.MTimeTicks != ticks;
-        return new LocalState(true, NodeKind.File, true, dirty, entry.Length, modified, movedFrom);
+        return new LocalState(true, NodeKind.File, true, dirty, entry.Length, modified, movedFrom, Generation: GenerationOf(entry));
     }
 
     /// <summary>
@@ -873,6 +969,14 @@ public sealed class FolderAdapter : IPlatformAdapter
     /// </summary>
     private LocalState StateOfMissing(string path)
     {
+        // Nothing seen can mean nothing there, or a folder on the way that cannot be read right now (permissions, an
+        // I/O error, a volume going away). Only the first is an absence; the second is unknown and forgets nothing.
+        var slash = path.LastIndexOf('/');
+        if (_fs.Access(slash < 0 ? string.Empty : path[..slash]) == FolderAccess.Unavailable)
+        {
+            return LocalState.Missing with { Unavailable = true };
+        }
+
         if (_index.GetPlaceholder(path) is not null)
         {
             var stamp = _index.GetPlaceholderStamp(path);
@@ -901,6 +1005,10 @@ public sealed class FolderAdapter : IPlatformAdapter
     }
 
     private bool PathExists(string path) => _fs.Stat(path) is not null;
+
+    /// <summary>The folder adapter's content generation: a file's length and modification time, the same pair its clean record keeps.</summary>
+    private static string GenerationOf(FsEntry entry) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{entry.Length}:{entry.MTimeTicks}");
 
     /// <summary>The first file with no index entry of its own that satisfies <paramref name="match"/>.</summary>
     private string? FindFile(Func<FileInfo, bool> match)

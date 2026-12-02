@@ -11,6 +11,29 @@ namespace Drive.Sync.Folder;
 internal readonly record struct FsEntry(bool IsFolder, long Length, long MTimeTicks);
 
 /// <summary>Raised when reaching a path would mean passing through something that is not a real folder.</summary>
+/// <summary>What <see cref="FolderFs.Access"/> found at a folder.</summary>
+internal enum FolderAccess
+{
+    /// <summary>A real folder that can be opened.</summary>
+    Present,
+
+    /// <summary>Nothing there.</summary>
+    Absent,
+
+    /// <summary>Something there that cannot be looked into now (permission, I/O error, a link or file in the way).</summary>
+    Unavailable,
+}
+
+/// <summary>What <see cref="FolderFs.ReplaceChecked"/> did.</summary>
+internal enum ReplaceOutcome
+{
+    /// <summary>The new file is in place and the checked old entry is gone.</summary>
+    Replaced,
+
+    /// <summary>Nothing was replaced: what was at the target was not what the caller expected, or something new took the name.</summary>
+    Refused,
+}
+
 internal sealed class NotARealFolderException(string path)
     : IOException($"'{path}' cannot be reached without following a symbolic link or passing through a file; the folder adapter acts only inside the mount.");
 
@@ -26,13 +49,20 @@ internal sealed class NotARealFolderException(string path)
 /// <remarks>
 /// Reads of metadata (<see cref="Stat"/>) check each folder on the way with <c>lstat</c> and then read the entry. They
 /// never change anything and every change they lead to goes through the descriptor-relative operations, which check
-/// again. Windows has no descriptor-relative calls in .NET, so there the same checks run on paths just before acting.
+/// again. Platforms without descriptor-relative calls (Windows) are refused outright rather than served by path.
 /// </remarks>
 internal sealed partial class FolderFs
 {
     private const string Libc = "libc";
 
     private static readonly Native? Platform = Native.ForCurrentPlatform();
+
+    /// <summary>
+    /// The descriptor-relative calls every change needs. Without them (Windows) there is no way to act inside the mount
+    /// without trusting a path between the check and the act, so the folder adapter refuses to change anything there.
+    /// </summary>
+    private static Native Required => Platform ?? throw new PlatformNotSupportedException(
+        "The folder adapter changes files only through descriptor-relative calls (Linux and macOS); this platform has none, so it cannot run here safely.");
 
     static FolderFs()
     {
@@ -57,6 +87,9 @@ internal sealed partial class FolderFs
     /// made. Tests use it to swap a folder for a link at the worst moment.
     /// </summary>
     internal Action<string>? BeforeChange { get; set; }
+
+    /// <summary>Called inside <see cref="ReplaceChecked"/> once the old entry has moved aside. Tests stop a replace there.</summary>
+    internal Action<string>? AfterDisplace { get; set; }
 
     private static IntPtr ResolveLibc(string name, Assembly assembly, DllImportSearchPath? searchPath) =>
         name == Libc ? NativeLibrary.GetMainProgramHandle() : IntPtr.Zero;
@@ -140,114 +173,249 @@ internal sealed partial class FolderFs
         }
 
         Validate(rel);
-        if (Platform is { } native)
-        {
-            using var root = OpenRoot(native);
-            using var folder = Walk(native, root, rel, rel.Split('/'), create: true);
-            return;
-        }
-
-        VerifyChain(rel, includeLeaf: true);
-        Directory.CreateDirectory(FullPath(rel));
+        var native = Required;
+        using var root = OpenRoot(native);
+        using var folder = Walk(native, root, rel, rel.Split('/'), create: true);
     }
 
     /// <summary>Creates a new file that must not exist yet, creating its parent folders. Fails if anything is there.</summary>
     public SafeFileHandle CreateNew(string rel)
     {
         Validate(rel);
-        if (Platform is { } native)
+        var native = Required;
+        using var parent = OpenParent(native, rel, create: true, out var leaf);
+        BeforeChange?.Invoke(rel);
+        var fd = native.OpenAt(Fd(parent), leaf, native.WriteOnly | native.Create | native.Exclusive | native.NoFollow | native.CloseOnExec, 0x1B6);
+        if (fd < 0)
         {
-            using var parent = OpenParent(native, rel, create: true, out var leaf);
-            BeforeChange?.Invoke(rel);
-            var fd = native.OpenAt(Fd(parent), leaf, native.WriteOnly | native.Create | native.Exclusive | native.NoFollow | native.CloseOnExec, 0x1B6);
-            if (fd < 0)
-            {
-                throw native.Error("create", rel);
-            }
-
-            return new SafeFileHandle(fd, ownsHandle: true);
+            throw native.Error("create", rel);
         }
 
-        VerifyChain(rel, includeLeaf: false);
-        Directory.CreateDirectory(Path.GetDirectoryName(FullPath(rel)) ?? Root);
-        BeforeChange?.Invoke(rel);
-        return File.OpenHandle(FullPath(rel), FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+        return new SafeFileHandle(fd, ownsHandle: true);
     }
 
     /// <summary>Opens an existing file for reading. The file itself must not be a link either.</summary>
     public SafeFileHandle OpenRead(string rel)
     {
         Validate(rel);
-        if (Platform is { } native)
+        var native = Required;
+        using var parent = OpenParent(native, rel, create: false, out var leaf);
+        // Opened blocking: .NET treats a descriptor with O_NONBLOCK as asynchronous and reads it differently.
+        var fd = native.OpenAt(Fd(parent), leaf, native.NoFollow | native.CloseOnExec, 0);
+        if (fd < 0)
         {
-            using var parent = OpenParent(native, rel, create: false, out var leaf);
-            // Opened blocking: .NET treats a descriptor with O_NONBLOCK as asynchronous and reads it differently.
-            var fd = native.OpenAt(Fd(parent), leaf, native.NoFollow | native.CloseOnExec, 0);
-            if (fd < 0)
-            {
-                throw native.Error("open", rel);
-            }
-
-            return new SafeFileHandle(fd, ownsHandle: true);
+            throw native.Error("open", rel);
         }
 
-        VerifyChain(rel, includeLeaf: true);
-        return File.OpenHandle(FullPath(rel), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return new SafeFileHandle(fd, ownsHandle: true);
     }
 
     /// <summary>
-    /// Moves <paramref name="fromRel"/> to <paramref name="toRel"/>, creating the destination's parent folders. With
-    /// <paramref name="replace"/> an existing file at the destination is replaced atomically; without it the move fails
-    /// when anything is there.
+    /// Whether the folder at <paramref name="rel"/> can be looked into: <see cref="FolderAccess.Present"/>, absent, or
+    /// there but unreadable (no permission, an I/O error, a link in the way). Something under an unavailable folder is
+    /// unknown, not deleted.
     /// </summary>
-    public void Rename(string fromRel, string toRel, bool replace)
+    public FolderAccess Access(string rel)
+    {
+        var native = Required;
+        SafeFileHandle root;
+        try
+        {
+            root = OpenRoot(native);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return FolderAccess.Unavailable;
+        }
+        catch (IOException)
+        {
+            return FolderAccess.Unavailable;
+        }
+
+        using (root)
+        {
+            if (rel.Length == 0)
+            {
+                return FolderAccess.Present;
+            }
+
+            Validate(rel);
+            try
+            {
+                using var folder = Walk(native, root, rel, rel.Split('/'), create: false);
+                return FolderAccess.Present;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return FolderAccess.Absent;
+            }
+            catch (IOException)
+            {
+                return FolderAccess.Unavailable;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Moves <paramref name="fromRel"/> to <paramref name="toRel"/>, creating the destination's parent folders. Fails
+    /// when anything else is at the destination. A change of case or normalisation only is allowed when the
+    /// destination is the source itself (a file system that folds names), never over a different file.
+    /// </summary>
+    public void Rename(string fromRel, string toRel)
     {
         Validate(fromRel);
         Validate(toRel);
-        if (Platform is { } native)
+        var native = Required;
+        using var fromParent = OpenParent(native, fromRel, create: false, out var fromLeaf);
+        using var toParent = OpenParent(native, toRel, create: true, out var toLeaf);
+        BeforeChange?.Invoke(fromRel);
+        if (native.TryRenameExclusive(Fd(fromParent), fromLeaf, Fd(toParent), toLeaf, out var errno, () => Stat(toRel) is not null))
         {
-            using var fromParent = OpenParent(native, fromRel, create: false, out var fromLeaf);
-            using var toParent = OpenParent(native, toRel, create: true, out var toLeaf);
-            BeforeChange?.Invoke(fromRel);
-            if (replace)
-            {
-                if (native.RenameAt(Fd(fromParent), fromLeaf, Fd(toParent), toLeaf) != 0)
-                {
-                    throw native.Error("rename", fromRel);
-                }
-
-                return;
-            }
-
-            if (SameNameFolded(fromRel, toRel))
-            {
-                // A change of case or normalisation only: on a file system that folds names the destination "exists"
-                // because it is the source, so an exclusive rename would refuse the very change asked for.
-                if (native.RenameAt(Fd(fromParent), fromLeaf, Fd(toParent), toLeaf) != 0)
-                {
-                    throw native.Error("rename", fromRel);
-                }
-
-                return;
-            }
-
-            native.RenameExclusive(Fd(fromParent), fromLeaf, Fd(toParent), toLeaf, fromRel, () => Stat(toRel) is not null);
             return;
         }
 
-        VerifyChain(fromRel, includeLeaf: true);
-        VerifyChain(toRel, includeLeaf: false);
-        Directory.CreateDirectory(Path.GetDirectoryName(FullPath(toRel)) ?? Root);
-        BeforeChange?.Invoke(fromRel);
-        var from = FullPath(fromRel);
-        if (Directory.Exists(from))
+        if (errno != Native.EEXIST || !SameNameFolded(fromRel, toRel))
         {
-            Directory.Move(from, FullPath(toRel));
+            throw native.Error("move", fromRel, errno);
         }
-        else
+
+        // The destination "exists" and differs from the source only in case or normalisation. Whether it is the source
+        // itself (a folding file system) or a different file (a case-sensitive one) shows once the source is out of
+        // the way: move it to a private name, and the destination is gone exactly when it was the source.
+        var aside = StagingName();
+        if (!native.TryRenameExclusive(Fd(fromParent), fromLeaf, Fd(fromParent), aside, out errno, () => false))
         {
-            File.Move(from, FullPath(toRel), replace);
+            throw native.Error("move", fromRel, errno);
         }
+
+        if (native.TryRenameExclusive(Fd(fromParent), aside, Fd(toParent), toLeaf, out errno, () => Stat(toRel) is not null))
+        {
+            return;
+        }
+
+        if (native.RenameAt(Fd(fromParent), aside, Fd(fromParent), fromLeaf) != 0)
+        {
+            throw native.Error("put back", fromRel);
+        }
+
+        throw new IOException($"Cannot move '{fromRel}' to '{toRel}': a different item is already there.");
+    }
+
+    /// <summary>
+    /// Replaces a file, overwriting whatever is there. Only for the adapter's own files (the root marker), never for a
+    /// file a user can edit: those go through <see cref="ReplaceChecked"/>.
+    /// </summary>
+    public void ReplaceOwn(string stagingRel, string targetRel)
+    {
+        Validate(stagingRel);
+        Validate(targetRel);
+        var native = Required;
+        using var parent = OpenParent(native, targetRel, create: false, out var leaf);
+        if (native.RenameAt(Fd(parent), Leaf(stagingRel), Fd(parent), leaf) != 0)
+        {
+            throw native.Error("replace", targetRel);
+        }
+    }
+
+    /// <summary>
+    /// Puts <paramref name="stagingRel"/> in place of <paramref name="targetRel"/> (both in one folder) without ever
+    /// destroying an entry that has not been checked. What is at the target is first moved to
+    /// <paramref name="asideRel"/>, then <paramref name="displacedIsExpected"/> looks at it: only if it is what the caller
+    /// expected (the clean copy, the placeholder) is the staging file renamed in and the displaced entry removed.
+    /// Otherwise the displaced entry goes back (or, when something new took the name meanwhile, to a visible recovered
+    /// name) and nothing is replaced. A save that lands at any moment is therefore never overwritten. The caller
+    /// records <paramref name="asideRel"/> before calling, so a crash between the steps can be finished.
+    /// </summary>
+    public ReplaceOutcome ReplaceChecked(string stagingRel, string targetRel, string asideRel, Func<FsEntry?, bool> displacedIsExpected)
+    {
+        Validate(stagingRel);
+        Validate(targetRel);
+        Validate(asideRel);
+        var native = Required;
+        using var parent = OpenParent(native, targetRel, create: false, out var leaf);
+        var staging = Leaf(stagingRel);
+        var aside = Leaf(asideRel);
+        BeforeChange?.Invoke(targetRel);
+
+        var displaced = native.TryRenameExclusive(Fd(parent), leaf, Fd(parent), aside, out var errno, () => false);
+        if (!displaced && errno != Native.ENOENT)
+        {
+            throw native.Error("move aside", targetRel, errno);
+        }
+
+        AfterDisplace?.Invoke(targetRel);
+        var entry = displaced ? StatLeaf(FullPath(asideRel)) : null;
+        if (!displacedIsExpected(entry))
+        {
+            if (displaced)
+            {
+                Restore(native, parent, aside, leaf, targetRel);
+            }
+
+            return ReplaceOutcome.Refused;
+        }
+
+        if (!native.TryRenameExclusive(Fd(parent), staging, Fd(parent), leaf, out errno, () => Stat(targetRel) is not null))
+        {
+            if (errno != Native.EEXIST)
+            {
+                if (displaced)
+                {
+                    Restore(native, parent, aside, leaf, targetRel);
+                }
+
+                throw native.Error("replace", targetRel, errno);
+            }
+
+            // Something new took the name after the old entry moved aside. It stays; the old entry was checked and is
+            // only what the caller expected (clean or a placeholder), so it can go.
+            if (displaced)
+            {
+                native.UnlinkAt(Fd(parent), aside, 0);
+            }
+
+            return ReplaceOutcome.Refused;
+        }
+
+        if (displaced && native.UnlinkAt(Fd(parent), aside, 0) != 0 && Marshal.GetLastPInvokeError() != Native.ENOENT)
+        {
+            throw native.Error("remove the old copy of", targetRel);
+        }
+
+        return ReplaceOutcome.Replaced;
+    }
+
+    /// <summary>Puts a displaced entry back at its name, or under a visible recovered name when the name is taken.</summary>
+    private void Restore(Native native, SafeFileHandle parent, string aside, string leaf, string targetRel)
+    {
+        if (native.TryRenameExclusive(Fd(parent), aside, Fd(parent), leaf, out _, () => Stat(targetRel) is not null))
+        {
+            return;
+        }
+
+        var recovered = RecoveredName(leaf);
+        if (!native.TryRenameExclusive(Fd(parent), aside, Fd(parent), recovered, out var errno, () => false))
+        {
+            throw native.Error("recover", targetRel, errno);
+        }
+    }
+
+    /// <summary>A visible name beside <paramref name="leaf"/> for content that could not go back to its own name.</summary>
+    public static string RecoveredName(string leaf)
+    {
+        var dot = leaf.LastIndexOf('.');
+        var (stem, extension) = dot <= 0 ? (leaf, string.Empty) : (leaf[..dot], leaf[dot..]);
+        var tag = " (recovered " + Guid.NewGuid().ToString("N")[..8] + ")";
+        var budget = 200 - tag.Length - extension.Length;
+        return (stem.Length > budget ? stem[..Math.Max(1, budget)] : stem) + tag + extension;
+    }
+
+    private static string StagingName() => ".drive-tmp-" + Guid.NewGuid().ToString("N");
+
+    private static string Leaf(string rel)
+    {
+        var slash = rel.LastIndexOf('/');
+        return slash < 0 ? rel : rel[(slash + 1)..];
     }
 
     private static bool SameNameFolded(string a, string b) =>
@@ -258,46 +426,29 @@ internal sealed partial class FolderFs
     public bool Unlink(string rel)
     {
         Validate(rel);
-        if (Platform is { } native)
+        var native = Required;
+        SafeFileHandle parent;
+        string leaf;
+        try
         {
-            SafeFileHandle parent;
-            string leaf;
-            try
-            {
-                parent = OpenParent(native, rel, create: false, out leaf);
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or NotARealFolderException)
-            {
-                return false;
-            }
-
-            using (parent)
-            {
-                BeforeChange?.Invoke(rel);
-                if (native.UnlinkAt(Fd(parent), leaf, 0) == 0)
-                {
-                    return true;
-                }
-
-                var errno = Marshal.GetLastPInvokeError();
-                return errno == Native.ENOENT ? false : throw native.Error("delete", rel, errno);
-            }
+            parent = OpenParent(native, rel, create: false, out leaf);
         }
-
-        if (!TryVerifyChain(rel))
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or NotARealFolderException)
         {
             return false;
         }
 
-        var full = FullPath(rel);
-        if (!File.Exists(full))
+        using (parent)
         {
-            return false;
-        }
+            BeforeChange?.Invoke(rel);
+            if (native.UnlinkAt(Fd(parent), leaf, 0) == 0)
+            {
+                return true;
+            }
 
-        BeforeChange?.Invoke(rel);
-        File.Delete(full);
-        return true;
+            var errno = Marshal.GetLastPInvokeError();
+            return errno == Native.ENOENT ? false : throw native.Error("delete", rel, errno);
+        }
     }
 
     /// <summary>
@@ -306,56 +457,34 @@ internal sealed partial class FolderFs
     public bool RemoveEmptyDirectory(string rel)
     {
         Validate(rel);
-        if (Platform is { } native)
+        var native = Required;
+        SafeFileHandle parent;
+        string leaf;
+        try
         {
-            SafeFileHandle parent;
-            string leaf;
-            try
-            {
-                parent = OpenParent(native, rel, create: false, out leaf);
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or NotARealFolderException)
+            parent = OpenParent(native, rel, create: false, out leaf);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or NotARealFolderException)
+        {
+            return true;
+        }
+
+        using (parent)
+        {
+            BeforeChange?.Invoke(rel);
+            if (native.UnlinkAt(Fd(parent), leaf, native.RemoveDir) == 0)
             {
                 return true;
             }
 
-            using (parent)
+            var errno = Marshal.GetLastPInvokeError();
+            if (errno == Native.ENOENT)
             {
-                BeforeChange?.Invoke(rel);
-                if (native.UnlinkAt(Fd(parent), leaf, native.RemoveDir) == 0)
-                {
-                    return true;
-                }
-
-                var errno = Marshal.GetLastPInvokeError();
-                if (errno == Native.ENOENT)
-                {
-                    return true;
-                }
-
-                return errno == native.ENOTEMPTY || errno == Native.EEXIST ? false : throw native.Error("remove", rel, errno);
+                return true;
             }
-        }
 
-        if (!TryVerifyChain(rel))
-        {
-            return true;
+            return errno == native.ENOTEMPTY || errno == Native.EEXIST ? false : throw native.Error("remove", rel, errno);
         }
-
-        var full = FullPath(rel);
-        if (!Directory.Exists(full))
-        {
-            return true;
-        }
-
-        if (Directory.EnumerateFileSystemEntries(full).Any())
-        {
-            return false;
-        }
-
-        BeforeChange?.Invoke(rel);
-        Directory.Delete(full);
-        return true;
     }
 
     // ---- descriptor walking ----
@@ -450,39 +579,6 @@ internal sealed partial class FolderFs
         {
             current?.Dispose();
         }
-    }
-
-    // ---- the path-based fallback (Windows) ----
-
-    private void VerifyChain(string rel, bool includeLeaf)
-    {
-        if (!TryVerifyChain(rel, includeLeaf))
-        {
-            throw new NotARealFolderException(rel);
-        }
-    }
-
-    private bool TryVerifyChain(string rel, bool includeLeaf = false)
-    {
-        var segments = rel.Split('/');
-        var current = Root;
-        var count = includeLeaf ? segments.Length : segments.Length - 1;
-        for (var i = 0; i < count; i++)
-        {
-            current = Path.Combine(current, segments[i]);
-            var info = new FileInfo(current);
-            if (info.LinkTarget is not null)
-            {
-                return false;
-            }
-
-            if (i < segments.Length - 1 && File.Exists(current))
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     // ---- libc ----
@@ -584,33 +680,42 @@ internal sealed partial class FolderFs
 
         public int RenameAt(int fromFd, string from, int toFd, string to) => RenameAtNative(fromFd, from, toFd, to);
 
-        /// <summary>Renames unless something is at the destination, atomically where the file system supports it.</summary>
-        public void RenameExclusive(int fromFd, string from, int toFd, string to, string rel, Func<bool> destinationExists)
+        /// <summary>
+        /// Renames unless something is at the destination, atomically where the file system supports it. False with the
+        /// errno when it did not rename (EEXIST when something is there, ENOENT when the source is not).
+        /// </summary>
+        public bool TryRenameExclusive(int fromFd, string from, int toFd, string to, out int errno, Func<bool> destinationExists)
         {
             var result = _mac
                 ? RenameAtXNp(fromFd, from, toFd, to, 0x4 /* RENAME_EXCL */)
                 : RenameAt2(fromFd, from, toFd, to, 0x1 /* RENAME_NOREPLACE */);
             if (result == 0)
             {
-                return;
+                errno = 0;
+                return true;
             }
 
-            var errno = Marshal.GetLastPInvokeError();
+            errno = Marshal.GetLastPInvokeError();
             if (errno != EINVAL && errno != ENOTSUP && errno != ENOSYS)
             {
-                throw Error("move", rel, errno);
+                return false;
             }
 
             // This file system cannot refuse an existing destination by itself; check, then move.
             if (destinationExists())
             {
-                throw new IOException($"Cannot move '{rel}': something is already at the destination.");
+                errno = EEXIST;
+                return false;
             }
 
             if (RenameAtNative(fromFd, from, toFd, to) != 0)
             {
-                throw Error("move", rel);
+                errno = Marshal.GetLastPInvokeError();
+                return false;
             }
+
+            errno = 0;
+            return true;
         }
 
         public IOException Error(string what, string rel) => Error(what, rel, Marshal.GetLastPInvokeError());
