@@ -19,6 +19,7 @@ internal sealed class FileProviderRuntime : IAsyncDisposable
     private IHostBridge? _host;
     private ExtensionServer? _server;
     private bool _started;
+    private int _disposed;
 
     public FileProviderRuntime(
         FileProviderOptions options, ILoggerFactory? loggerFactory, IHostBridge? host, IDomainFileSystem? fileSystem, TimeProvider? time)
@@ -123,6 +124,11 @@ internal sealed class FileProviderRuntime : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) == 1)
+        {
+            return;
+        }
+
         if (_server is not null)
         {
             await _server.DisposeAsync().ConfigureAwait(false);

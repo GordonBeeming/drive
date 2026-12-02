@@ -119,7 +119,7 @@ public sealed class MountFixture : IAsyncLifetime
     /// <summary>Waits until the engine has shown a path as a placeholder to the extension.</summary>
     public async Task WaitForPlaceholderAsync(string path)
     {
-        await TestDevice.EventuallyAsync(async () =>
+        await Wait.UntilAsync(async () =>
         {
             await System.ApplyChangesAsync();
             return File.Exists(System.FullPath(path));

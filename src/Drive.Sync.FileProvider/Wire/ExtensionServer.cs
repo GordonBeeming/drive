@@ -87,6 +87,9 @@ internal sealed class ExtensionReply
     /// <summary>Runs after the reply was written completely.</summary>
     public Action? Delivered { get; init; }
 
+    /// <summary>Runs once the server is done with the reply, whether or not it could be written.</summary>
+    public Action? Finished { get; init; }
+
     public static ExtensionReply Of(WireReply header) => new() { Header = header };
 }
 
@@ -112,6 +115,7 @@ internal sealed class ExtensionServer : IAsyncDisposable
     private readonly List<Task> _connections = [];
     private Socket? _listener;
     private Task? _acceptLoop;
+    private int _disposed;
 
     public ExtensionServer(string socketPath, ILogger log)
     {
@@ -210,7 +214,6 @@ internal sealed class ExtensionServer : IAsyncDisposable
                 try
                 {
                     reply = await DispatchAsync(request, payload, ct).ConfigureAwait(false);
-                    await payload.DrainAsync(ct).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not (OperationCanceledException or IOException or SocketException or EndOfStreamException))
                 {
@@ -219,15 +222,31 @@ internal sealed class ExtensionServer : IAsyncDisposable
                     reply = ExtensionReply.Of(WireReply.Failure(request.Id, WireErrorCodes.Internal, "The daemon could not handle the request."));
                 }
 
-                reply.Header.Id = request.Id;
-                await WireFraming.WriteHeaderAsync(stream, reply.Header, WireJsonContext.Default.WireReply, ct).ConfigureAwait(false);
-                if (reply.WritePayload is not null && reply.Header.Payload > 0)
+                try
                 {
-                    await reply.WritePayload(stream, ct).ConfigureAwait(false);
-                }
+                    await payload.DrainAsync(ct).ConfigureAwait(false);
+                    reply.Header.Id = request.Id;
+                    await WireFraming.WriteHeaderAsync(stream, reply.Header, WireJsonContext.Default.WireReply, ct).ConfigureAwait(false);
+                    if (reply.WritePayload is not null && reply.Header.Payload > 0)
+                    {
+                        await reply.WritePayload(stream, ct).ConfigureAwait(false);
+                    }
 
-                await stream.FlushAsync(ct).ConfigureAwait(false);
-                reply.Delivered?.Invoke();
+                    await stream.FlushAsync(ct).ConfigureAwait(false);
+                    try
+                    {
+                        reply.Delivered?.Invoke();
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or IOException)
+                    {
+                        // What follows a delivery is housekeeping; the reply itself went out.
+                        _log.LogWarning(ex, "Housekeeping after a {Op} reply failed.", request.Op);
+                    }
+                }
+                finally
+                {
+                    reply.Finished?.Invoke();
+                }
             }
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or SocketException or EndOfStreamException or InvalidDataException or ObjectDisposedException)
@@ -263,6 +282,11 @@ internal sealed class ExtensionServer : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) == 1)
+        {
+            return;
+        }
+
         await _cts.CancelAsync().ConfigureAwait(false);
         _listener?.Dispose();
         if (_acceptLoop is not null)

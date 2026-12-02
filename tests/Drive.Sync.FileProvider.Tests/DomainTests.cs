@@ -51,7 +51,7 @@ public sealed class DomainTests : IAsyncLifetime
         var client = new ExtensionClient(_system.SocketPath, mine.Id.ToString());
         await client.CreateAsync(WireIds.Root, "mine.txt", content);
 
-        await TestDevice.EventuallyAsync(() => _server.Find(mine.Id, "mine.txt")?.Version is not null, "the file in the first mount");
+        await Wait.UntilAsync(() => _server.Find(mine.Id, "mine.txt")?.Version is not null, "the file in the first mount");
         await Task.Delay(400);
         Assert.Null(_server.Find(shared.Id, "mine.txt"));
         var other = new ExtensionClient(_system.SocketPath, shared.Id.ToString());

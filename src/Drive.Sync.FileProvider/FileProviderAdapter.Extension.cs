@@ -13,6 +13,9 @@ internal sealed class StaleEditException(string path, string based, string curre
 // The extension side: requests the Swift shim sends, answered from the catalog and turned into engine events.
 public sealed partial class FileProviderAdapter
 {
+    private const int ReopenAttempts = 5;
+    private const int OpenRetries = 40;
+    private static readonly TimeSpan OpenRetryDelay = TimeSpan.FromMilliseconds(250);
     private const int DefaultListLimit = 500;
     private const int MaxListLimit = 1000;
 
@@ -21,6 +24,34 @@ public sealed partial class FileProviderAdapter
         HandleAsync(request, payload, cancellationToken);
 
     internal async Task<ExtensionReply> HandleAsync(WireRequest request, Stream payload, CancellationToken ct)
+    {
+        if (!TryEnter())
+        {
+            return Fail(request, WireErrorCodes.Unavailable, "The mount is stopping.");
+        }
+
+        try
+        {
+            var reply = await HandleCoreAsync(request, payload, ct).ConfigureAwait(false);
+
+            // The request is over when its reply has been written (streaming a file reads the staged copy until then) and the
+            // server is done with it, not when the handler returns.
+            return new ExtensionReply
+            {
+                Header = reply.Header,
+                WritePayload = reply.WritePayload,
+                Delivered = reply.Delivered,
+                Finished = Exit,
+            };
+        }
+        catch
+        {
+            Exit();
+            throw;
+        }
+    }
+
+    private async Task<ExtensionReply> HandleCoreAsync(WireRequest request, Stream payload, CancellationToken ct)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
         try
@@ -172,17 +203,31 @@ public sealed partial class FileProviderAdapter
         try
         {
             var sink = await _sinkReady.Task.WaitAsync(ct).ConfigureAwait(false);
-            await sink.ReportAsync(new LocalEvent(LocalEventKind.OpenedCold, path), ct).ConfigureAwait(false);
+            Source? source = null;
 
-            row = _catalog.Get(id);
-            if (row is not { IsDirectory: false })
+            // The engine drops a download that lost a race with a newer version or a lease change, and answers the open
+            // without content; the node is a placeholder again, so asking again downloads it properly.
+            for (var attempt = 0; attempt <= ReopenAttempts; attempt++)
             {
-                return Fail(request, WireErrorCodes.NotFound, "The file was removed while it downloaded.");
+                await ReportOpenAsync(sink, path, ct).ConfigureAwait(false);
+                row = _catalog.Get(id);
+                if (row is not { IsDirectory: false })
+                {
+                    return Fail(request, WireErrorCodes.NotFound, "The file was removed while it downloaded.");
+                }
+
+                source = StagedSourceOf(row);
+                if (source is not null)
+                {
+                    break;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(100 * (attempt + 1)), _time, ct).ConfigureAwait(false);
             }
 
-            var source = StagedSourceOf(row);
-            if (source is null)
+            if (source is null || row is null)
             {
+                _log.LogWarning("No content to serve for {Path} after the engine was asked {Attempts} times.", path, ReopenAttempts + 1);
                 return Fail(request, WireErrorCodes.Unavailable, "The file's content is not available on this device.");
             }
 
@@ -221,6 +266,27 @@ public sealed partial class FileProviderAdapter
                 {
                     _fetching[id] = left;
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Tells the engine a placeholder was opened. The engine shows a placeholder to this adapter a moment before it stores
+    /// the node, so for a short time an open can name a file the engine does not know yet; that is waited out instead of
+    /// being answered with an error the system would hold against the item.
+    /// </summary>
+    private async Task ReportOpenAsync(ILocalEventSink sink, string path, CancellationToken ct)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                await sink.ReportAsync(new LocalEvent(LocalEventKind.OpenedCold, path), ct).ConfigureAwait(false);
+                return;
+            }
+            catch (Engine.SyncRequestException ex) when (ex.Code == Control.ControlErrors.PathNotFound && attempt < OpenRetries)
+            {
+                await Task.Delay(OpenRetryDelay, _time, ct).ConfigureAwait(false);
             }
         }
     }
@@ -324,13 +390,31 @@ public sealed partial class FileProviderAdapter
         }
         catch (Microsoft.Data.Sqlite.SqliteException)
         {
-            // A concurrent create took the name between the check and the insert.
-            if (row.StagedPath is { } leftover)
+            // Something took the name between the check and the insert. When it is the folder poll's find of this very
+            // file, the report is for that item, and the bytes already staged here are the ones to adopt it with.
+            var occupant = _catalog.FindChild(parent.Id, request.Name);
+            try
             {
-                TryDelete(leftover);
-            }
+                if (occupant is not null && IsUnconfirmed(occupant) && occupant.IsDirectory == isDirectory)
+                {
+                    if (row.StagedPath is not { } restaged)
+                    {
+                        return await AdoptAsync(request, occupant, Stream.Null, ct).ConfigureAwait(false);
+                    }
 
-            return Fail(request, WireErrorCodes.Exists, "An item with that name already exists.");
+                    await using var again = new FileStream(restaged, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.Asynchronous);
+                    return await AdoptAsync(request, occupant, again, ct).ConfigureAwait(false);
+                }
+
+                return Fail(request, WireErrorCodes.Exists, "An item with that name already exists.");
+            }
+            finally
+            {
+                if (row.StagedPath is { } leftover)
+                {
+                    TryDelete(leftover);
+                }
+            }
         }
 
         if (!isDirectory)
@@ -541,7 +625,9 @@ public sealed partial class FileProviderAdapter
                 CurrentHash = hash,
                 HashedSize = length,
                 HashedTicks = ticks,
-                Mtime = contentMtime ?? r.Mtime,
+                // A delivery that says when its content was taken is held to that. One that does not is taken to be as
+                // new as its arrival, so a folder copy that was already there does not look like a newer save.
+                Mtime = contentMtime ?? NowMs / 1000.0,
                 StagedPath = final,
                 StagedKind = StagedKind.Pending,
             };

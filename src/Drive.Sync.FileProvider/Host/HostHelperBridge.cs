@@ -52,6 +52,7 @@ public sealed class HostHelperBridge : IHostBridge
     private TaskCompletionSource<Connection> _connected = NewGate();
     private long _nextId;
     private bool _started;
+    private int _disposed;
 
     /// <summary>Creates the bridge. Nothing is listening until <see cref="Start"/>.</summary>
     public HostHelperBridge(HostHelperOptions options, ILogger? log = null)
@@ -349,6 +350,11 @@ public sealed class HostHelperBridge : IHostBridge
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) == 1)
+        {
+            return;
+        }
+
         await _cts.CancelAsync().ConfigureAwait(false);
         _listener?.Dispose();
         Process? process;
