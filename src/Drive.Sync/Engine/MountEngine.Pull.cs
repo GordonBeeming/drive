@@ -208,7 +208,13 @@ internal sealed partial class MountEngine
     /// </summary>
     public async Task<PullResult> PullAsync(string path, bool wait, CancellationToken ct)
     {
-        var node = FindByPath(path) ?? throw new SyncRequestException(ControlErrors.PathNotFound, $"'{path}' is not in this mount.");
+        // A placeholder appears on disk a moment before its node is stored (in that order on purpose: a crash in
+        // between leaves a placeholder nothing owns, never a stored node whose path is missing, which would read as a
+        // deletion). Whatever is applying the server's tree holds the tree lock across both, so waiting for it closes
+        // the gap for an open that names the new file.
+        var node = FindByPath(path)
+            ?? await WithTreeLockAsync(() => Task.FromResult(FindByPath(path)), ct).ConfigureAwait(false)
+            ?? throw new SyncRequestException(ControlErrors.PathNotFound, $"'{path}' is not in this mount.");
         if (_rules.IsIgnored(path))
         {
             throw new SyncRequestException(ControlErrors.BadRequest, $"'{path}' is ignored by this mount's rules.");
@@ -242,6 +248,16 @@ internal sealed partial class MountEngine
                 if (wait)
                 {
                     await HydrateNowAsync(node, path, ct).ConfigureAwait(false);
+
+                    // A hydration can end without content: another device took the file while it downloaded, or
+                    // bytes were written into the placeholder meanwhile. An open is never answered as if it had
+                    // content; it fails and can be tried again.
+                    if (Store.GetNode(MountId, node.NodeId) is not { State: NodeState.Hot or NodeState.Dirty or NodeState.Uploading })
+                    {
+                        throw new SyncRequestException(
+                            ControlErrors.NotLocal, $"'{path}' could not be made local just now (another device or another write got to it first); try again.");
+                    }
+
                     hydrated = true;
                 }
                 else
@@ -463,7 +479,19 @@ internal sealed partial class MountEngine
 
             if (local.Exists && local.IsMaterialized)
             {
-                await _adapter.EvictAsync(SpecFor(path, row), ct).ConfigureAwait(false);
+                try
+                {
+                    await _adapter.EvictAsync(SpecFor(path, row), ct).ConfigureAwait(false);
+                }
+                catch (IOException ex)
+                {
+                    // Not evictable now: written to after the look above (ConcurrentEditException), or the adapter has
+                    // edits of its own it has not handed over. Nothing changed; the file stays as it is and is looked
+                    // at again, which uploads an edit if there is one.
+                    _log.LogInformation(ex, "{Path} was not evicted; looking at it again.", path);
+                    QueuePath(path, TimeSpan.Zero);
+                    return false;
+                }
             }
 
             Store.InTransaction(() =>
@@ -550,6 +578,17 @@ internal sealed partial class MountEngine
             .Select(t => new FailedItem(
                 Store.GetPath(MountId, t.NodeId) ?? $"(node {t.NodeId})", t.Kind.ToString().ToLowerInvariant(), t.Error ?? "unknown", t.Attempts))
             .ToList();
+
+        // Nodes not shown because their name is a sibling's on this file system are listed with the failures: the
+        // user has to rename one of them, on another device or here, before both can be seen.
+        failed.AddRange(Store.ListByState(MountId, NodeState.Collided)
+            .Where(r => r.ParentId is { } parent && Store.GetNode(MountId, parent)?.State != NodeState.Collided)
+            .Take(100)
+            .Select(r => new FailedItem(
+                Store.GetPath(MountId, r.NodeId) ?? $"(node {r.NodeId})",
+                "show",
+                "Not shown: another item in the same folder has a name this file system treats as the same. Rename one of them.",
+                0)));
         var depth = Store.CountTransfers(MountId, TransferState.Queued) + Store.CountTransfers(MountId, TransferState.Running);
         var cursor = Store.GetAttachment(MountId)?.Cursor ?? 0;
         return new MountStatus(MountId, MountName, LocalPath, _state, _error, cursor, depth, states, failed);

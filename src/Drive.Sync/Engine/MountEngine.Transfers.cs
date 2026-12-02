@@ -406,7 +406,17 @@ internal sealed partial class MountEngine
                     throw new RescheduleException(_ctx.NowMs + 200);
                 }
 
-                await WithTreeLockAsync(() => RelocateRowAsConflictAsync(row, ct), ct).ConfigureAwait(false);
+                await WithTreeLockAsync(
+                    async () =>
+                    {
+                        // The feed may already have moved the row aside while this request was in flight (the server
+                        // gave its name to another node); then the next attempt carries that name, and nothing moves twice.
+                        if (Store.GetNode(MountId, row.NodeId) is { } current && current.Name == row.Name && current.ParentId == row.ParentId)
+                        {
+                            await RelocateRowAsConflictAsync(current, ct).ConfigureAwait(false);
+                        }
+                    },
+                    ct).ConfigureAwait(false);
             }
         }
     }

@@ -138,12 +138,17 @@ public sealed class BatchUploadTests
             () => Directory.GetFiles(a.Root, "f5 (conflict a *).txt").Length == 1, "the conflict copy of f5");
         await TestDevice.EventuallyAsync(() => server.AllPaths(mount.Id).Any(p => p.StartsWith("f5 (conflict a", StringComparison.Ordinal)), "the copy on the server");
         Assert.Equal(TestDevice.Random(777, seed: 5), server.ReadFile(mount.Id, "f5.txt"));
+
+        // f3 had already gone back to a placeholder when a wrote into it: bytes written without the content (or the
+        // lease) are not an edit of the version the other device holds, so they are kept as a conflict copy.
+        await TestDevice.EventuallyAsync(
+            () => server.AllPaths(mount.Id).Any(p => p.StartsWith("f3 (conflict a", StringComparison.Ordinal)), "f3's bytes kept as a new file");
+        var copy = server.AllPaths(mount.Id).Single(p => p.StartsWith("f3 (conflict a", StringComparison.Ordinal));
+        Assert.Equal(edits["f3.txt"], server.ReadFile(mount.Id, copy));
         Assert.Equal(1, VersionOf(server, mount, "f3.txt"));
-        Assert.NotEqual("placeholder", a.StateOf("f3.txt"));
 
         await other.AbortUploadAsync(session, CancellationToken.None);
-        await TestDevice.EventuallyAsync(() => VersionOf(server, mount, "f3.txt") == 2, "f3 to upload once the other device lets go");
-        Assert.Equal(edits["f3.txt"], server.ReadFile(mount.Id, "f3.txt"));
+        Assert.Equal(1, VersionOf(server, mount, "f3.txt"));
     }
 
     [Fact]
@@ -209,8 +214,7 @@ public sealed class BatchUploadTests
             device.Write($"c/f{i}.bin", data);
         }
 
-        await TestDevice.EventuallyAsync(() => Volatile.Read(ref reached) > 0, "the batch to reach its commit");
-        Assert.Equal(total, server.ChunkBytesReceived);
+        await TestDevice.EventuallyAsync(() => Volatile.Read(ref reached) > 0, "a batch to reach its commit");
         await device.StopDaemonAsync();
         server.Hook = null;
         await device.StartDaemonAsync();

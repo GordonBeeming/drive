@@ -90,6 +90,18 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     /// </summary>
     public bool StateWasReset => _catalog.WasCreated;
 
+    /// <inheritdoc />
+    /// <remarks>
+    /// The system owns the domain's folder, so there is no root to lose; what can be lost is the catalog. A catalog
+    /// created on this open knows nothing of what was there, so its view is reported as reset and the engine puts the
+    /// mount's items back instead of reading their absence as deletions. This adapter never infers a deletion from
+    /// absence itself: deletions come from the extension's own delete callbacks.
+    /// </remarks>
+    public Task<LocalRootState> CheckRootAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(StateWasReset
+            ? new LocalRootState(LocalRootStatus.Reset, $"The File Provider catalog for '{_domain}' was created afresh.")
+            : LocalRootState.ReadyState);
+
     /// <summary>The File Provider domain identifier for this mount.</summary>
     public string Domain => _domain;
 
@@ -702,7 +714,8 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         {
             // Answering "done" would let the engine forget the content while the edit is still only here; failing makes it look
             // again, find the edit, and keep it.
-            throw new IOException($"'{placeholder.Path}' holds edits that have not been uploaded; it is not removed.");
+            // The seam's "not evictable now": the engine looks at the file again instead of treating it as clean.
+            throw new ConcurrentEditException(placeholder.Path);
         }
 
         var domainPath = await EnsureDomainAsync(cancellationToken).ConfigureAwait(false);
@@ -715,7 +728,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
                 await ContentHash.OfFileAsync(LocalFile(domainPath, placeholder.Path), cancellationToken).ConfigureAwait(false),
                 row.CleanHash, StringComparison.Ordinal))
         {
-            throw new IOException($"'{placeholder.Path}' was changed after it was last uploaded; it is not removed.");
+            throw new ConcurrentEditException(placeholder.Path);
         }
 
         var announce = IsUnconfirmed(row);

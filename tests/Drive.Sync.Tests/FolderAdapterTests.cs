@@ -18,6 +18,7 @@ public sealed class FolderAdapterTests : IDisposable
         _adapter = new FolderAdapter(
             new PlatformAdapterContext(Drive.Contracts.MountId.New(), "m", _root, Path.Combine(_home, "s")),
             new FolderAdapterOptions { ScanInterval = TimeSpan.FromMilliseconds(200) });
+        _adapter.EstablishRootAsync(default).GetAwaiter().GetResult();
     }
 
     public void Dispose()
@@ -269,6 +270,37 @@ public sealed class FolderAdapterTests : IDisposable
     }
 
     [Fact]
+    public async Task A_placeholder_carries_its_stamp_from_the_moment_it_appears()
+    {
+        var stop = false;
+        var sawUnstamped = false;
+        var watcher = Task.Run(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                foreach (var file in Directory.GetFiles(_root, "p*.txt"))
+                {
+                    // A moved file keeps its modification time, so a placeholder seen at its creation time is one that
+                    // could be moved without its identity.
+                    if (Math.Abs((DateTime.UtcNow - new FileInfo(file).LastWriteTimeUtc).TotalMinutes) < 5)
+                    {
+                        sawUnstamped = true;
+                    }
+                }
+            }
+        });
+
+        for (var i = 0; i < 300; i++)
+        {
+            await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec($"p{i}.txt", NodeKind.File, 1, 1), default);
+        }
+
+        Volatile.Write(ref stop, true);
+        await watcher;
+        Assert.False(sawUnstamped, "a placeholder was visible before it was stamped");
+    }
+
+    [Fact]
     public async Task Every_placeholder_gets_its_own_stamp()
     {
         for (var i = 0; i < 300; i++)
@@ -287,6 +319,7 @@ public sealed class FolderAdapterTests : IDisposable
         var busy = new FolderAdapter(
             new PlatformAdapterContext(Drive.Contracts.MountId.New(), "m", Path.Combine(_home, "busy"), Path.Combine(_home, "busy-state")),
             new FolderAdapterOptions { ScanInterval = TimeSpan.FromMilliseconds(2), UseWatcher = false });
+        await busy.EstablishRootAsync(default);
         await busy.StartAsync(new RecordingSink(), default);
 
         await Task.WhenAll(Enumerable.Range(0, 4).Select(t => Task.Run(async () =>

@@ -90,7 +90,16 @@ public sealed class Scenario : IAsyncDisposable
         string? cursor = null;
         do
         {
-            var page = await Alice.Client.GetAsync<NodePage>(Routes.NodeChildren(folder, cursor, DriveLimits.PageSize));
+            using var response = await Alice.Client.SendAsync(HttpMethod.Get, Routes.NodeChildren(folder, cursor, DriveLimits.PageSize));
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                // Raised as the contract's error so a walk can skip a folder deleted while it was being listed; the
+                // generic helper fails the test outright on any unexpected status.
+                throw new Drive.Contracts.Errors.DriveApiException(Drive.Contracts.Errors.ApiProblem.For(Drive.Contracts.Errors.ErrorCodes.NotFound));
+            }
+
+            await Drive.Api.Tests.Infrastructure.ApiClient.EnsureAsync(response, System.Net.HttpStatusCode.OK);
+            var page = await Drive.Api.Tests.Infrastructure.ApiClient.ReadAsync<NodePage>(response);
             all.AddRange(page.Items);
             cursor = page.NextCursor;
         }

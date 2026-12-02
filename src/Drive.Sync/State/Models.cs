@@ -24,6 +24,12 @@ public enum NodeState
 
     /// <summary>The local bytes are being moved aside as a conflict copy.</summary>
     Conflict = 5,
+
+    /// <summary>
+    /// The server has the node, but its name is the same file on this file system as a sibling's (a difference of case
+    /// or Unicode normalisation only), so it is not shown here. Nothing local belongs to it until the clash goes away.
+    /// </summary>
+    Collided = 6,
 }
 
 internal sealed record NodeRow(

@@ -1,3 +1,4 @@
+using Drive.Sync.Platform;
 using Drive.Sync.FileProvider.Tests.Support;
 using Drive.Sync.FileProvider.Wire;
 using Drive.Sync.Tests.Fakes;
@@ -170,7 +171,7 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
         await File.WriteAllBytesAsync(mount.System.FullPath(name), saved);
         var evictions = mount.System.Evictions.Count;
 
-        await Assert.ThrowsAsync<IOException>(() => mount.Adapter.EvictAsync(
+        await Assert.ThrowsAsync<ConcurrentEditException>(() => mount.Adapter.EvictAsync(
             new Drive.Sync.Platform.PlaceholderSpec(name, Drive.Contracts.Nodes.NodeKind.File, 1200, 1), CancellationToken.None));
 
         Assert.Equal(evictions, mount.System.Evictions.Count);

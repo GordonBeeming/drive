@@ -23,6 +23,8 @@ internal interface IDaemonClient : IAsyncDisposable
     Task ResetAsync(string mount, CancellationToken cancellationToken);
 
     Task RetryFailedAsync(string mount, CancellationToken cancellationToken);
+
+    Task<string?> ConfirmDeletesAsync(string mount, CancellationToken cancellationToken);
 }
 
 /// <summary>Connects to the daemon's socket and turns "nobody is listening" into a message that says what to do.</summary>
@@ -100,6 +102,8 @@ internal sealed class SocketDaemonClient(DaemonControlClient inner) : IDaemonCli
     public Task ResetAsync(string mount, CancellationToken cancellationToken) => inner.ResetAsync(mount, cancellationToken);
 
     public Task RetryFailedAsync(string mount, CancellationToken cancellationToken) => inner.RetryFailedAsync(mount, cancellationToken);
+
+    public Task<string?> ConfirmDeletesAsync(string mount, CancellationToken cancellationToken) => inner.ConfirmDeletesAsync(mount, cancellationToken);
 
     public ValueTask DisposeAsync() => inner.DisposeAsync();
 }

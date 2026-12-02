@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text.Json;
 using Drive.Contracts;
 using Drive.Contracts.Auth;
 using Drive.Contracts.Client;
@@ -83,6 +84,44 @@ public sealed class FakeDriveServer
         lock (_gate)
         {
             _calls[name] = _calls.GetValueOrDefault(name) + 1;
+        }
+    }
+
+    /// <summary>The largest request body the server accepts, as serialized JSON. The real limit is 8 MiB.</summary>
+    public int RequestBodyLimit { get; set; } = DriveLimits.RequestMaxBytes;
+
+    public int RefusedTooLarge { get; private set; }
+
+    internal void NoteTooLarge()
+    {
+        lock (_gate)
+        {
+            RefusedTooLarge++;
+        }
+    }
+
+    /// <summary>When set, the next change feed page that has more than one change loses its first change.</summary>
+    public bool DropFirstChangeOfNextPage { get; set; }
+
+    internal bool TakeDropFirst()
+    {
+        lock (_gate)
+        {
+            var drop = DropFirstChangeOfNextPage;
+            DropFirstChangeOfNextPage = false;
+            return drop;
+        }
+    }
+
+    /// <summary>The server takes the lease from <paramref name="target"/> and says so on the feed, as the lease sweep does.</summary>
+    public void ExpireLease(MountId mount, string path, DeviceId target)
+    {
+        lock (_gate)
+        {
+            var info = Find(mount, path) ?? throw new InvalidOperationException("No such file.");
+            var m = _mounts[mount];
+            m.Leases.Remove(info.Id);
+            m.Append(ChangeKind.LeaseRevoked, DeviceId.From(Guid.Empty), info.Id, null, null, null, null, target);
         }
     }
 
@@ -494,6 +533,15 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
         public void Dispose() => InsideBatch.Value = false;
     }
 
+    private void EnforceBodyLimit(int bytes)
+    {
+        if (bytes > server.RequestBodyLimit)
+        {
+            server.NoteTooLarge();
+            throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded, "The request body is too large.");
+        }
+    }
+
     private async Task EnterAsync(string call, CancellationToken ct)
     {
         if (!InsideBatch.Value)
@@ -656,6 +704,11 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
 
             var size = Math.Min(limit ?? DriveLimits.PageSize, DriveLimits.PageSize);
             var items = m.Changes.Where(c => c.Seq > since).Take(size).ToList();
+            if (items.Count > 1 && server.TakeDropFirst())
+            {
+                items.RemoveAt(0);
+            }
+
             var head = m.Changes.Count == 0 ? 0 : m.Changes[^1].Seq;
             if (items.Count == 0)
             {
@@ -1045,6 +1098,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
             throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
         }
 
+        EnforceBodyLimit(JsonSerializer.SerializeToUtf8Bytes(request, DriveJsonContext.Default.BatchCreateNodesRequest).Length);
         using var scope = new BatchScope();
         var items = new List<BatchCreateNodeItem>();
         foreach (var item in request.Items)
@@ -1070,6 +1124,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
             throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
         }
 
+        EnforceBodyLimit(JsonSerializer.SerializeToUtf8Bytes(request, DriveJsonContext.Default.BatchDeclareIntentsRequest).Length);
         using var scope = new BatchScope();
         var results = new List<BatchIntentResult>();
         var missing = new List<ContentHash>();

@@ -45,6 +45,21 @@ public sealed class DriveSyncOptions
     /// <summary>Most nodes in one batch lease request, at most <see cref="DriveLimits.LeaseBatchMax"/>.</summary>
     public int LeaseBatchSize { get; set; } = 200;
 
+    /// <summary>
+    /// Local deletions are held for confirmation (<c>drive confirm-deletes</c>) when together they would delete at least
+    /// this many nodes and at least half of the mount. An ordinary <c>rm -rf some-folder</c> stays under it and syncs.
+    /// </summary>
+    public int BulkDeleteMinimum { get; set; } = 100;
+
+    /// <summary>
+    /// How long local deletions wait for more of them before they are judged together. One <c>rm -rf</c> reaches the
+    /// engine as many events; judging each on its own would let a mass deletion through a piece at a time.
+    /// </summary>
+    public TimeSpan DeleteSettlePeriod { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>How often a mount whose folder is missing, or whose deletions are held, looks again.</summary>
+    public TimeSpan RootRecheckInterval { get; set; } = TimeSpan.FromSeconds(10);
+
     /// <summary>Whether to listen on the control socket.</summary>
     public bool EnableControlServer { get; set; } = true;
 
@@ -69,6 +84,12 @@ public sealed class DriveSyncOptions
         if (TransferConcurrency < 1 || DownloadParallelism < 1 || MaxAttempts < 1)
         {
             throw new InvalidOperationException("Concurrency and attempt limits must be at least 1.");
+        }
+
+        if (BulkDeleteMinimum < 1 || RootRecheckInterval <= TimeSpan.Zero || DeleteSettlePeriod < TimeSpan.Zero)
+        {
+            throw new InvalidOperationException(
+                "BulkDeleteMinimum must be at least 1, RootRecheckInterval positive and DeleteSettlePeriod not negative.");
         }
 
         if (LeaseBatchSize is < 1 or > DriveLimits.LeaseBatchMax)

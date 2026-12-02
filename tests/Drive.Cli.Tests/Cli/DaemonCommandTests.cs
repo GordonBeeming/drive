@@ -152,6 +152,32 @@ public sealed class DaemonCommandTests
     }
 
     [Fact]
+    public async Task Status_shows_a_paused_mount_with_its_held_deletes_and_the_command_to_apply_them()
+    {
+        using var cli = new CliHarness();
+        const string held = "240 files and folders are missing from '/sync/work' (240 of the mount's 300). Nothing was deleted on the server. If you deleted them, run `drive confirm-deletes work`; if not, put them back and they sync as before.";
+        cli.Daemon.Status = new DaemonStatus("test-mac", null, [Mount("work", state: "paused", error: held)], null);
+
+        Assert.Equal(0, await cli.RunAsync("status"));
+
+        Assert.Contains("paused", cli.Console.StdOut, StringComparison.Ordinal);
+        Assert.Contains("work paused: 240 files and folders are missing", cli.Console.StdOut, StringComparison.Ordinal);
+        Assert.Contains("drive confirm-deletes work", cli.Console.StdOut, StringComparison.Ordinal);
+        Assert.DoesNotContain("work error:", cli.Console.StdOut, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Confirm_deletes_asks_the_daemon_for_the_named_mount_and_prints_what_it_did()
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(0, await cli.RunAsync("confirm-deletes", "work"));
+
+        Assert.Equal(["confirm-deletes:work"], cli.Daemon.Calls);
+        Assert.Contains("Deleted 0 files and folders.", cli.Console.StdOut, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Retry_without_a_mount_requeues_every_attached_mount()
     {
         using var cli = new CliHarness();

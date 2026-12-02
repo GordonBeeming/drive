@@ -111,4 +111,30 @@ public sealed class StateStoreTests : IDisposable
 
         Assert.Equal(chunks, store.GetChunks(mount, node));
     }
+
+    [Fact]
+    public void A_restart_keeps_an_upload_that_will_resume_and_makes_an_orphaned_one_dirty()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+        var root = NodeId.New();
+        var resuming = NodeId.New();
+        var orphaned = NodeId.New();
+        var hydrating = NodeId.New();
+        store.UpsertNode(new NodeRow(mount, root, null, string.Empty, NodeKind.Folder, null, 0, default, 0, NodeState.Hot, true, 0, 0, null));
+        foreach (var (id, name, state) in new[] { (resuming, "a", NodeState.Uploading), (orphaned, "b", NodeState.Uploading), (hydrating, "c", NodeState.Hydrating) })
+        {
+            store.UpsertNode(new NodeRow(mount, id, root, name, NodeKind.File, null, 1, default, 1, state, true, 0, 0, null));
+        }
+
+        store.Enqueue(mount, TransferKind.Upload, resuming, 0, 0);
+        store.Claim(mount, 0, 10, new HashSet<NodeId>());
+
+        store.RecoverAfterRestart(mount);
+
+        Assert.Equal(NodeState.Uploading, store.GetNode(mount, resuming)!.State);
+        Assert.Equal(TransferState.Queued, store.ListTransfersForNode(mount, resuming).Single().State);
+        Assert.Equal(NodeState.Dirty, store.GetNode(mount, orphaned)!.State);
+        Assert.Equal(NodeState.Placeholder, store.GetNode(mount, hydrating)!.State);
+    }
 }

@@ -20,6 +20,7 @@
     <Compile Include="..\Drive.Sync.Tests\Fakes\FakeDriveServer.cs" Link="Fakes\FakeDriveServer.cs" />
     <Compile Include="..\Drive.Sync.Tests\Fakes\FileLogger.cs" Link="Fakes\FileLogger.cs" />
     <Compile Include="..\Drive.Sync.Tests\Fakes\TestDevice.cs" Link="Fakes\TestDevice.cs" />
+    <Compile Include="..\Drive.Sync.Tests\Fakes\ScriptedAdapter.cs" Link="Fakes\ScriptedAdapter.cs" />
   </ItemGroup>
 
   <ItemGroup>

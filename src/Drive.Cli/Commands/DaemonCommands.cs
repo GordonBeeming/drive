@@ -14,6 +14,7 @@ internal static class DaemonCommands
         yield return CreatePull(context);
         yield return CreateEvict(context);
         yield return CreateRetry(context);
+        yield return CreateConfirmDeletes(context);
         yield return CreateRule(context);
     }
 
@@ -50,6 +51,17 @@ internal static class DaemonCommands
         var retry = new Command("retry", "Try the transfers that gave up again.") { mount };
         retry.SetHandler(context, (parse, ct) => RetryAsync(context, parse.GetValue(mount), ct));
         return retry;
+    }
+
+    private static Command CreateConfirmDeletes(CliContext context)
+    {
+        var mount = new Argument<string>("mount") { Description = "Mount name or id." };
+        var confirm = new Command(
+            "confirm-deletes",
+            "Delete on the server the files a mount is holding back because so many went missing at once (status shows the mount as paused).")
+        { mount };
+        confirm.SetHandler(context, (parse, ct) => ConfirmDeletesAsync(context, parse.GetRequiredValue(mount), ct));
+        return confirm;
     }
 
     private static Command CreateRule(CliContext context)
@@ -165,7 +177,9 @@ internal static class DaemonCommands
             text.Append('\n').Append(Formatting.Table(["MOUNT", "STATE", "QUEUE", "FILES", "PATH"], rows));
             foreach (var mount in daemon.Mounts.Where(m => m.Error is not null))
             {
-                text.Append("\n").Append(mount.Name).Append(" error: ").Append(mount.Error).Append('\n');
+                // A paused mount is holding local deletions for confirmation; its message says how many and the command.
+                var label = mount.State == "paused" ? " paused: " : " error: ";
+                text.Append("\n").Append(mount.Name).Append(label).Append(mount.Error).Append('\n');
             }
 
             foreach (var failed in daemon.Mounts.SelectMany(m => m.Failed.Select(f => (Mount: m.Name, Item: f))))
@@ -239,6 +253,14 @@ internal static class DaemonCommands
         }
 
         context.Console.Out.WriteLine(mounts.Count == 0 ? "No mounts are attached." : $"Re-queued failed transfers for {string.Join(", ", mounts)}.");
+        return ExitCodes.Success;
+    }
+
+    internal static async Task<int> ConfirmDeletesAsync(CliContext context, string mount, CancellationToken cancellationToken)
+    {
+        await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+        var message = await daemon.ConfirmDeletesAsync(mount, cancellationToken).ConfigureAwait(false);
+        context.Console.Out.WriteLine(message ?? "Done.");
         return ExitCodes.Success;
     }
 
