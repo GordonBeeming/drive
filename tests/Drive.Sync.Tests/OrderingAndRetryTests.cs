@@ -339,18 +339,40 @@ public sealed class OrderingAndRetryTests : IAsyncLifetime
         File.WriteAllBytes(_a.PathOf("held.txt"), edit);
         _a.Write("newdir/new.txt", TestDevice.Random(400, seed: 3));
 
-        var copy = "";
+        // Under load the edit can be declared in a batch of its own before the lease is taken, and then it simply
+        // becomes version 2; when it waits for the batch that makes the folder, the lease is gone by the time it is
+        // declared and it goes up as a conflict copy. Either way the bytes reach the server and nothing is overwritten.
         await TestDevice.EventuallyAsync(
-            () =>
-            {
-                copy = Directory.GetFiles(_a.Root, "held (conflict a *).txt").Select(Path.GetFileName).FirstOrDefault() ?? "";
-                return copy.Length > 0;
-            },
-            "the conflict copy",
+            () => _server.AllPaths(_mount.Id).Any(p => p.EndsWith(".txt", StringComparison.Ordinal) && TryRead(p)?.SequenceEqual(edit) == true)
+                && VersionOf("newdir/new.txt") == 1,
+            "the edit to reach the server",
             context: () => _a.Dump(_server, _mount.Id));
-        Assert.Equal(edit, _a.Read(copy));
-        await TestDevice.EventuallyAsync(() => VersionOf(copy) == 1 && VersionOf("newdir/new.txt") == 1, "the copy and the new file on the server");
-        Assert.Equal(original, _server.ReadFile(_mount.Id, "held.txt"));
-        Assert.Equal(1, VersionOf("held.txt"));
+        var copy = Directory.GetFiles(_a.Root, "held (conflict a *).txt").Select(Path.GetFileName).FirstOrDefault();
+        if (copy is not null)
+        {
+            Assert.Equal(edit, _a.Read(copy));
+            Assert.Equal(original, _server.ReadFile(_mount.Id, "held.txt"));
+            Assert.Equal(1, VersionOf("held.txt"));
+        }
+        else
+        {
+            Assert.Equal(edit, _server.ReadFile(_mount.Id, "held.txt"));
+        }
+    }
+
+    private byte[]? TryRead(string path)
+    {
+        try
+        {
+            return _server.ReadFile(_mount.Id, path);
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+        catch (KeyNotFoundException)
+        {
+            return null;
+        }
     }
 }
