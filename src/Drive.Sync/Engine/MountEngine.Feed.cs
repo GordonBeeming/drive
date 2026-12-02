@@ -517,6 +517,12 @@ internal sealed partial class MountEngine
                 return;
 
             case NodeState.Hydrating:
+                if (newer is not null && _hydratingVersion.TryGetValue(row.NodeId, out var fetching) && newer.Number <= fetching)
+                {
+                    // The feed is announcing the version this download already carries (the lease answer was ahead of it).
+                    return;
+                }
+
                 _revokedWhileBusy[row.NodeId] = 0;
                 return;
 

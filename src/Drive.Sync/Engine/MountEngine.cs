@@ -33,6 +33,9 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private readonly object _busyLock = new();
     private readonly HashSet<NodeId> _busy = [];
     private readonly ConcurrentDictionary<NodeId, byte> _revokedWhileBusy = new();
+
+    /// <summary>The version number each running hydration is fetching, so the feed's notice of that very version is not taken for a newer one.</summary>
+    private readonly ConcurrentDictionary<NodeId, long> _hydratingVersion = new();
     private readonly ConcurrentDictionary<NodeId, SemaphoreSlim> _hydrationGates = new();
     private readonly ConcurrentDictionary<ContentHash, Task> _sending = new();
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
