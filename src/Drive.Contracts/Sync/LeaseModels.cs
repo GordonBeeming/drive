@@ -20,14 +20,20 @@ public enum LeaseState
 /// <param name="State">Held, or declared once an intent exists.</param>
 /// <param name="ExpiresAt">When the lease lapses unless renewed, UTC.</param>
 /// <param name="Version">The file's current version at grant time, or null for a file with none yet.</param>
-/// <param name="PreviousHolder">The device that held it before and has been sent a <c>LeaseRevoked</c>, if any.</param>
+/// <param name="PreviousHolder">The device that held it before and has been sent a <c>LeaseRevoked</c>, if any.
+/// A declared upload reports it again if the declaration is repeated, so a device that lost the file between
+/// its last sync and its declaration can always find out.</param>
+/// <param name="Generation">Counts changes of holder of this file's lease, starting at 1. It never goes down, even
+/// across a lease that was released or lapsed, so a hydration or a revocation can be tied to the grant it belongs to.
+/// 0 means the server did not say.</param>
 public sealed record LeaseInfo(
     NodeId NodeId,
     DeviceId DeviceId,
     LeaseState State,
     DateTimeOffset ExpiresAt,
     VersionInfo? Version,
-    DeviceId? PreviousHolder);
+    DeviceId? PreviousHolder,
+    long Generation = 0);
 
 /// <summary>Requests leases on up to <see cref="DriveLimits.LeaseBatchMax"/> nodes of one mount.</summary>
 public sealed record BatchLeaseRequest(IReadOnlyList<NodeId> NodeIds);
