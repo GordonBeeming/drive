@@ -499,4 +499,38 @@ public sealed class FolderAdapterSafetyTests : IAsyncLifetime
         Assert.False(marked);
         Assert.True((await _adapter.GetStateAsync("f.bin", default)).IsDirty);
     }
+
+    [Fact]
+    public async Task A_save_that_replaces_the_file_while_it_is_removed_is_never_deleted()
+    {
+        await HydratedAsync("f.bin", [1, 2, 3]);
+        var saved = false;
+        _adapter.FileSystem.BeforeChange = rel =>
+        {
+            if (rel == "f.bin" && !saved)
+            {
+                saved = true;
+                SaveByRename("f.bin", [6, 6, 6, 6]);
+            }
+        };
+
+        await Assert.ThrowsAsync<ConcurrentEditException>(() => _adapter.RemoveAsync("f.bin", default));
+
+        Assert.True(saved);
+        Assert.Equal([6, 6, 6, 6], File.ReadAllBytes(Full("f.bin")));
+        Assert.Empty(Directory.GetFiles(Root, ".drive-tmp-*"));
+    }
+
+    [Fact]
+    public async Task A_failure_after_the_old_file_moved_aside_puts_it_back_at_once()
+    {
+        await HydratedAsync("f.bin", [1, 2, 3]);
+        _adapter.FileSystem.AfterDisplace = _ => throw new IOException("the disk went away for a moment");
+
+        await Assert.ThrowsAsync<IOException>(() => _adapter.EvictAsync(new PlaceholderSpec("f.bin", NodeKind.File, 3, 1), default));
+
+        Assert.Equal([1, 2, 3], File.ReadAllBytes(Full("f.bin")));
+        Assert.Empty(Directory.GetFiles(Root, ".drive-tmp-*"));
+        Assert.False((await _adapter.GetStateAsync("f.bin", default)).IsDirty);
+    }
 }

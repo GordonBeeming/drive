@@ -222,6 +222,23 @@ internal sealed partial class MountEngine
             return 0;
         }
 
+        if (pass.Confirmed is null && _hold is { } current)
+        {
+            // While deletions are held, more of them join the hold instead of being judged one pass at a time, so a loss
+            // that arrives piece by piece cannot leak through after the first piece was held. A whole-tree look sees
+            // everything still missing, so it replaces the held set; a live pass adds to it.
+            var joined = pass.FullScan
+                ? top
+                : top.Concat(current.Top
+                        .Where(id => !ids.Contains(id))
+                        .Select(id => (Row: Store.GetNode(MountId, id), Path: Store.GetPath(MountId, id)))
+                        .Where(h => h.Row is not null && h.Path is not null)
+                        .Select(h => (h.Row!, h.Path!)))
+                    .ToList();
+            Hold(joined, "more went missing while deletions were held");
+            return 0;
+        }
+
         // A confirmed set is applied as it was shown; anything missing beyond it is judged on its own.
         var confirmed = pass.Confirmed is { } set ? top.Where(m => set.Contains(m.Row.NodeId)).ToList() : [];
         var rest = top.Except(confirmed).ToList();

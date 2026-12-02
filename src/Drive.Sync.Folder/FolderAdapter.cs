@@ -346,6 +346,13 @@ public sealed class FolderAdapter : IPlatformAdapter
     {
         try
         {
+            if (!_fs.RootExists())
+            {
+                // A root that went away (an ejected volume, a moved folder) says nothing about the files in it: no
+                // deletions are posted and the last snapshot is kept, so the files' return is not reported as new.
+                return Task.CompletedTask;
+            }
+
             var current = TakeSnapshot(removeStaging: false);
             Dictionary<string, Entry> previous;
             lock (_snapshotLock)
@@ -654,15 +661,21 @@ public sealed class FolderAdapter : IPlatformAdapter
     /// </summary>
     private void RecoverAsides()
     {
-        foreach (var (aside, target, size, mtime) in _index.ListAsides())
+        foreach (var (aside, target, size, mtime, removing) in _index.ListAsides())
         {
             if (_fs.Stat(aside) is { IsFolder: false } displaced)
             {
-                if (_fs.Stat(target) is null)
+                var expected = displaced.Length == size && displaced.MTimeTicks == mtime;
+                if (removing && expected)
+                {
+                    // A removal of the checked entry that stopped halfway: finish it.
+                    _fs.Unlink(aside);
+                }
+                else if (_fs.Stat(target) is null)
                 {
                     _fs.Rename(aside, target);
                 }
-                else if (displaced.Length == size && displaced.MTimeTicks == mtime)
+                else if (expected)
                 {
                     _fs.Unlink(aside);
                 }
@@ -791,13 +804,37 @@ public sealed class FolderAdapter : IPlatformAdapter
 
         if (!entry.Value.IsFolder)
         {
-            var placeholder = _index.GetPlaceholder(path) is not null && entry.Value.Length == 0;
+            var stamp = _index.GetPlaceholder(path) is not null ? _index.GetPlaceholderStamp(path) : (long?)null;
+            var placeholder = stamp is not null && entry.Value.Length == 0;
             if (!placeholder && !MatchesClean(path, entry.Value))
             {
                 throw new ConcurrentEditException(path);
             }
 
-            _fs.Unlink(path);
+            // Removed only if what is there at the moment of removal is still the placeholder or the clean copy: a
+            // save that replaced the file after the look above is put back, never deleted.
+            var aside = StagingBeside(path);
+            var expected = entry.Value;
+            _index.AddAside(aside, path, expected.Length, expected.MTimeTicks, removing: true);
+            ReplaceOutcome outcome;
+            try
+            {
+                outcome = _fs.RemoveChecked(path, aside, displaced =>
+                    displaced is { IsFolder: false, IsOther: false } d && d.Length == expected.Length && d.MTimeTicks == expected.MTimeTicks);
+            }
+            finally
+            {
+                if (_fs.Stat(aside) is null)
+                {
+                    _index.RemoveAside(aside);
+                }
+            }
+
+            if (outcome == ReplaceOutcome.Refused)
+            {
+                throw new ConcurrentEditException(path);
+            }
+
             _index.RemoveTree(path);
             Forget(path);
             return Task.FromResult(true);

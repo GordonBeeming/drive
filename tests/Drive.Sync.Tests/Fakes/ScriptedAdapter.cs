@@ -23,7 +23,14 @@ public sealed class ScriptedAdapter(IPlatformAdapter inner) : IPlatformAdapter
     private Task BeforeAsync(string method, string path, CancellationToken ct) =>
         Before is { } before ? before(method, path, ct) : Task.CompletedTask;
 
-    public Task StartAsync(ILocalEventSink sink, CancellationToken cancellationToken) => inner.StartAsync(sink, cancellationToken);
+    /// <summary>The engine's side of the seam, once started: a test can report events the way a watcher would.</summary>
+    public ILocalEventSink? Sink { get; private set; }
+
+    public Task StartAsync(ILocalEventSink sink, CancellationToken cancellationToken)
+    {
+        Sink = sink;
+        return inner.StartAsync(sink, cancellationToken);
+    }
 
     public async Task<LocalRootState> CheckRootAsync(CancellationToken cancellationToken)
     {
