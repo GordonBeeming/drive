@@ -91,13 +91,15 @@ adapter's `CheckRootAsync` says whether the root is there and is this mount's. T
 unmounted volume, a moved folder or one restored from elsewhere puts the mount in the error state, nothing is
 scanned or deleted, and the mount looks again every `RootRecheckInterval` until the root is back. An unmarked root
 needs `drive reset`. When the adapter's own records are lost but the root is still marked (`LocalRootStatus.Reset`),
-the engine re-reads the server and puts missing paths back as placeholders instead of deleting them.
+the engine re-reads the server and puts missing paths back as placeholders instead of deleting them. The File
+Provider adapter has no root to lose; it reports `Reset` when its catalog was created afresh.
 
 **Mass deletions wait for confirmation.** Local deletions are collected until none have turned up for
 `DeleteSettlePeriod`, then judged together. If they cover at least `BulkDeleteMinimum` nodes (100) and at least half
 of the mount, they are held: status shows the mount as `paused` with the count, nothing reaches the server, and
 `drive confirm-deletes <mount>` applies them. A held deletion clears by itself if the files come back. An ordinary
-`rm -rf some-folder` stays under the limit and syncs.
+`rm -rf some-folder` stays under the limit and syncs. Only deletions inferred from the local disk are held; a
+deletion that arrives from the server is always applied.
 
 **Bytes only become a new version of a file when this device held its content.** Content found in a placeholder
 (written into it, copied over it, or a hydrate that finished just before a crash) is adopted if it is the server's
@@ -106,9 +108,13 @@ before it applies a remote version or delete to a placeholder, and the adapter n
 content: it fails with `ConcurrentEditException` instead.
 
 **Every multi-step change is ordered so a crash reads correctly.** The folder adapter records what a file is about
-to become before the file changes (a hydrated file's clean size and time, an evicted file's placeholder mark) and
-swaps content in with one atomic rename; it checks the file once more just before the swap and refuses with
-`ConcurrentEditException` if it changed. A conflict copy keeps its row in the `Conflict` state, with the conflict
+to become before the file changes (a new placeholder's stamp, a hydrated file's clean size and time, an evicted file's
+placeholder mark) and then brings the change in with one atomic rename from a staging name beside it; it checks the
+file once more just before the swap and refuses with `ConcurrentEditException` if it changed. A placeholder's marks
+never move on their own: when a file is found under a new name by its stamp or its clean size and time, the adapter
+reports the move but re-keys nothing until the engine has renamed the node and calls `MoveAsync`, so a restart in
+between still sees a move, not a deletion. A new version for a placeholder only updates one that is still there
+(`UpdatePlaceholderAsync` never creates one), so a placeholder the user moved or deleted is not brought back. A conflict copy keeps its row in the `Conflict` state, with the conflict
 name stored, until the placeholder is back at the original path; on start these are finished before anything reads
 a missing path. A crash at any step leaves the old clean file or the new placeholder, never a missing path and never
 a file that looks edited.

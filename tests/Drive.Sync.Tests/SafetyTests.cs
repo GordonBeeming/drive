@@ -366,7 +366,7 @@ public sealed class SafetyTests : IAsyncLifetime
         _a.BeforeAdapterCall = null;
         CountDeletes();
         await _a.StartDaemonAsync();
-        await _a.Daemon.WaitUntilReadyAsync(CancellationToken.None);
+        await _a.Daemon.WaitUntilReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(90));
 
         await _a.EventuallyStateAsync("c.txt", "placeholder");
         var copy = ConflictCopyOf(_a, "", "c (conflict a *).txt");

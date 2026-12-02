@@ -120,7 +120,9 @@ public sealed class TestDevice : IAsyncDisposable
     {
         await StopDaemonAsync();
         await StartDaemonAsync();
-        await Daemon.WaitUntilReadyAsync(CancellationToken.None);
+
+        // A start that never becomes ready (catch-up retrying forever) fails the test instead of hanging the run.
+        await Daemon.WaitUntilReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(90));
     }
 
     public Task AttachAsync(MountInfo mount, RuleSet? rules = null) =>
