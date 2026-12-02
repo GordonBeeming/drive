@@ -14,8 +14,12 @@ internal static unsafe partial class MacOsKeychain
     private const string SecurityPath = "/System/Library/Frameworks/Security.framework/Security";
     private const uint Utf8Encoding = 0x08000100;
 
+    // A token pair is a few hundred bytes; anything near this size is not ours.
+    private const long MaxSecretBytes = 64 * 1024;
+
     public const int Success = 0;
     public const int ItemNotFound = -25300;
+    public const int DuplicateItem = -25299;
 
     private static readonly Lazy<Symbols> Loaded = new(Symbols.Load);
 
@@ -42,7 +46,13 @@ internal static unsafe partial class MacOsKeychain
 
         try
         {
-            var length = (int)CoreFoundation.CFDataGetLength(result);
+            var size = CoreFoundation.CFDataGetLength(result);
+            if (size < 0 || size > MaxSecretBytes)
+            {
+                throw new KeychainException("read (the stored item is not a token pair)", -1);
+            }
+
+            var length = (int)size;
             var bytes = new byte[length];
             new ReadOnlySpan<byte>(CoreFoundation.CFDataGetBytePtr(result), length).CopyTo(bytes);
             return bytes;
@@ -58,7 +68,7 @@ internal static unsafe partial class MacOsKeychain
     {
         var symbols = Loaded.Value;
         using var scope = new CfScope();
-        var data = scope.NewData(secret);
+        var data = scope.NewSecretData(secret);
 
         var query = scope.NewDictionary(symbols);
         AddItemKey(scope, symbols, query, service, account);
@@ -84,6 +94,18 @@ internal static unsafe partial class MacOsKeychain
         CoreFoundation.CFDictionarySetValue(item, symbols.Accessible, symbols.AccessibleAfterFirstUnlockThisDeviceOnly);
 
         status = Security.SecItemAdd(item, out _);
+        if (status == DuplicateItem)
+        {
+            // Another process created the item between our update and our add; its item is there to update now.
+            status = Security.SecItemUpdate(query, changes);
+            if (status != Success)
+            {
+                throw new KeychainException("update", status);
+            }
+
+            return;
+        }
+
         if (status != Success)
         {
             throw new KeychainException("add", status);
@@ -116,6 +138,7 @@ internal static unsafe partial class MacOsKeychain
     private sealed class CfScope : IDisposable
     {
         private readonly List<nint> _owned = [];
+        private readonly List<nint> _secrets = [];
 
         public nint NewDictionary(Symbols symbols) => Track(
             CoreFoundation.CFDictionaryCreateMutable(0, 0, symbols.KeyCallBacks, symbols.ValueCallBacks));
@@ -126,10 +149,29 @@ internal static unsafe partial class MacOsKeychain
             return Track(CoreFoundation.CFStringCreateWithBytes(0, bytes, bytes.Length, Utf8Encoding, false));
         }
 
-        public nint NewData(ReadOnlySpan<byte> value) => Track(CoreFoundation.CFDataCreate(0, value, value.Length));
+        /// <summary>
+        /// Holds a copy of a secret in a mutable CFData so it can be zeroed before it is freed; releasing the
+        /// object alone would leave the bytes in freed memory. The Keychain keeps its own copy.
+        /// </summary>
+        public nint NewSecretData(ReadOnlySpan<byte> value)
+        {
+            var data = Track(CoreFoundation.CFDataCreateMutable(0, 0));
+            CoreFoundation.CFDataAppendBytes(data, value, value.Length);
+            _secrets.Add(data);
+            return data;
+        }
 
         public void Dispose()
         {
+            foreach (var secret in _secrets)
+            {
+                var pointer = CoreFoundation.CFDataGetMutableBytePtr(secret);
+                if (pointer != null)
+                {
+                    new Span<byte>(pointer, (int)CoreFoundation.CFDataGetLength(secret)).Clear();
+                }
+            }
+
             foreach (var handle in _owned)
             {
                 CoreFoundation.CFRelease(handle);
@@ -213,7 +255,13 @@ internal static unsafe partial class MacOsKeychain
             [MarshalAs(UnmanagedType.U1)] bool isExternalRepresentation);
 
         [LibraryImport(CoreFoundationPath)]
-        public static partial nint CFDataCreate(nint allocator, ReadOnlySpan<byte> bytes, nint length);
+        public static partial nint CFDataCreateMutable(nint allocator, nint capacity);
+
+        [LibraryImport(CoreFoundationPath)]
+        public static partial void CFDataAppendBytes(nint data, ReadOnlySpan<byte> bytes, nint length);
+
+        [LibraryImport(CoreFoundationPath)]
+        public static partial byte* CFDataGetMutableBytePtr(nint data);
 
         [LibraryImport(CoreFoundationPath)]
         public static partial nint CFDataGetLength(nint data);
@@ -242,10 +290,26 @@ internal static unsafe partial class MacOsKeychain
 public sealed class KeychainException : Exception
 {
     public KeychainException(string operation, int status)
-        : base($"The Keychain {operation} failed (OSStatus {status}).")
+        : base($"The Keychain {operation} failed (OSStatus {status}).{Hint(status)}")
     {
         Status = status;
     }
 
     public int Status { get; }
+
+    private static string Hint(int status) => status switch
+    {
+        // errSecInteractionNotAllowed: locked, or no login session to show a prompt in (ssh, a daemon before login).
+        -25308 => " The login keychain is locked or there is no user session to unlock it; unlock it by logging in to the Mac, then try again.",
+
+        // errSecAuthFailed, errSecUserCanceled, errSecInvalidOwnerEdit: access was refused.
+        -25293 or -128 => " Access to the Keychain item was refused.",
+
+        // errSecNotAvailable, errSecNoSuchKeychain: nothing to store into.
+        -25291 or -25294 => " No login keychain is available for this user.",
+
+        // errSecMissingEntitlement: the binary lacks what the data-protection keychain needs.
+        -34018 => " This build is not entitled to use the Keychain.",
+        _ => string.Empty,
+    };
 }

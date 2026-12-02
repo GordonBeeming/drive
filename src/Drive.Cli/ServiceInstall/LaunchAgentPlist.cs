@@ -16,6 +16,15 @@ internal static class LaunchAgentPlist
         string workingDirectory,
         IReadOnlyDictionary<string, string> environment)
     {
+        // Escaping covers markup characters, but XML 1.0 cannot carry control characters at all.
+        foreach (var value in programArguments.Concat([label, logFile, workingDirectory]).Concat(environment.Keys).Concat(environment.Values))
+        {
+            if (value.Any(char.IsControl))
+            {
+                throw new ServiceInstallException("A path or value for the service contains a control character, which a launchd property list cannot hold.");
+            }
+        }
+
         var plist = new StringBuilder();
         plist.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         plist.Append("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n");

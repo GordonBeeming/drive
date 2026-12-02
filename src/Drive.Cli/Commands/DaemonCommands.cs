@@ -342,7 +342,7 @@ internal static class DaemonCommands
 
         var file = new SessionStatusFile(Path.Combine(context.Paths.StateDirectory, "session.json")).Read();
         return file is { State: SessionStatus.Expired }
-            ? (false, $"session expired ({file.Message}). Run 'drive login'.")
+            ? (false, $"signed out: {file.Message} Run 'drive login'.")
             : (true, "signed in");
     }
 }

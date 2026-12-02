@@ -395,6 +395,15 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
 
     private TimeSpan RequestTimeout => _options.RequestTimeout;
 
+    /// <summary>
+    /// A refresh whose answer was lost is safe to repeat shortly afterwards: within its grace the server hands a
+    /// repeated refresh token a fresh successor. The shorter timeout keeps every attempt inside that window.
+    /// </summary>
+    private CallPolicy RefreshPolicy =>
+        new(_options.RequestTimeout < RefreshAttemptTimeout ? _options.RequestTimeout : RefreshAttemptTimeout, _options.MaxAttempts);
+
+    private static readonly TimeSpan RefreshAttemptTimeout = TimeSpan.FromSeconds(15);
+
     private CallPolicy Idempotent(TimeSpan timeout) => new(timeout, _options.MaxAttempts);
 
     private static Func<HttpContent> Body<T>(T value, JsonTypeInfo<T> typeInfo) => () => JsonContent.Create(value, typeInfo);
@@ -637,9 +646,23 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
                 Routes.Refresh,
                 Body(new RefreshRequest(current.RefreshToken), DriveJsonContext.Default.RefreshRequest),
                 DriveJsonContext.Default.TokenResponse,
-                Calls.Once(RequestTimeout),
+                RefreshPolicy,
                 authenticated: false,
                 cancellationToken).ConfigureAwait(false);
+
+            // The response took a while. If someone signed out or in meanwhile, these tokens belong to a
+            // session that no longer exists here, and storing them would undo that.
+            var now = _tokens.Load();
+            if (now is null)
+            {
+                return false;
+            }
+
+            if (!string.Equals(now.AccessToken, current.AccessToken, StringComparison.Ordinal)
+                || !string.Equals(now.RefreshToken, current.RefreshToken, StringComparison.Ordinal))
+            {
+                return true;
+            }
 
             _tokens.Save(new StoredTokens(fresh.AccessToken, fresh.RefreshToken, fresh.AccessTokenExpiresAt));
             return true;
@@ -655,7 +678,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
                 return true;
             }
 
-            ReportSession(SessionState.Expired, ex.Problem.Detail ?? ex.Problem.Title);
+            ReportSession(SessionState.Expired, "The server has revoked this device's session.");
             throw;
         }
     }

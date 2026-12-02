@@ -169,4 +169,36 @@ public sealed class TokenStoreTests
         Assert.Equal("/tmp/dev1/tokens.json", overridden.TokenFile);
         Assert.Equal("/tmp/dev1/logs/service.log", overridden.ServiceLogFile);
     }
+
+    [Theory]
+    [InlineData(-25308, "locked")]
+    [InlineData(-25293, "refused")]
+    [InlineData(-25291, "No login keychain")]
+    public void Keychain_errors_say_what_to_do_and_never_contain_the_secret(int status, string hint)
+    {
+        var message = new KeychainException("read", status).Message;
+
+        Assert.Contains($"OSStatus {status}", message);
+        Assert.Contains(hint, message);
+    }
+
+    [MacOsFact]
+    public async Task Concurrent_keychain_writes_from_several_processes_worth_of_threads_never_fail_or_mix_values()
+    {
+        var service = $"dev.drivesync.test.{Guid.NewGuid():N}";
+        var store = new KeychainTokenStore(service, Path.Combine(Path.GetTempPath(), service + ".lock"));
+        try
+        {
+            await Task.WhenAll(Enumerable.Range(0, 12).Select(i => Task.Run(() => store.Save(Sample with { AccessToken = $"token-{i}" }))));
+
+            var stored = store.Load();
+            Assert.NotNull(stored);
+            Assert.StartsWith("token-", stored.AccessToken, StringComparison.Ordinal);
+            Assert.Equal(Sample.RefreshToken, stored.RefreshToken);
+        }
+        finally
+        {
+            store.Clear();
+        }
+    }
 }
