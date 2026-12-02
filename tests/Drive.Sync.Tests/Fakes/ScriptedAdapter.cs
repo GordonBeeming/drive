@@ -1,3 +1,4 @@
+using Drive.Contracts;
 using Drive.Sync.Platform;
 
 namespace Drive.Sync.Tests.Fakes;
@@ -13,16 +14,37 @@ public sealed class ScriptedAdapter(IPlatformAdapter inner) : IPlatformAdapter
 
     public IPlatformAdapter Inner => inner;
 
+    /// <summary>Called with every state the adapter reports, after the call.</summary>
+    public Action<string, LocalState>? OnState { get; set; }
+
+    /// <summary>Called with every root check's answer.</summary>
+    public Action<LocalRootState>? OnRootCheck { get; set; }
+
     private Task BeforeAsync(string method, string path, CancellationToken ct) =>
         Before is { } before ? before(method, path, ct) : Task.CompletedTask;
 
-    public Task StartAsync(ILocalEventSink sink, CancellationToken cancellationToken) => inner.StartAsync(sink, cancellationToken);
+    /// <summary>The engine's side of the seam, once started: a test can report events the way a watcher would.</summary>
+    public ILocalEventSink? Sink { get; private set; }
 
-    public Task<LocalRootState> CheckRootAsync(CancellationToken cancellationToken) => inner.CheckRootAsync(cancellationToken);
+    public Task StartAsync(ILocalEventSink sink, CancellationToken cancellationToken)
+    {
+        Sink = sink;
+        return inner.StartAsync(sink, cancellationToken);
+    }
+
+    public async Task<LocalRootState> CheckRootAsync(CancellationToken cancellationToken)
+    {
+        var root = await inner.CheckRootAsync(cancellationToken);
+        OnRootCheck?.Invoke(root);
+        return root;
+    }
 
     public Task EstablishRootAsync(CancellationToken cancellationToken) => inner.EstablishRootAsync(cancellationToken);
 
     public string NameKey(string name) => inner.NameKey(name);
+
+    public Task UpdatePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken) =>
+        inner.UpdatePlaceholderAsync(spec, cancellationToken);
 
     public async Task MaterializePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken)
     {
@@ -56,12 +78,27 @@ public sealed class ScriptedAdapter(IPlatformAdapter inner) : IPlatformAdapter
 
     public Task<Stream> OpenReadAsync(string path, CancellationToken cancellationToken) => inner.OpenReadAsync(path, cancellationToken);
 
-    public Task<LocalState> GetStateAsync(string path, CancellationToken cancellationToken) => inner.GetStateAsync(path, cancellationToken);
+    public async Task<LocalState> GetStateAsync(string path, CancellationToken cancellationToken)
+    {
+        var state = await inner.GetStateAsync(path, cancellationToken);
+        OnState?.Invoke(path, state);
+        return state;
+    }
 
     public IAsyncEnumerable<LocalEntry> EnumerateAsync(string folderPath, CancellationToken cancellationToken) =>
         inner.EnumerateAsync(folderPath, cancellationToken);
 
-    public Task MarkCleanAsync(string path, CancellationToken cancellationToken) => inner.MarkCleanAsync(path, cancellationToken);
+    public async Task MarkCleanAsync(string path, CancellationToken cancellationToken)
+    {
+        await BeforeAsync(nameof(MarkCleanAsync), path, cancellationToken);
+        await inner.MarkCleanAsync(path, cancellationToken);
+    }
+
+    public async Task<bool> MarkCleanAsync(string path, ContentHash committedHash, string? observedGeneration, CancellationToken cancellationToken)
+    {
+        await BeforeAsync(nameof(MarkCleanAsync), path, cancellationToken);
+        return await inner.MarkCleanAsync(path, committedHash, observedGeneration, cancellationToken);
+    }
 
     public ValueTask DisposeAsync() => inner.DisposeAsync();
 }

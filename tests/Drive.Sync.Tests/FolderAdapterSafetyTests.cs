@@ -356,4 +356,181 @@ public sealed class FolderAdapterSafetyTests : IAsyncLifetime
         Assert.True(swapped);
         Assert.Empty(Directory.GetFileSystemEntries(Outside));
     }
+
+    // ---- round 2: a save that replaces the file at the last moment ----
+
+    /// <summary>What an editor's atomic save does: write a new file beside, then rename it over the original.</summary>
+    private void SaveByRename(string rel, byte[] content)
+    {
+        var temp = Path.Combine(Path.GetDirectoryName(Full(rel)) ?? Root, "editor-save.tmp");
+        File.WriteAllBytes(temp, content);
+        File.Move(temp, Full(rel), overwrite: true);
+    }
+
+    [Fact]
+    public async Task An_atomic_save_that_replaces_the_file_during_evict_is_never_overwritten()
+    {
+        await HydratedAsync("f.bin", [1, 2, 3]);
+        var saved = false;
+        _adapter.FileSystem.BeforeChange = rel =>
+        {
+            if (rel == "f.bin" && !saved)
+            {
+                saved = true;
+                SaveByRename("f.bin", [7, 7, 7, 7, 7]);
+            }
+        };
+
+        await Assert.ThrowsAsync<ConcurrentEditException>(
+            () => _adapter.EvictAsync(new PlaceholderSpec("f.bin", NodeKind.File, 3, 1), default));
+
+        Assert.True(saved);
+        Assert.Equal([7, 7, 7, 7, 7], File.ReadAllBytes(Full("f.bin")));
+        Assert.Empty(Directory.GetFiles(Root, ".drive-tmp-*"));
+        Assert.True((await _adapter.GetStateAsync("f.bin", default)).IsDirty);
+    }
+
+    [Fact]
+    public async Task An_atomic_save_that_replaces_a_placeholder_during_hydrate_is_never_overwritten()
+    {
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("f.bin", NodeKind.File, 3, 1), default);
+        var saved = false;
+        _adapter.FileSystem.BeforeChange = rel =>
+        {
+            if (rel == "f.bin" && !saved)
+            {
+                saved = true;
+                SaveByRename("f.bin", [8, 8]);
+            }
+        };
+
+        await Assert.ThrowsAsync<ConcurrentEditException>(() => _adapter.HydrateAsync("f.bin", new MemoryStream([1, 2, 3]), 1, default));
+
+        Assert.True(saved);
+        Assert.Equal([8, 8], File.ReadAllBytes(Full("f.bin")));
+        Assert.Empty(Directory.GetFiles(Root, ".drive-tmp-*"));
+    }
+
+    [Fact]
+    public async Task A_kill_while_the_old_file_is_moved_aside_puts_it_back_on_the_next_start()
+    {
+        await HydratedAsync("f.bin", [1, 2, 3]);
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var killed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _adapter.FileSystem.AfterDisplace = _ =>
+        {
+            reached.TrySetResult();
+            killed.Task.GetAwaiter().GetResult();
+        };
+        var running = Task.Run(() => _adapter.EvictAsync(new PlaceholderSpec("f.bin", NodeKind.File, 3, 1), default));
+        await reached.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.False(File.Exists(Full("f.bin")));
+
+        var restarted = Open();
+        Assert.Equal(LocalRootStatus.Ready, (await restarted.CheckRootAsync(default)).Status);
+        var state = await restarted.GetStateAsync("f.bin", default);
+
+        Assert.True(state.Exists);
+        Assert.True(state.IsMaterialized);
+        Assert.False(state.IsDirty);
+        Assert.Equal([1, 2, 3], File.ReadAllBytes(Full("f.bin")));
+        killed.SetException(new OperationCanceledException("killed"));
+        await Assert.ThrowsAnyAsync<Exception>(() => running);
+    }
+
+    [Fact]
+    public async Task A_case_only_rename_never_replaces_a_different_file()
+    {
+        File.WriteAllBytes(Full("foo.txt"), [1]);
+        var folds = File.Exists(Full("FOO.TXT"));
+        if (folds)
+        {
+            // One file under two spellings: the rename changes its case.
+            await _adapter.MoveAsync("foo.txt", "FOO.txt", default);
+            Assert.Equal(["FOO.txt"], Directory.GetFiles(Root, "*.txt").Select(Path.GetFileName));
+            Assert.Equal([1], File.ReadAllBytes(Full("FOO.txt")));
+            return;
+        }
+
+        // Two files that only differ in case: the move must not overwrite the other one.
+        File.WriteAllBytes(Full("FOO.txt"), [2]);
+        await Assert.ThrowsAnyAsync<IOException>(() => _adapter.MoveAsync("foo.txt", "FOO.txt", default));
+        Assert.Equal([1], File.ReadAllBytes(Full("foo.txt")));
+        Assert.Equal([2], File.ReadAllBytes(Full("FOO.txt")));
+    }
+
+    [Fact]
+    public async Task A_path_under_a_folder_that_cannot_be_read_is_unavailable_not_missing()
+    {
+        if (OperatingSystem.IsWindows() || Environment.UserName == "root")
+        {
+            // Root reads every folder whatever its mode; the permission cannot be taken away to test it.
+            return;
+        }
+
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("locked", NodeKind.Folder, 0, 0), default);
+        await HydratedAsync("locked/f.bin", [1, 2, 3]);
+        File.SetUnixFileMode(Full("locked"), UnixFileMode.None);
+        try
+        {
+            var state = await _adapter.GetStateAsync("locked/f.bin", default);
+
+            Assert.False(state.Exists);
+            Assert.True(state.Unavailable);
+        }
+        finally
+        {
+            File.SetUnixFileMode(Full("locked"), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        Assert.False((await _adapter.GetStateAsync("locked/f.bin", default)).IsDirty);
+    }
+
+    [Fact]
+    public async Task Mark_clean_records_nothing_when_the_file_changed_after_it_was_hashed()
+    {
+        await HydratedAsync("f.bin", [1, 2, 3]);
+        File.WriteAllBytes(Full("f.bin"), [4, 4, 4, 4]);
+        var hashed = await _adapter.GetStateAsync("f.bin", default);
+        File.WriteAllBytes(Full("f.bin"), [5, 5, 5, 5, 5]);
+
+        var marked = await _adapter.MarkCleanAsync("f.bin", Drive.Contracts.ContentHash.Compute([4, 4, 4, 4]), hashed.Generation, default);
+
+        Assert.False(marked);
+        Assert.True((await _adapter.GetStateAsync("f.bin", default)).IsDirty);
+    }
+
+    [Fact]
+    public async Task A_save_that_replaces_the_file_while_it_is_removed_is_never_deleted()
+    {
+        await HydratedAsync("f.bin", [1, 2, 3]);
+        var saved = false;
+        _adapter.FileSystem.BeforeChange = rel =>
+        {
+            if (rel == "f.bin" && !saved)
+            {
+                saved = true;
+                SaveByRename("f.bin", [6, 6, 6, 6]);
+            }
+        };
+
+        await Assert.ThrowsAsync<ConcurrentEditException>(() => _adapter.RemoveAsync("f.bin", default));
+
+        Assert.True(saved);
+        Assert.Equal([6, 6, 6, 6], File.ReadAllBytes(Full("f.bin")));
+        Assert.Empty(Directory.GetFiles(Root, ".drive-tmp-*"));
+    }
+
+    [Fact]
+    public async Task A_failure_after_the_old_file_moved_aside_puts_it_back_at_once()
+    {
+        await HydratedAsync("f.bin", [1, 2, 3]);
+        _adapter.FileSystem.AfterDisplace = _ => throw new IOException("the disk went away for a moment");
+
+        await Assert.ThrowsAsync<IOException>(() => _adapter.EvictAsync(new PlaceholderSpec("f.bin", NodeKind.File, 3, 1), default));
+
+        Assert.Equal([1, 2, 3], File.ReadAllBytes(Full("f.bin")));
+        Assert.Empty(Directory.GetFiles(Root, ".drive-tmp-*"));
+        Assert.False((await _adapter.GetStateAsync("f.bin", default)).IsDirty);
+    }
 }

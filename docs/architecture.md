@@ -95,9 +95,14 @@ the engine re-reads the server and puts missing paths back as placeholders inste
 Provider adapter has no root to lose; it reports `Reset` when its catalog was created afresh.
 
 **Mass deletions wait for confirmation.** Local deletions are collected until none have turned up for
-`DeleteSettlePeriod`, then judged together. If they cover at least `BulkDeleteMinimum` nodes (100) and at least half
-of the mount, they are held: status shows the mount as `paused` with the count, nothing reaches the server, and
-`drive confirm-deletes <mount>` applies them. A held deletion clears by itself if the files come back. An ordinary
+`DeleteSettlePeriod`, then judged together, and the root is checked again first: if it is no longer this mount's,
+everything is held, however little. A path under a folder that cannot be read right now (permissions, an I/O error)
+is unknown, not missing, and is never deleted. The deletions are held when they cover at least `BulkDeleteMinimum`
+nodes (100) and half of the mount, or at least three nodes and nearly all (90%) of it: status shows the mount as
+`paused` with the count and a token naming the held set, nothing reaches the server, and
+`drive confirm-deletes <mount> <token>` applies exactly that set. A token for a set that has since changed is refused,
+and confirmations queue, so two callers both get an answer. The dispatcher checks the root once more just before each
+delete is sent. A held deletion clears by itself if the files come back. An ordinary
 `rm -rf some-folder` stays under the limit and syncs. Only deletions inferred from the local disk are held; a
 deletion that arrives from the server is always applied.
 
@@ -109,8 +114,12 @@ content: it fails with `ConcurrentEditException` instead.
 
 **Every multi-step change is ordered so a crash reads correctly.** The folder adapter records what a file is about
 to become before the file changes (a new placeholder's stamp, a hydrated file's clean size and time, an evicted file's
-placeholder mark) and then brings the change in with one atomic rename from a staging name beside it; it checks the
-file once more just before the swap and refuses with `ConcurrentEditException` if it changed. A placeholder's marks
+placeholder mark) and then brings the change in with one atomic rename from a staging name beside it; the swap first
+moves whatever is at the path aside (journalled, so a crash puts it back), checks that it is exactly the clean copy or
+placeholder it expected, and only then renames the new file in; a save that replaced the file at any moment goes back
+where it was and the operation fails with `ConcurrentEditException`. After an upload the engine marks a file clean
+through `MarkCleanAsync(path, committedHash, observedGeneration)`, which records nothing if the file is no longer the
+content (`LocalState.Generation`) that was hashed, so a save landing as an upload completes is uploaded in its turn. A placeholder's marks
 never move on their own: when a file is found under a new name by its stamp or its clean size and time, the adapter
 reports the move but re-keys nothing until the engine has renamed the node and calls `MoveAsync`, so a restart in
 between still sees a move, not a deletion. A new version for a placeholder only updates one that is still there
@@ -121,7 +130,9 @@ a file that looks edited.
 
 Two more guards sit beside these. The folder adapter never follows a symbolic link: on Linux and macOS each
 operation walks from the root with `openat(O_NOFOLLOW)` and acts on the last folder's descriptor, so a folder swapped
-for a link, even mid-operation, cannot lead it outside the mount. And a server name that this file system treats as
+for a link, even mid-operation, cannot lead it outside the mount. Where those calls do not exist (Windows) it refuses
+to change anything rather than act by path. A rename that only changes case or normalisation is allowed only when the
+destination is the source itself, never over a different file on a case-sensitive file system. And a server name that this file system treats as
 the same file as a sibling's (case or Unicode normalisation only, as on macOS) is recorded as `Collided` and not
 shown until the clash goes away; status lists it.
 
