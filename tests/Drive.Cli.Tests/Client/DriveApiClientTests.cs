@@ -327,6 +327,25 @@ public sealed class DriveApiClientTests
     }
 
     [Fact]
+    public async Task A_batch_call_may_take_longer_than_an_ordinary_one()
+    {
+        var handler = new StubHttpHandler(async (_, _, ct) =>
+        {
+            await Task.Delay(400, ct);
+            return await StubHttpHandler.Json(HttpStatusCode.OK, new BatchLeaseResponse([]), DriveJsonContext.Default.BatchLeaseResponse);
+        });
+        var (client, _) = Create(handler, configure: o =>
+        {
+            o.RequestTimeout = TimeSpan.FromMilliseconds(100);
+            o.BatchTimeout = TimeSpan.FromSeconds(5);
+        });
+
+        await client.RequestLeasesAsync(MountId.New(), new BatchLeaseRequest([]), CancellationToken.None);
+
+        Assert.Equal(1, handler.Count);
+    }
+
+    [Fact]
     public async Task The_long_poll_outlives_the_ordinary_timeout()
     {
         var handler = new StubHttpHandler(async (_, _, ct) =>

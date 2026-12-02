@@ -221,6 +221,7 @@ public sealed class DaemonCommandTests
     [Theory]
     [InlineData("rule", "set", "work")]
     [InlineData("rule", "set", "work", "--cold-after", "-3")]
+    [InlineData("rule", "set", "work", "--cold-after", "999999999")]
     public async Task Rule_set_refuses_an_empty_or_nonsense_change(params string[] args)
     {
         using var cli = new CliHarness();

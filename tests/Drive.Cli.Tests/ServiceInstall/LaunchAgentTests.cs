@@ -463,4 +463,50 @@ public sealed class LaunchAgentTests
         Assert.False(status.BinaryExists);
         Assert.DoesNotContain(runner.Calls, c => c.StartsWith("kickstart", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void Copy_truncate_keeps_a_log_that_another_process_has_open_and_appends_to()
+    {
+        using var dir = new TempDirectory();
+        var log = dir.Combine("service.log");
+        using var writer = new FileStream(log, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+
+        // launchd opens the log O_APPEND (checked against a real job), so every write lands at the current end.
+        // .NET's append mode only seeks once, so the seek is repeated here to behave the same way.
+        void Append(ReadOnlySpan<byte> bytes)
+        {
+            writer.Seek(0, SeekOrigin.End);
+            writer.Write(bytes);
+            writer.Flush();
+        }
+
+        Append(new byte[200]);
+
+        Assert.True(LogRotation.CopyTruncateIfNeeded(log, maxBytes: 100, keep: 2));
+        Append("after"u8);
+
+        Assert.Equal(200, new FileInfo(log + ".1").Length);
+        Assert.Equal("after", File.ReadAllText(log));
+        Assert.False(LogRotation.CopyTruncateIfNeeded(log, maxBytes: 100));
+    }
+
+    [Fact]
+    public async Task Start_leaves_the_log_of_a_running_job_alone_and_rotates_an_unloaded_one()
+    {
+        using var home = new TempDirectory();
+        var binary = home.Combine("drive");
+        await File.WriteAllTextAsync(binary, "x");
+        var runner = new ScriptedRunner().Script("print", Loaded, NotLoaded).Script("kickstart", Ok).Script("bootstrap", Ok);
+        var (installer, options) = Create(home, runner);
+        Directory.CreateDirectory(options.LaunchAgentsDirectory);
+        Directory.CreateDirectory(options.Paths.LogsDirectory);
+        await File.WriteAllTextAsync(options.PlistPath, LaunchAgentPlist.Render(options.Label, [binary, "service", "run"], "/tmp/l", "/tmp", new Dictionary<string, string>()));
+        await File.WriteAllBytesAsync(options.Paths.ServiceLogFile, new byte[LogRotation.DefaultMaxBytes]);
+
+        await installer.StartAsync(CancellationToken.None);
+        Assert.False(File.Exists(options.Paths.ServiceLogFile + ".1"));
+
+        await installer.StartAsync(CancellationToken.None);
+        Assert.True(File.Exists(options.Paths.ServiceLogFile + ".1"));
+    }
 }

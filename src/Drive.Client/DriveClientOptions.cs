@@ -17,6 +17,13 @@ public sealed class DriveClientOptions
     /// </summary>
     public TimeSpan TransferTimeout { get; set; } = TimeSpan.FromMinutes(2);
 
+    /// <summary>
+    /// Limit for the batch calls (create, lease, declare, commit). A batch of hundreds of items can legitimately
+    /// take longer than an ordinary call, and cancelling one that is still making progress only rolls it back
+    /// and resends the same work.
+    /// </summary>
+    public TimeSpan BatchTimeout { get; set; } = TimeSpan.FromMinutes(2);
+
     /// <summary>How long the server holds a change feed request open. It is a contract constant; tests shrink it.</summary>
     public TimeSpan LongPollHold { get; set; } = TimeSpan.FromSeconds(DriveLimits.LongPollSeconds);
 
@@ -54,6 +61,7 @@ public sealed class DriveClientOptions
         ArgumentOutOfRangeException.ThrowIfLessThan(MaxAttempts, 1);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(RequestTimeout, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(TransferTimeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(BatchTimeout, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(LongPollHold, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThan(RetryBaseDelay, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThan(RetryMaxDelay, TimeSpan.Zero);

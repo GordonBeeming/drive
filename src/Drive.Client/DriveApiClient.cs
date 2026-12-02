@@ -244,7 +244,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             Routes.MountLeasesBatch(mountId),
             Body(request, DriveJsonContext.Default.BatchLeaseRequest),
             DriveJsonContext.Default.BatchLeaseResponse,
-            Idempotent(RequestTimeout),
+            Idempotent(_options.BatchTimeout),
             true,
             cancellationToken);
 
@@ -274,7 +274,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             Routes.MountNodesBatch(mountId),
             Body(request, DriveJsonContext.Default.BatchCreateNodesRequest),
             DriveJsonContext.Default.BatchCreateNodesResponse,
-            Idempotent(RequestTimeout),
+            Idempotent(_options.BatchTimeout),
             true,
             cancellationToken);
 
@@ -284,7 +284,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             Routes.MountIntentsBatch(mountId),
             Body(request, DriveJsonContext.Default.BatchDeclareIntentsRequest),
             DriveJsonContext.Default.BatchDeclareIntentsResponse,
-            Idempotent(RequestTimeout),
+            Idempotent(_options.BatchTimeout),
             true,
             cancellationToken);
 
@@ -322,7 +322,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             Routes.MountCommitBatch(mountId),
             Body(request, DriveJsonContext.Default.BatchCommitRequest),
             DriveJsonContext.Default.BatchCommitResponse,
-            Idempotent(RequestTimeout),
+            Idempotent(_options.BatchTimeout),
             true,
             cancellationToken);
 
