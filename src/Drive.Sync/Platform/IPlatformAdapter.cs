@@ -48,6 +48,10 @@ public sealed record LocalEntry(string Path, NodeKind Kind, bool IsMaterialized)
 /// the one that was at this earlier path: the file was moved or renamed here. The adapter has already carried its
 /// bookkeeping over, so the engine's job is to rename the node, never to treat this as a new file.</param>
 /// <param name="MovedTo">Set on a missing path when the file that was there has been found at this other path.</param>
+/// <param name="Generation">An opaque token naming exactly which content is at the path now: equal tokens mean the same
+/// bytes. Null when the adapter cannot say. The engine hands it back to <see cref="IPlatformAdapter.MarkCleanAsync(string, ContentHash, string?, CancellationToken)"/>.</param>
+/// <param name="Unavailable">Set on a path that was not seen because something on the way cannot be read right now
+/// (permissions, an I/O error, a volume going away). Such a path is unknown, never absent: nothing is deleted for it.</param>
 public sealed record LocalState(
     bool Exists,
     NodeKind Kind,
@@ -56,7 +60,9 @@ public sealed record LocalState(
     long Size,
     DateTimeOffset ModifiedAt,
     string? MovedFrom = null,
-    string? MovedTo = null)
+    string? MovedTo = null,
+    string? Generation = null,
+    bool Unavailable = false)
 {
     /// <summary>The state of a path with nothing at it.</summary>
     public static LocalState Missing { get; } = new(false, NodeKind.File, false, false, 0, default);
@@ -245,19 +251,28 @@ public interface IPlatformAdapter : IAsyncDisposable
     IAsyncEnumerable<LocalEntry> EnumerateAsync(string folderPath, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Records that the file's current content is what the server has, so it stops being dirty. The engine calls it
-    /// after a commit.
+    /// Records that the file's current content is what the server has, so it stops being dirty. Unconditional: the
+    /// engine no longer calls it, because a save that lands after the engine looked would be recorded as clean. Use
+    /// <see cref="MarkCleanAsync(string, ContentHash, string?, CancellationToken)"/>.
     /// </summary>
     Task MarkCleanAsync(string path, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Records that the content with hash <paramref name="committed"/> is what the server has, only if the file still
-    /// holds exactly that content. Returns false, changing nothing, when it holds anything else (a save landed while the
-    /// upload finished); the engine then keeps the file dirty and uploads again. An adapter that cannot tell uses the
-    /// version without a hash.
+    /// Records that the content at <paramref name="path"/> is what the server has (<paramref name="committedHash"/>),
+    /// but only if it is still the content the engine hashed: the generation it saw (<see cref="LocalState.Generation"/>)
+    /// before and after hashing. If the file has changed since, nothing is recorded and the result is false, so a newer
+    /// save is never marked clean and is uploaded in its turn. Adapters should make the check and the record one step;
+    /// the default checks and then records, which leaves a short window, and an adapter that reports no generation gets
+    /// no protection from it.
     /// </summary>
-    async Task<bool> MarkCleanAsync(string path, ContentHash committed, CancellationToken cancellationToken)
+    async Task<bool> MarkCleanAsync(string path, ContentHash committedHash, string? observedGeneration, CancellationToken cancellationToken)
     {
+        var now = await GetStateAsync(path, cancellationToken).ConfigureAwait(false);
+        if (!now.Exists || !now.IsMaterialized || !string.Equals(now.Generation, observedGeneration, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
         await MarkCleanAsync(path, cancellationToken).ConfigureAwait(false);
         return true;
     }

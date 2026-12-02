@@ -233,7 +233,7 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
             var saved = TestDevice.Random(2100, 72);
             await Extension.ModifyContentsAsync(item.Id, saved, item.ContentVersion, Now());
 
-            var applied = await mount.Adapter.MarkCleanAsync(name, Drive.Contracts.ContentHash.Compute(first), CancellationToken.None);
+            var applied = await mount.Adapter.MarkCleanAsync(name, Drive.Contracts.ContentHash.Compute(first), Drive.Contracts.ContentHash.Compute(first).Hex, CancellationToken.None);
 
             Assert.False(applied);
             var state = await mount.Adapter.GetStateAsync(name, CancellationToken.None);
@@ -245,7 +245,7 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
                 Assert.Equal(saved, read.ToArray());
             }
 
-            Assert.True(await mount.Adapter.MarkCleanAsync(name, Drive.Contracts.ContentHash.Compute(saved), CancellationToken.None));
+            Assert.True(await mount.Adapter.MarkCleanAsync(name, Drive.Contracts.ContentHash.Compute(saved), Drive.Contracts.ContentHash.Compute(saved).Hex, CancellationToken.None));
             Assert.False((await mount.Adapter.GetStateAsync(name, CancellationToken.None)).IsDirty);
         }
         finally
