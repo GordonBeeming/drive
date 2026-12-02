@@ -86,8 +86,10 @@ internal static unsafe partial class MacOsKeychain
             throw new KeychainException("update", status);
         }
 
-        // Readable once the user has logged in so the LaunchAgent can refresh tokens after a reboot
-        // without a keychain prompt, and never copied to another device.
+        // This is a login-keychain item (the data-protection keychain needs a signed, entitled app), so what
+        // protects it is the user's login keychain and its access list. The accessibility attribute asks for
+        // "after first unlock, this device only", which the legacy keychain may ignore; the intent is that the
+        // LaunchAgent can refresh tokens after a reboot without a prompt and the item is not synced elsewhere.
         var item = scope.NewDictionary(symbols);
         AddItemKey(scope, symbols, item, service, account);
         CoreFoundation.CFDictionarySetValue(item, symbols.ValueData, data);

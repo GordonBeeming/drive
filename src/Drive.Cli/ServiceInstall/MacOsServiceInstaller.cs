@@ -31,7 +31,7 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
     public async Task InstallAsync(ServiceInstallRequest request, CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(options.LaunchAgentsDirectory);
-        PrepareLog();
+        PrepareLog(rotate: true);
 
         var environment = new Dictionary<string, string>(StringComparer.Ordinal);
         if (!string.IsNullOrEmpty(request.StateDirectoryOverride))
@@ -89,9 +89,13 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
                 $"The service is set to run '{binary}', which no longer exists (moved or upgraded). Run 'drive service install' to point it at this install.");
         }
 
-        PrepareLog();
+        var loaded = await IsLoadedAsync(cancellationToken).ConfigureAwait(false);
 
-        if (!await IsLoadedAsync(cancellationToken).ConfigureAwait(false))
+        // Renaming a log launchd has open would send the running service's output to the renamed file. A loaded
+        // job is rotated by the service itself (copy and truncate); only an unloaded one is rotated here.
+        PrepareLog(rotate: !loaded);
+
+        if (!loaded)
         {
             await BootstrapAsync(cancellationToken).ConfigureAwait(false);
             return;
@@ -155,20 +159,27 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
     /// launchd creates a missing log with the default mode, which would let other users read file names and
     /// errors from the sync service, so the file exists first with the right mode.
     /// </summary>
-    private void PrepareLog()
+    private void PrepareLog(bool rotate)
     {
         var logs = options.Paths.LogsDirectory;
         if (OperatingSystem.IsWindows())
         {
             Directory.CreateDirectory(logs);
-            LogRotation.RotateIfNeeded(options.Paths.ServiceLogFile);
+            if (rotate)
+            {
+                LogRotation.RotateIfNeeded(options.Paths.ServiceLogFile);
+            }
+
             return;
         }
 
         const UnixFileMode folderMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
         Directory.CreateDirectory(logs, folderMode);
         File.SetUnixFileMode(logs, folderMode);
-        LogRotation.RotateIfNeeded(options.Paths.ServiceLogFile);
+        if (rotate)
+        {
+            LogRotation.RotateIfNeeded(options.Paths.ServiceLogFile);
+        }
 
         var file = options.Paths.ServiceLogFile;
         if (!File.Exists(file))
