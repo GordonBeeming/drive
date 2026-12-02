@@ -13,7 +13,9 @@ public enum DriveConfig {
     /// is already about 70 of them.
     public static let socketFileName = "d.sock"
 
-    /// Checks that the app group written into Info.plist is one this process is signed for. A build that was signed
+    /// Checks that the app group written into Info.plist is one this process is signed for. Run by the host app when the
+    /// daemon asks for the socket path, not by the extension: it is a one-time check of how the app was built, and the
+    /// extension's request path stays free of anything that can fail for reasons other than the daemon. A build that was signed
     /// with one team and configured with another carries a group the system will not open, and the only symptom
     /// otherwise is a daemon the extension cannot reach.
     public static func verifyAppGroup() throws {
@@ -37,7 +39,6 @@ public enum DriveConfig {
     }
 
     public static func socketPath() throws -> String {
-        try verifyAppGroup()
         guard let group = appGroupIdentifier,
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
         else {
