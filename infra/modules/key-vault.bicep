@@ -24,8 +24,6 @@ param bootstrapAdminEmail string = ''
 @secure()
 param bootstrapAdminPassword string = ''
 
-var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
-
 resource vault 'Microsoft.KeyVault/vaults@2024-11-01' = {
   name: name
   location: location
@@ -78,19 +76,27 @@ resource adminPassword 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!emp
   properties: { value: bootstrapAdminPassword }
 }
 
-// Key Vault Secrets User on the vault, narrowed by an ABAC condition to named secrets, so a
-// compromised container can read only what it needs. A condition does not need the secret to exist, so
-// a deployment that writes no secrets still keeps every grant.
-resource secretGrants 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for reader in secretReaders: {
-  name: guid(vault.id, reader.principalId, keyVaultSecretsUserRoleId)
-  scope: vault
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
-    principalId: reader.principalId
-    principalType: 'ServicePrincipal'
-    conditionVersion: '2.0'
-    condition: '((!(ActionMatches{\'Microsoft.KeyVault/vaults/secrets/getSecret/action\'})) OR (@Resource[Microsoft.KeyVault/vaults/secrets:name] StringIn {${join(map(reader.secretNames, n => '\'${n}\''), ', ')}}))'
+// One Key Vault Secrets User assignment per secret and reader, scoped to that secret, so a compromised
+// container reads only what it needs. Azure's name-based role conditions for Key Vault are still in
+// preview, so these are plain per-secret assignments. A secret must exist to carry an assignment, so
+// each is made on the deployment that writes the secret and kept by later ones; the first deployment
+// therefore has to write every secret (set_secrets).
+var secretWrites = [
+  { name: 'cloudflare-tunnel-token', written: !empty(cloudflareTunnelToken) }
+  { name: 'jwt-signing-key-current', written: !empty(jwtSigningKeyCurrent) }
+  { name: 'jwt-signing-key-previous', written: !empty(jwtSigningKeyPrevious) }
+  { name: 'bootstrap-admin-email', written: !empty(bootstrapAdminEmail) }
+  { name: 'bootstrap-admin-password', written: !empty(bootstrapAdminPassword) }
+]
+
+module secretGrants 'secret-grants.bicep' = [for (secret, i) in secretWrites: if (secret.written) {
+  name: 'grants-${secret.name}'
+  params: {
+    vaultName: vault.name
+    secretName: secret.name
+    principalIds: map(filter(secretReaders, r => contains(r.secretNames, secret.name)), r => r.principalId)
   }
+  dependsOn: [tunnelToken, jwtCurrent, jwtPrevious, adminEmail, adminPassword]
 }]
 
 module endpoint 'private-endpoint.bicep' = {

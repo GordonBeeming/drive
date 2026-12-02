@@ -39,6 +39,14 @@ var migrateQuery = join([
   '| summarize FailureCount = countif(isnotempty(Reason))'
 ], '\n')
 
+var sweepFailedQuery = join([
+  'union isfuzzy=true'
+  '  (ContainerAppSystemLogs | where Reason in (${quotedReasons}) and JobName == \'${sweepJobName}\'),'
+  '  (datatable(TimeGenerated: datetime, Reason: string)[])'
+  '| where TimeGenerated > ago(15m)'
+  '| summarize FailureCount = countif(isnotempty(Reason))'
+], '\n')
+
 var actions = empty(actionGroupId) ? [] : [actionGroupId]
 
 resource sweepStale 'Microsoft.Insights/scheduledQueryRules@2023-03-15-preview' = {
@@ -91,6 +99,40 @@ resource migrateFailed 'Microsoft.Insights/scheduledQueryRules@2023-03-15-previe
       allOf: [
         {
           query: migrateQuery
+          timeAggregation: 'Total'
+          metricMeasureColumn: 'FailureCount'
+          operator: 'GreaterThan'
+          threshold: 0
+          failingPeriods: {
+            numberOfEvaluationPeriods: 1
+            minFailingPeriodsToAlert: 1
+          }
+        }
+      ]
+    }
+    actions: {
+      actionGroups: actions
+    }
+  }
+}
+
+// The stale alert only fires after 48 hours without a success; this one names a failing run within minutes.
+resource sweepFailed 'Microsoft.Insights/scheduledQueryRules@2023-03-15-preview' = {
+  name: 'alert-drive-sweep-failed-${environmentName}'
+  location: location
+  tags: tags
+  properties: {
+    displayName: 'drive sweep job failed (${environmentName})'
+    severity: 2
+    enabled: true
+    scopes: [workspaceId]
+    evaluationFrequency: 'PT5M'
+    windowSize: 'PT15M'
+    skipQueryValidation: true
+    criteria: {
+      allOf: [
+        {
+          query: sweepFailedQuery
           timeAggregation: 'Total'
           metricMeasureColumn: 'FailureCount'
           operator: 'GreaterThan'
