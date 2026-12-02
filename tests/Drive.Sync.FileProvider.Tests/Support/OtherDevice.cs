@@ -46,6 +46,23 @@ public sealed class OtherDevice : IAsyncDisposable
         return device;
     }
 
+    /// <summary>Pulls a file once this device's engine has caught up with the server enough to know it.</summary>
+    public async Task PullAsync(string rel)
+    {
+        await Wait.UntilAsync(() =>
+        {
+            try
+            {
+                return Daemon.GetStatus(null, PathOf(rel)).Path is not null;
+            }
+            catch (Drive.Sync.Engine.SyncRequestException)
+            {
+                return false;
+            }
+        }, $"the other device to know {rel}");
+        await Daemon.PullAsync(null, PathOf(rel), true, CancellationToken.None);
+    }
+
     public string PathOf(string rel) => Path.Combine(Root, rel.Replace('/', Path.DirectorySeparatorChar));
 
     public void Write(string rel, byte[] content)

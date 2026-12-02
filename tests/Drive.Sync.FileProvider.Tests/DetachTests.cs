@@ -102,7 +102,7 @@ public sealed class DetachTests : IAsyncLifetime
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _server.Hook = async (device, call, ct) =>
         {
-            if (device == _device && call == "UploadMountChunksAsync")
+            if (device == _device && Hooks.IsChunkUpload(call))
             {
                 await gate.Task.WaitAsync(ct);
             }
@@ -112,7 +112,7 @@ public sealed class DetachTests : IAsyncLifetime
             var content = TestDevice.Random(30_000, 4);
             await File.WriteAllBytesAsync(_system.FullPath("unsent.bin"), content);
             await _system.Extension!.CreateAsync(WireIds.Root, "unsent.bin", content);
-            await TestDevice.EventuallyAsync(() => _server.IntentsDeclared > 0, "the upload to start");
+            await Wait.UntilAsync(() => _server.IntentsDeclared > 0, "the upload to start");
 
             var refusal = await Assert.ThrowsAsync<SyncRequestException>(() => _daemon.DetachAsync("m", CancellationToken.None));
 
@@ -137,13 +137,13 @@ public sealed class DetachTests : IAsyncLifetime
     {
         await _server.SeedFileAsync(_mount.Id, "saved.txt", TestDevice.Random(900, 1));
         await AttachAsync();
-        await TestDevice.EventuallyAsync(async () =>
+        await Wait.UntilAsync(async () =>
         {
             await _system.ApplyChangesAsync();
             return File.Exists(_system.FullPath("saved.txt"));
         }, "the placeholder");
         await _system.DownloadAsync(_system.IdOfPath("saved.txt"));
-        await TestDevice.EventuallyAsync(
+        await Wait.UntilAsync(
             () => _daemon.GetStatus(null, Path.Combine(Link, "saved.txt")).Path?.State == "hot", "saved.txt to be hot");
 
         // Written straight into the folder, with no poll, event or callback to tell anyone.
@@ -201,13 +201,13 @@ public sealed class DetachTests : IAsyncLifetime
         File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var bridge = new HostHelperBridge(new HostHelperOptions { SocketPath = Path.Combine(_system.SocketDirectory, "h.sock"), HostExecutable = script });
         bridge.Start();
-        await TestDevice.EventuallyAsync(() => File.Exists(pidFile) && new FileInfo(pidFile).Length > 0, "the helper to start");
+        await Wait.UntilAsync(() => File.Exists(pidFile) && new FileInfo(pidFile).Length > 0, "the helper to start");
         var pid = int.Parse((await File.ReadAllTextAsync(pidFile)).Trim());
         Assert.False(Process.GetProcessById(pid).HasExited);
 
         await bridge.DisposeAsync();
 
-        await TestDevice.EventuallyAsync(() => !IsRunning(pid), "the helper to be gone", 10);
+        await Wait.UntilAsync(() => !IsRunning(pid), "the helper to be gone");
         Assert.False(File.Exists(Path.Combine(_system.SocketDirectory, "h.sock")));
     }
 
