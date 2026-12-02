@@ -345,6 +345,30 @@ public sealed class DriveApiClientTests
         Assert.Equal(1, handler.Count);
     }
 
+    [Fact]
+    public async Task Timeouts_and_unreachable_servers_carry_the_connection_failure_marker_and_answers_do_not()
+    {
+        var silent = new StubHttpHandler(async (_, _, ct) =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return new HttpResponseMessage();
+        });
+        var (timingOut, _) = Create(silent, configure: o => { o.RequestTimeout = TimeSpan.FromMilliseconds(80); o.MaxAttempts = 1; });
+        var unreachable = new StubHttpHandler((_, _, _) => throw new HttpRequestException("connection refused"));
+        var (down, _) = Create(unreachable, configure: o => o.MaxAttempts = 1);
+        var refused = new StubHttpHandler((_, _, _) => StubHttpHandler.Problem(ErrorCodes.NotFound));
+        var (answering, _) = Create(refused);
+
+        var timeout = await Assert.ThrowsAsync<DriveConnectionException>(() => timingOut.ListMountsAsync(CancellationToken.None));
+        var drop = await Assert.ThrowsAsync<DriveConnectionException>(() => down.ListMountsAsync(CancellationToken.None));
+        var answer = await Assert.ThrowsAsync<DriveApiException>(() => answering.ListMountsAsync(CancellationToken.None));
+
+        Assert.IsAssignableFrom<IConnectionFailure>(timeout);
+        Assert.Equal(timeout.Message, ((IConnectionFailure)timeout).Reason);
+        Assert.Contains("connection refused", ((IConnectionFailure)drop).Reason);
+        Assert.IsNotAssignableFrom<IConnectionFailure>(answer);
+    }
+
     private static Task BatchCall(DriveApiClient client) =>
         client.RequestLeasesAsync(MountId.New(), new BatchLeaseRequest([]), CancellationToken.None);
 
