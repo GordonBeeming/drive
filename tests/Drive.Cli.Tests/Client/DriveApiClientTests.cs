@@ -346,6 +346,36 @@ public sealed class DriveApiClientTests
     }
 
     [Fact]
+    public async Task A_batch_that_times_out_is_not_retried_by_the_client()
+    {
+        var handler = new StubHttpHandler(async (_, _, ct) =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return new HttpResponseMessage();
+        });
+        var (client, _) = Create(handler, configure: o => o.BatchTimeout = TimeSpan.FromMilliseconds(100));
+
+        var ex = await Assert.ThrowsAsync<DriveConnectionException>(
+            () => client.RequestLeasesAsync(MountId.New(), new BatchLeaseRequest([]), CancellationToken.None));
+
+        Assert.True(ex.IsTimeout);
+        Assert.Equal(1, handler.Count);
+    }
+
+    [Fact]
+    public async Task A_batch_answered_503_is_surfaced_for_the_engine_to_back_off_not_retried_here()
+    {
+        var handler = new StubHttpHandler((_, _, _) => StubHttpHandler.Problem(ErrorCodes.StorageUnavailable, retryAfterSeconds: 3));
+        var (client, _) = Create(handler);
+
+        var ex = await Assert.ThrowsAsync<DriveApiException>(
+            () => client.RequestLeasesAsync(MountId.New(), new BatchLeaseRequest([]), CancellationToken.None));
+
+        Assert.Equal(3, ex.Problem.RetryAfterSeconds);
+        Assert.Equal(1, handler.Count);
+    }
+
+    [Fact]
     public async Task The_long_poll_outlives_the_ordinary_timeout()
     {
         var handler = new StubHttpHandler(async (_, _, ct) =>
