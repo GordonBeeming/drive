@@ -19,6 +19,9 @@ trap 'rm -f -- "$p12"' EXIT
 printf '%s' "$CERTIFICATE_BASE64" | base64 --decode > "$p12"
 
 security create-keychain -p "$keychain_password" "$keychain"
+# Recorded before anything else can fail, so the always() cleanup step removes this keychain even when
+# the import below does not succeed.
+echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
 # Long lock timeout so the keychain does not lock mid-notarization.
 security set-keychain-settings -lut 21600 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
@@ -34,8 +37,5 @@ if [[ -z "$identity" ]]; then
   exit 1
 fi
 
-{
-  echo "SIGNING_KEYCHAIN=$keychain"
-  echo "SIGNING_IDENTITY=$identity"
-} >> "$GITHUB_ENV"
+echo "SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
 security find-identity -v -p codesigning "$keychain" | sed 's/^/  /'
