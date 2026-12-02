@@ -290,6 +290,10 @@ module api 'modules/api-app.bicep' = {
     sqlServerFqdn: sql.outputs.fqdn
     sqlDatabaseName: sql.outputs.databaseName
     blobEndpoint: storage.outputs.blobEndpoint
+    // The API sees the environment's ingress as its peer, and that ingress lives in the apps subnet.
+    // Only workloads of this environment can reach it, and Cloudflare overwrites CF-Connecting-IP at
+    // its edge, so a client cannot supply the header through the tunnel.
+    trustedProxyCidrs: [network.outputs.appsSubnetPrefix]
   }
 }
 
