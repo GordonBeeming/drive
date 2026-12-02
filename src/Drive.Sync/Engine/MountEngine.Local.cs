@@ -480,12 +480,13 @@ internal sealed partial class MountEngine
             return;
         }
 
+        var freed = FreedKey(row.ParentId, row.Name);
         Store.InTransaction(() =>
         {
             Store.SetParentAndName(MountId, row.NodeId, newParent.NodeId, RelPath.Name(newPath));
             if (row.RemoteCreated)
             {
-                Store.Enqueue(MountId, TransferKind.Rename, row.NodeId, 3, _ctx.NowMs);
+                Store.Enqueue(MountId, TransferKind.Rename, row.NodeId, 3, _ctx.NowMs, freed);
             }
         });
         _workSignal.Set();

@@ -57,7 +57,7 @@ internal static class Failure
 
     /// <summary>Answers that mean "not now" rather than "no": the same request is sent again later without counting a failure.</summary>
     public static bool IsTransientCode(string code) =>
-        code is ErrorCodes.RateLimited or ErrorCodes.Unauthorized or ErrorCodes.StorageUnavailable or ErrorCodes.InternalError;
+        code is ErrorCodes.RateLimited or ErrorCodes.Unauthorized or ErrorCodes.StorageUnavailable;
 
     /// <summary>A short reason for the failed-items list. Never includes file content.</summary>
     public static string Describe(Exception ex) => ex is DriveApiException api ? $"{api.Code}: {api.Message}" : $"{ex.GetType().Name}: {ex.Message}";

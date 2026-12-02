@@ -268,13 +268,18 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
 
     // Batches
 
+    // A batch is one transaction on the server, which holds the mount while it runs. Abandoning it at the usual short
+    // timeout and sending the same items again rolls the whole unit back and repeats it, which only adds load. It gets
+    // the long transfer timeout and no automatic retry here; the caller decides, and sends fewer items next time.
+    private CallPolicy BatchCall() => Calls.Once(_options.TransferTimeout);
+
     public Task<BatchCreateNodesResponse> CreateNodesAsync(MountId mountId, BatchCreateNodesRequest request, CancellationToken cancellationToken) =>
         JsonAsync(
             HttpMethod.Post,
             Routes.MountNodesBatch(mountId),
             Body(request, DriveJsonContext.Default.BatchCreateNodesRequest),
             DriveJsonContext.Default.BatchCreateNodesResponse,
-            Idempotent(RequestTimeout),
+            BatchCall(),
             true,
             cancellationToken);
 
@@ -284,7 +289,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             Routes.MountIntentsBatch(mountId),
             Body(request, DriveJsonContext.Default.BatchDeclareIntentsRequest),
             DriveJsonContext.Default.BatchDeclareIntentsResponse,
-            Idempotent(RequestTimeout),
+            BatchCall(),
             true,
             cancellationToken);
 
@@ -322,7 +327,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             Routes.MountCommitBatch(mountId),
             Body(request, DriveJsonContext.Default.BatchCommitRequest),
             DriveJsonContext.Default.BatchCommitResponse,
-            Idempotent(RequestTimeout),
+            BatchCall(),
             true,
             cancellationToken);
 

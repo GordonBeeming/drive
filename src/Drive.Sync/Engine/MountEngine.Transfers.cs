@@ -132,15 +132,30 @@ internal sealed partial class MountEngine
                 _signedOut = false;
                 _log.LogInformation("The session is signed in again; the queue resumes.");
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested && (Failure.IsUnauthorized(ex) || Failure.IsOffline(ex)))
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                _log.LogDebug(ex, "Still not signed in.");
+                // Whatever the probe fails with (still signed out, offline, throttled, a server error), the queue stays
+                // paused and the probe is tried again later; a throttled answer's wait is kept.
+                _log.LogInformation(ex, "Still not signed in.");
+                if (Failure.RetryAfter(ex) is { } asked)
+                {
+                    await Task.Delay(asked, _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
+                }
             }
         }
     }
 
     /// <summary>Whether another delete or rename is still queued or running, so a name that looks taken may be about to be free.</summary>
-    private bool TreeOpsPending(long exceptTransferId) => Store.CountPendingTreeOps(MountId, exceptTransferId) > 0;
+    /// <summary>
+    /// Whether a delete or rename still queued or running is about to free the name <paramref name="row"/> wants. Only
+    /// an operation that frees that very name counts: waiting on any pending one would let two blocked renames hold
+    /// each other up for good.
+    /// </summary>
+    private bool TreeOpsPending(NodeRow row, long exceptTransferId) =>
+        Store.CountPendingTreeOpsFreeing(MountId, FreedKey(row.ParentId, row.Name), exceptTransferId) > 0;
+
+    /// <summary>Names a delete or rename frees, as stored with it: the folder and the name as the server compares names.</summary>
+    private string FreedKey(NodeId? parentId, string name) => $"{parentId}|{_adapter.NameKey(name)}";
 
     /// <summary>
     /// Asks for the leases of a whole claimed batch in as few calls as the limit allows. A node the call refuses is
@@ -404,7 +419,7 @@ internal sealed partial class MountEngine
             }
             catch (DriveApiException ex) when (ex.Code == ErrorCodes.NameConflict)
             {
-                if (TreeOpsPending(transfer.Id))
+                if (TreeOpsPending(row, transfer.Id))
                 {
                     // A delete or rename queued before this one may be about to free the name.
                     throw new RescheduleException(_ctx.NowMs + 200);

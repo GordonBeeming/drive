@@ -93,6 +93,9 @@ internal sealed partial class MountEngine
         /// <summary>Whether this device held the file's lease: it had synced content for it before the edit.</summary>
         public bool HeldLease { get; init; }
 
+        /// <summary>When the lease the declare took lapses.</summary>
+        public DateTimeOffset? LeaseUntil { get; set; }
+
         /// <summary>The journal says this edit's lease was taken from another device, so it goes to conflict recovery.</summary>
         public bool LeaseLost => Plan.LeaseLost;
     }
@@ -308,12 +311,46 @@ internal sealed partial class MountEngine
         }
 
         var plan = LoadPlan(transfer.Id);
+        if (plan is { Declared: true } && (plan.Hash != chunks.Hash || plan.BaseVersion != node.VersionNumber))
+        {
+            // A session was declared for older bytes and its outcome may never have reached us: it may have committed.
+            // Find out before it is forgotten, so the new edit is based on what the server really has.
+            node = await SettlePriorSessionAsync(node, plan, ct).ConfigureAwait(false);
+        }
+
         if (plan is null || plan.Hash != chunks.Hash || plan.BaseVersion != node.VersionNumber)
         {
             plan = new UploadPlan(UploadSessionId.New(), node.VersionNumber, chunks.Hash, chunks.Size, ToRefs(chunks), false);
         }
 
         return new UploadItem(transfer, node, path, chunks, after, plan) { HeldLease = Store.GetChunks(MountId, node.NodeId).Count > 0 };
+    }
+
+    /// <summary>
+    /// Asks the server what became of an upload session this device declared and is about to replace. A session that
+    /// committed advances the file's base version here, without waiting for the feed to say so; one still open is
+    /// released so it does not hold the lease.
+    /// </summary>
+    private async Task<NodeRow> SettlePriorSessionAsync(NodeRow node, UploadPlan plan, CancellationToken ct)
+    {
+        try
+        {
+            var status = await Api.GetUploadAsync(plan.SessionId, ct).ConfigureAwait(false);
+            if (status is { State: UploadState.Committed, CommittedVersion: { } committed } && committed.Number > node.VersionNumber)
+            {
+                Store.SetServerVersion(MountId, node.NodeId, committed.Id, committed.Number, committed.Hash, committed.Size);
+            }
+            else if (status.State == UploadState.Open)
+            {
+                await Api.AbortUploadAsync(plan.SessionId, ct).ConfigureAwait(false);
+            }
+        }
+        catch (DriveApiException ex) when (ex.Code is ErrorCodes.NotFound or ErrorCodes.UploadExpired)
+        {
+            // The server no longer has the session; there is nothing to settle.
+        }
+
+        return Store.GetNode(MountId, node.NodeId) ?? node;
     }
 
     // ---- folders ----
@@ -366,7 +403,7 @@ internal sealed partial class MountEngine
                     {
                         Store.SetRemoteCreated(MountId, slice[i].NodeId);
                     }
-                    else if (result.ErrorCode == ErrorCodes.NameConflict && TreeOpsPending(0))
+                    else if (result.ErrorCode == ErrorCodes.NameConflict && TreeOpsPending(slice[i], 0))
                     {
                         // A delete or rename still queued may be about to free the name; try again once it has run.
                         errors[slice[i].NodeId] = ErrorCodes.NameConflict;
@@ -521,6 +558,18 @@ internal sealed partial class MountEngine
 
     private async Task UploadGroupAsync(List<UploadItem> group, BatchState state, CancellationToken ct)
     {
+        foreach (var lost in group.Where(i => i.HeldLease && Store.GetNode(MountId, i.Node.NodeId)?.Aux == LeaseLostMarker).ToList())
+        {
+            // The feed said this device's lease was taken before the edit was declared: it goes to a conflict copy.
+            await GiveUpLostLeaseAsync(lost, state, ct).ConfigureAwait(false);
+            group.Remove(lost);
+        }
+
+        if (group.Count == 0)
+        {
+            return;
+        }
+
         var request = new BatchDeclareIntentsRequest(
             group.Select(i => new BatchIntentItem(
                 i.Plan.SessionId,
@@ -566,6 +615,7 @@ internal sealed partial class MountEngine
                 }
 
                 item.Plan = item.Plan with { Declared = true };
+                item.LeaseUntil = result.Lease?.ExpiresAt;
                 accepted.Add(item);
                 continue;
             }
@@ -642,7 +692,7 @@ internal sealed partial class MountEngine
                 FinishDone(state, transfer);
                 break;
 
-            case ErrorCodes.NameConflict when TreeOpsPending(0):
+            case ErrorCodes.NameConflict when TreeOpsPending(item.Node, 0):
                 // A delete or rename still queued may be about to free the name.
                 FinishRetry(state, transfer, _ctx.NowMs + 200, false, code);
                 break;
@@ -863,6 +913,7 @@ internal sealed partial class MountEngine
                     if (result.Result is { } commit)
                     {
                         await FinishUploadAsync(item.Node.NodeId, commit.Version, item.Chunks, item.Snapshot, ct).ConfigureAwait(false);
+                        RememberLease(item.Node.NodeId, item.LeaseUntil);
                         FinishDone(state, item.Transfer);
                     }
                     else if (result.ErrorCode == ErrorCodes.ChunksMissing && result.MissingChunks is { Count: > 0 } missing && round < ChunksMissingRounds)

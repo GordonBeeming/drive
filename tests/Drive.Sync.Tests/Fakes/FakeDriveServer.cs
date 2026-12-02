@@ -87,10 +87,59 @@ public sealed class FakeDriveServer
         }
     }
 
+    /// <summary>
+    /// Whether a batch declare names the device it took a lease from. The real route has not always done so; a test
+    /// turns it off to show the engine does not depend on it.
+    /// </summary>
+    public bool ReportPreviousHolder { get; set; } = true;
+
+    /// <summary>Adds <paramref name="count"/> empty files to a folder in one step, for tests that need a very wide folder.</summary>
+    public void SeedManyEmptyFiles(MountId mount, string folder, int count)
+    {
+        lock (_gate)
+        {
+            var m = _mounts[mount];
+            var actor = DeviceId.From(Guid.Empty);
+            var parent = m.EnsureFolder(m.Nodes[m.RootId], folder, actor);
+            for (var i = 0; i < count; i++)
+            {
+                var node = new FakeNode(NodeId.New(), parent.Id, $"file-{i:000000}.txt", NodeKind.File);
+                m.Nodes[node.Id] = node;
+                m.Append(ChangeKind.NodeCreated, actor, node.Id, parent.Id, node.Name, NodeKind.File, null, null);
+                var version = new VersionInfo(VersionId.New(), node.Id, 1, ContentHash.Compute([]), 0, actor, DateTimeOffset.UtcNow);
+                node.Versions.Add(new FakeVersion(version, []));
+                m.Append(ChangeKind.VersionCommitted, actor, node.Id, null, null, null, version, null);
+            }
+        }
+    }
+
+    /// <summary>How long a lease lasts before the sweep may take it back. The real one is 24 hours.</summary>
+    public TimeSpan LeaseLength { get; set; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>The server's sweep: takes back every held lease that has lapsed and says so on the feed, naming no device.</summary>
+    public int SweepLapsedLeases(MountId mount)
+    {
+        lock (_gate)
+        {
+            var m = _mounts[mount];
+            var lapsed = m.Leases.Where(kv => kv.Value.State == LeaseState.Held && kv.Value.ExpiresAt < DateTimeOffset.UtcNow).ToList();
+            foreach (var (node, lease) in lapsed)
+            {
+                m.Leases.Remove(node);
+                m.Append(ChangeKind.LeaseRevoked, DeviceId.From(Guid.Empty), node, null, null, null, null, lease.Device);
+            }
+
+            return lapsed.Count;
+        }
+    }
+
     /// <summary>The largest request body the server accepts, as serialized JSON. The real limit is 8 MiB.</summary>
     public int RequestBodyLimit { get; set; } = DriveLimits.RequestMaxBytes;
 
     public int RefusedTooLarge { get; private set; }
+
+    /// <summary>How long change feed answers are held back before they are returned, to simulate a feed that is behind.</summary>
+    public TimeSpan FeedDelay { get; set; }
 
     private int _writesInFlight;
 
@@ -546,7 +595,6 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
         }
     }
 
-    private static readonly TimeSpan LeaseLength = TimeSpan.FromMinutes(10);
 
     public DeviceId Device { get; } = device;
 
@@ -748,6 +796,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
 
         if (wait is null)
         {
+            await DelayFeedAsync(cancellationToken);
             return page;
         }
 
@@ -760,6 +809,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
             // Nothing arrived while the request was held open.
         }
 
+        await DelayFeedAsync(cancellationToken);
         return server.WithMount(mountId, m =>
         {
             var items = m.Changes.Where(c => c.Seq > since).Take(DriveLimits.PageSize).ToList();
@@ -768,6 +818,14 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
                 ? new ChangePage([], since, head, false)
                 : new ChangePage(items, items[^1].Seq, head, items[^1].Seq < head);
         });
+    }
+
+    private async Task DelayFeedAsync(CancellationToken ct)
+    {
+        if (server.FeedDelay > TimeSpan.Zero)
+        {
+            await Task.Delay(server.FeedDelay, ct);
+        }
     }
 
     public async Task<LeaseInfo> RequestLeaseAsync(NodeId nodeId, CancellationToken cancellationToken)
@@ -803,7 +861,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
             m.Leases[n.Id] = lease;
         }
 
-        lease.ExpiresAt = DateTimeOffset.UtcNow + LeaseLength;
+        lease.ExpiresAt = DateTimeOffset.UtcNow + server.LeaseLength;
         return new LeaseInfo(n.Id, Device, lease.State, lease.ExpiresAt, n.Versions.Count == 0 ? null : n.Versions[^1].Info, previous);
     }
 
@@ -1186,7 +1244,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
                     new DeclareIntentRequest(item.UploadSessionId, item.BaseVersion, item.Hash, item.Size, item.Chunks),
                     cancellationToken);
                 missing.AddRange(intent.MissingChunks.Where(seenMissing.Add));
-                results.Add(new BatchIntentResult(item.UploadSessionId, item.NodeId, intent.ExpiresAt, lease with { State = LeaseState.Declared }, null));
+                results.Add(new BatchIntentResult(item.UploadSessionId, item.NodeId, intent.ExpiresAt, lease with { State = LeaseState.Declared, PreviousHolder = server.ReportPreviousHolder ? lease.PreviousHolder : null }, null));
             }
             catch (DriveApiException ex)
             {
