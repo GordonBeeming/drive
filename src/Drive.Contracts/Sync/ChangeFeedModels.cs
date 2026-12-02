@@ -41,6 +41,9 @@ public enum ChangeKind
 /// <param name="OriginDeviceId">The device whose action caused the change, so it can recognise its own.</param>
 /// <param name="TargetDeviceId">The device a <see cref="ChangeKind.LeaseRevoked"/> is for.</param>
 /// <param name="At">When the change was recorded, UTC.</param>
+/// <param name="LeaseGeneration">For <see cref="ChangeKind.LeaseRevoked"/>: the generation (<see cref="LeaseInfo.Generation"/>)
+/// of the lease that was revoked; null for every other kind. A device that holds a lease of a newer generation than
+/// this one ignores the revocation: it belongs to a grant the device no longer holds.</param>
 public sealed record Change(
     long Seq,
     ChangeKind Kind,
@@ -51,7 +54,8 @@ public sealed record Change(
     VersionInfo? Version,
     DeviceId OriginDeviceId,
     DeviceId? TargetDeviceId,
-    DateTimeOffset At);
+    DateTimeOffset At,
+    long? LeaseGeneration = null);
 
 /// <summary>
 /// A page of the change feed. The API holds the request for up to <see cref="DriveLimits.LongPollSeconds"/>
