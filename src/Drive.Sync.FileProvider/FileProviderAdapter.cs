@@ -38,6 +38,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private readonly SemaphoreSlim _domainGate = new(1, 1);
     private readonly Dictionary<string, int> _fetching = [];
     private readonly Channel<string> _downloads = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _modifyAttempts = new(StringComparer.Ordinal);
     private readonly Channel<string> _requestModification = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
     private readonly Signal _changeSignal = new();
     private readonly List<Task> _loops = [];
@@ -298,8 +299,12 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
 
         var domainPath = _domainPath ?? await _host.GetDomainPathAsync(_domain, cancellationToken).ConfigureAwait(false);
         RemoveLink(domainPath);
-        await _host.RemoveDomainAsync(_domain, cancellationToken).ConfigureAwait(false);
+        var preserved = await _host.RemoveDomainAsync(_domain, cancellationToken).ConfigureAwait(false);
         _log.LogInformation("Removed domain {Domain}.", _domain);
+        if (preserved is not null)
+        {
+            _log.LogWarning("Changes the system had not uploaded for domain {Domain} were kept in {Path}.", _domain, preserved);
+        }
     }
 
     /// <summary>Deletes the link this adapter made, and only a link that points into the domain's folder.</summary>

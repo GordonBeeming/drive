@@ -98,10 +98,10 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
         return Task.FromResult(DomainPath);
     }
 
-    public Task RemoveDomainAsync(string domain, CancellationToken cancellationToken)
+    public Task<string?> RemoveDomainAsync(string domain, CancellationToken cancellationToken)
     {
         DomainsRemoved.Add(domain);
-        return Task.CompletedTask;
+        return Task.FromResult<string?>(null);
     }
 
     public Task<string?> GetDomainPathAsync(string domain, CancellationToken cancellationToken) =>
@@ -201,14 +201,25 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
         return Task.CompletedTask;
     }
 
-    public Task RequestModificationAsync(string domain, IReadOnlyList<string> itemIds, CancellationToken cancellationToken)
+    /// <summary>Items a modification request fails for, once each; the failure is reported and then cleared.</summary>
+    public HashSet<string> FailModificationFor { get; } = [];
+
+    public Task<IReadOnlyList<HostItemFailure>> RequestModificationAsync(string domain, IReadOnlyList<string> itemIds, CancellationToken cancellationToken)
     {
+        var failures = new List<HostItemFailure>();
         lock (_gate)
         {
             ModificationRequests.AddRange(itemIds);
+            foreach (var id in itemIds)
+            {
+                if (FailModificationFor.Remove(id))
+                {
+                    failures.Add(new HostItemFailure(id, "The system could not be asked."));
+                }
+            }
         }
 
-        return Task.CompletedTask;
+        return Task.FromResult<IReadOnlyList<HostItemFailure>>(failures);
     }
 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;

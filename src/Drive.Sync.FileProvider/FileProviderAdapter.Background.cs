@@ -110,6 +110,22 @@ public sealed partial class FileProviderAdapter
         }
     }
 
+    private async Task RetryModifyLaterAsync(string id, int attempt, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(3 * attempt), _time, ct).ConfigureAwait(false);
+            if (_catalog.Get(id) is not null)
+            {
+                _requestModification.Writer.TryWrite(id);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopping.
+        }
+    }
+
     private async Task RetryDownloadLaterAsync(string id, int attempt, CancellationToken ct)
     {
         try
@@ -170,7 +186,26 @@ public sealed partial class FileProviderAdapter
 
                 try
                 {
-                    await _host.RequestModificationAsync(_domain, batch, ct).ConfigureAwait(false);
+                    var failures = await _host.RequestModificationAsync(_domain, batch, ct).ConfigureAwait(false);
+                    foreach (var done in batch.Except(failures.Select(f => f.ItemId), StringComparer.Ordinal))
+                    {
+                        _modifyAttempts.TryRemove(done, out _);
+                    }
+
+                    foreach (var failure in failures)
+                    {
+                        // The poll finds the edit again on its next pass; asking again soon gets it reported sooner.
+                        var attempt = _modifyAttempts.AddOrUpdate(failure.ItemId, 1, (_, n) => n + 1);
+                        _log.LogWarning("The system could not be asked to report {Item}: {Message}", failure.ItemId, failure.Message);
+                        if (attempt <= 5)
+                        {
+                            _ = RetryModifyLaterAsync(failure.ItemId, attempt, ct);
+                        }
+                        else
+                        {
+                            _modifyAttempts.TryRemove(failure.ItemId, out _);
+                        }
+                    }
                 }
                 catch (HostUnavailableException ex)
                 {

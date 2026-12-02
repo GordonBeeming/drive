@@ -118,8 +118,8 @@ public sealed class HostHelperBridge : IHostBridge
     }
 
     /// <inheritdoc />
-    public async Task RemoveDomainAsync(string domain, CancellationToken cancellationToken) =>
-        await SendAsync(new HelperRequest { Op = HelperOps.RemoveDomain, Domain = domain }, cancellationToken).ConfigureAwait(false);
+    public async Task<string?> RemoveDomainAsync(string domain, CancellationToken cancellationToken) =>
+        (await SendAsync(new HelperRequest { Op = HelperOps.RemoveDomain, Domain = domain }, cancellationToken).ConfigureAwait(false)).Path;
 
     /// <inheritdoc />
     public async Task<string?> GetDomainPathAsync(string domain, CancellationToken cancellationToken)
@@ -150,15 +150,9 @@ public sealed class HostHelperBridge : IHostBridge
         await SendAsync(new HelperRequest { Op = HelperOps.ResolveErrors, Domain = domain }, cancellationToken).ConfigureAwait(false);
 
     /// <inheritdoc />
-    public async Task RequestModificationAsync(string domain, IReadOnlyList<string> itemIds, CancellationToken cancellationToken)
-    {
-        foreach (var batch in itemIds.Chunk(_options.MaxBatch))
-        {
-            await SendAsync(
-                new HelperRequest { Op = HelperOps.RequestModification, Domain = domain, Items = [.. batch] },
-                cancellationToken).ConfigureAwait(false);
-        }
-    }
+    public Task<IReadOnlyList<HostItemFailure>> RequestModificationAsync(
+        string domain, IReadOnlyList<string> itemIds, CancellationToken cancellationToken) =>
+        BatchAsync(HelperOps.RequestModification, domain, itemIds, cancellationToken);
 
     private async Task<IReadOnlyList<HostItemFailure>> BatchAsync(
         string op, string domain, IReadOnlyList<string> itemIds, CancellationToken ct)
@@ -237,6 +231,13 @@ public sealed class HostHelperBridge : IHostBridge
             catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
             {
                 return;
+            }
+
+            if (!PeerCredentials.IsSameUser(client))
+            {
+                _log.LogWarning("Refused a connection from another user on the helper socket.");
+                client.Dispose();
+                continue;
             }
 
             _ = Task.Run(() => ServeAsync(client, ct), CancellationToken.None);

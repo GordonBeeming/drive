@@ -29,8 +29,11 @@ public interface IHostBridge : IAsyncDisposable
     /// <summary>Registers a domain and returns its user-visible folder (under ~/Library/CloudStorage).</summary>
     Task<string> AddDomainAsync(string domain, string displayName, CancellationToken cancellationToken);
 
-    /// <summary>Removes a domain and its on-disk folder. Removing a domain that is not there succeeds.</summary>
-    Task RemoveDomainAsync(string domain, CancellationToken cancellationToken);
+    /// <summary>
+    /// Removes a domain and its on-disk folder, keeping what the user changed and the system had not uploaded: the folder
+    /// holding it is returned, or null when there was nothing to keep. Removing a domain that is not there succeeds.
+    /// </summary>
+    Task<string?> RemoveDomainAsync(string domain, CancellationToken cancellationToken);
 
     /// <summary>The user-visible folder of a domain, or null when it is not registered.</summary>
     Task<string?> GetDomainPathAsync(string domain, CancellationToken cancellationToken);
@@ -50,6 +53,9 @@ public interface IHostBridge : IAsyncDisposable
     /// </summary>
     Task ResolveErrorsAsync(string domain, CancellationToken cancellationToken);
 
-    /// <summary>Asks the system to call modifyItem for items whose content changed on disk.</summary>
-    Task RequestModificationAsync(string domain, IReadOnlyList<string> itemIds, CancellationToken cancellationToken);
+    /// <summary>
+    /// Asks the system to call modifyItem for items whose content changed on disk. Returns the items the system could not
+    /// be asked about, which are asked again later.
+    /// </summary>
+    Task<IReadOnlyList<HostItemFailure>> RequestModificationAsync(string domain, IReadOnlyList<string> itemIds, CancellationToken cancellationToken);
 }
