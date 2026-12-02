@@ -174,6 +174,16 @@ want="$(server_sha hello.txt)"
 rc=1; [[ "$got" == "$want" ]] && ! dataless "$link/hello.txt" && rc=0
 check open-hydrates "$rc" "cat returned sha $got (server $want) in $(( t1 - t0 )) ms; file no longer dataless"
 
+echo "== 2b. an empty file lists, opens and stays empty"
+ctl "seed empty.txt 0 9" > /dev/null
+rc=1
+if wait_until 90 test -e "$link/empty.txt"; then
+  empty_sha="$(run_t 120 cat "$link/empty.txt" | shasum -a 256 | cut -c1-16)"
+  empty_size="$(stat -f %z "$link/empty.txt" 2>/dev/null)"
+  [[ "$empty_sha" == "$(printf '' | shasum -a 256 | cut -c1-16)" && "$empty_size" == 0 ]] && rc=0
+fi
+check empty-file-opens "$rc" "empty.txt listed, cat returned no bytes and no error, size ${empty_size:-unknown}"
+
 echo "== 3. a second device taking a file evicts it here"
 ctl "seed take.txt 4000 3" > /dev/null
 wait_until 60 test -e "$link/take.txt"

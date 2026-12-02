@@ -38,6 +38,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private readonly SemaphoreSlim _domainGate = new(1, 1);
     private readonly Dictionary<string, int> _fetching = [];
     private readonly Channel<string> _downloads = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _modifyAttempts = new(StringComparer.Ordinal);
     private readonly Channel<string> _requestModification = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
     private readonly Signal _changeSignal = new();
     private readonly List<Task> _loops = [];
@@ -298,8 +299,12 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
 
         var domainPath = _domainPath ?? await _host.GetDomainPathAsync(_domain, cancellationToken).ConfigureAwait(false);
         RemoveLink(domainPath);
-        await _host.RemoveDomainAsync(_domain, cancellationToken).ConfigureAwait(false);
+        var preserved = await _host.RemoveDomainAsync(_domain, cancellationToken).ConfigureAwait(false);
         _log.LogInformation("Removed domain {Domain}.", _domain);
+        if (preserved is not null)
+        {
+            _log.LogWarning("Changes the system had not uploaded for domain {Domain} were kept in {Path}.", _domain, preserved);
+        }
     }
 
     /// <summary>Deletes the link this adapter made, and only a link that points into the domain's folder.</summary>
@@ -944,7 +949,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         var hash = await CurrentHashAsync(row, found, cancellationToken).ConfigureAwait(false);
         var dirty = row.CleanHash is null || !string.Equals(hash, row.CleanHash, StringComparison.Ordinal);
         var fileModified = new DateTimeOffset(DateTime.UnixEpoch.AddTicks(found.Ticks), TimeSpan.Zero);
-        return new LocalState(true, NodeKind.File, true, dirty, found.Size, fileModified);
+        return new LocalState(true, NodeKind.File, true, dirty, found.Size, fileModified, Generation: hash);
     }
 
     /// <inheritdoc />
@@ -982,37 +987,56 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     }
 
     /// <inheritdoc />
-    public async Task MarkCleanAsync(string path, CancellationToken cancellationToken)
+    public async Task MarkCleanAsync(string path, CancellationToken cancellationToken) =>
+        await MarkCleanCoreAsync(path, null, null, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc />
+    /// <remarks>The generation this adapter reports is the content's hash, so it is checked against the same value.</remarks>
+    public Task<bool> MarkCleanAsync(
+        string path, Drive.Contracts.ContentHash committedHash, string? observedGeneration, CancellationToken cancellationToken) =>
+        MarkCleanCoreAsync(path, committedHash.Hex, observedGeneration, cancellationToken);
+
+    private async Task<bool> MarkCleanCoreAsync(string path, string? committed, string? observedGeneration, CancellationToken cancellationToken)
     {
         var row = _catalog.FindByPath(path);
-        if (row is null || row.IsDirectory)
+        if (row is null || row.IsDirectory || SourceOf(row, path) is not { } source)
         {
-            return;
+            return true;
         }
 
-        if (SourceOf(row, path) is not { } source)
-        {
-            return;
-        }
-
-        // The engine only calls this when the file it uploaded is still the file it sees, so what is read now is what
-        // was confirmed. Anything newer that was staged since (a different hash) stays pending and stays current.
+        // What is read now is the file as it is at this moment. When the engine says which content it committed and the
+        // file holds something else, a newer save landed while the upload finished: it is not the committed content, so
+        // nothing is recorded and nothing staged is released.
         var hash = await CurrentHashAsync(row, source, cancellationToken).ConfigureAwait(false);
+        if ((committed is not null && !string.Equals(hash, committed, StringComparison.OrdinalIgnoreCase))
+            || (observedGeneration is not null && !string.Equals(hash, observedGeneration, StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
         var diskHasIt = _domainPath is not null
             && _fs.Stat(LocalFile(_domainPath, path)) is { IsDirectory: false, IsDataless: false } onDisk
             && string.Equals(
                 await ContentHash.OfFileAsync(LocalFile(_domainPath, path), cancellationToken).ConfigureAwait(false), hash, StringComparison.Ordinal)
             && onDisk.Size == source.Size;
         string? discard = null;
+        var applied = false;
         _catalog.Update(row.Id, r =>
         {
+            // The row may have moved on since it was read: only the generation that was confirmed is touched.
+            if (r.CurrentHash is not null && !string.Equals(r.CurrentHash, hash, StringComparison.Ordinal) && r.StagedKind == StagedKind.Pending)
+            {
+                return r;
+            }
+
+            applied = true;
             var confirmsPending = r.StagedKind == StagedKind.Pending && string.Equals(r.CurrentHash, hash, StringComparison.Ordinal);
             var release = confirmsPending && diskHasIt;
             discard = release ? r.StagedPath : null;
             return r with
             {
                 CleanHash = hash,
-                CurrentHash = string.Equals(r.CurrentHash, hash, StringComparison.Ordinal) || r.StagedKind != StagedKind.Pending ? hash : r.CurrentHash,
+                CurrentHash = hash,
                 StagedPath = release ? null : r.StagedPath,
                 StagedKind = release ? StagedKind.None : r.StagedKind,
             };
@@ -1022,6 +1046,8 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         {
             TryDelete(discard);
         }
+
+        return applied;
     }
 
     // ---- helpers ----

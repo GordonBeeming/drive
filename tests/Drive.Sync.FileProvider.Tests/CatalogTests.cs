@@ -23,6 +23,31 @@ public sealed class CatalogTests : IDisposable
     private static ItemRow Row(string id, string name) => new() { Id = id, Parent = ItemCatalog.RootId, Name = name, IsDirectory = false };
 
     [Fact]
+    public void An_identifier_removed_and_made_again_is_not_reported_deleted()
+    {
+        _catalog.Save(Row("same", "thing") with { IsDirectory = false });
+        var before = _catalog.ChangesSince(0, 100).LastSeq;
+        _catalog.RemoveSubtree("same", tombstone: true);
+
+        // A node that turned from a file into a folder keeps its id and comes back as a new row.
+        _catalog.Save(Row("same", "thing") with { IsDirectory = true, ChangeSeq = _catalog.NextSeq() });
+
+        var changes = _catalog.ChangesSince(before, 100);
+        Assert.DoesNotContain("same", changes.Deleted);
+        Assert.Contains(changes.Updated, i => i.Id == "same" && i.IsDirectory);
+    }
+
+    [Fact]
+    public void A_new_catalog_has_its_root_and_bookkeeping_after_one_open()
+    {
+        Assert.NotNull(_catalog.Get(ItemCatalog.RootId));
+        Assert.False(string.IsNullOrEmpty(_catalog.Epoch));
+        using var again = ItemCatalog.Open(Path.Combine(_dir, "c.db"));
+        Assert.False(again.WasCreated);
+        Assert.Equal(_catalog.Epoch, again.Epoch);
+    }
+
+    [Fact]
     public void A_second_item_under_the_same_name_is_refused_and_the_first_is_kept()
     {
         _catalog.Save(Row("first", "same.txt") with { Size = 10 });

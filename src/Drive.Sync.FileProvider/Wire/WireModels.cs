@@ -24,6 +24,7 @@ public static class WireErrorCodes
     public const string Unavailable = "unavailable";
     public const string PendingUpload = "pending_upload";
     public const string VersionConflict = "version_conflict";
+    public const string NotEmpty = "not_empty";
     public const string Internal = "internal";
 }
 
@@ -81,6 +82,12 @@ public sealed class WireRequest
     public double? ContentMtime { get; set; }
 
     public bool? MayExist { get; set; }
+
+    /// <summary>On delete: the system's recursive option; a folder with children is refused without it.</summary>
+    public bool? Recursive { get; set; }
+
+    /// <summary>On create of a file: whether the system handed over content (false for a dataless re-import).</summary>
+    public bool? HasContents { get; set; }
 
     public List<string>? Fields { get; set; }
 

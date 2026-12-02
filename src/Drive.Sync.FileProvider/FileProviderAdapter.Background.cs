@@ -110,6 +110,22 @@ public sealed partial class FileProviderAdapter
         }
     }
 
+    private async Task RetryModifyLaterAsync(string id, int attempt, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(3 * attempt), _time, ct).ConfigureAwait(false);
+            if (_catalog.Get(id) is not null)
+            {
+                _requestModification.Writer.TryWrite(id);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopping.
+        }
+    }
+
     private async Task RetryDownloadLaterAsync(string id, int attempt, CancellationToken ct)
     {
         try
@@ -170,7 +186,26 @@ public sealed partial class FileProviderAdapter
 
                 try
                 {
-                    await _host.RequestModificationAsync(_domain, batch, ct).ConfigureAwait(false);
+                    var failures = await _host.RequestModificationAsync(_domain, batch, ct).ConfigureAwait(false);
+                    foreach (var done in batch.Except(failures.Select(f => f.ItemId), StringComparer.Ordinal))
+                    {
+                        _modifyAttempts.TryRemove(done, out _);
+                    }
+
+                    foreach (var failure in failures)
+                    {
+                        // The poll finds the edit again on its next pass; asking again soon gets it reported sooner.
+                        var attempt = _modifyAttempts.AddOrUpdate(failure.ItemId, 1, (_, n) => n + 1);
+                        _log.LogWarning("The system could not be asked to report {Item}: {Message}", failure.ItemId, failure.Message);
+                        if (attempt <= 5)
+                        {
+                            _ = RetryModifyLaterAsync(failure.ItemId, attempt, ct);
+                        }
+                        else
+                        {
+                            _modifyAttempts.TryRemove(failure.ItemId, out _);
+                        }
+                    }
                 }
                 catch (HostUnavailableException ex)
                 {
@@ -581,10 +616,14 @@ public sealed partial class FileProviderAdapter
         }
     }
 
-    internal void SweepStaged()
+    internal void SweepStaged(Action? afterSnapshot = null)
     {
         var referenced = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var row in _catalog.Staged())
+        var snapshot = _catalog.Staged();
+
+        // Tests use this to let a save land between what the sweep read and what it clears.
+        afterSnapshot?.Invoke();
+        foreach (var row in snapshot)
         {
             if (row.StagedPath is not { } staged)
             {
@@ -593,8 +632,28 @@ public sealed partial class FileProviderAdapter
 
             if (row.StagedKind == StagedKind.Hydrated && row.StagedUntilMs <= NowMs)
             {
-                TryDelete(staged);
-                _catalog.Update(row.Id, r => r with { StagedPath = null, StagedKind = StagedKind.None, StagedUntilMs = 0 });
+                // The row was read a moment ago. A save can have installed a newer staged generation since, and that one
+                // is not this sweep's to clear, so the row is only changed (and the old file only removed) if it still
+                // holds exactly what was seen.
+                var cleared = false;
+                _catalog.Update(row.Id, r =>
+                {
+                    if (r.StagedKind != StagedKind.Hydrated || !string.Equals(r.StagedPath, staged, StringComparison.Ordinal) || r.StagedUntilMs > NowMs)
+                    {
+                        return r;
+                    }
+
+                    cleared = true;
+                    return r with { StagedPath = null, StagedKind = StagedKind.None, StagedUntilMs = 0 };
+                });
+                if (cleared)
+                {
+                    TryDelete(staged);
+                }
+                else if (_catalog.Get(row.Id) is { StagedPath: { } current })
+                {
+                    referenced.Add(current);
+                }
             }
             else
             {

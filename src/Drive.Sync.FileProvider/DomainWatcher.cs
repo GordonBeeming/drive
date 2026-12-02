@@ -80,8 +80,10 @@ internal sealed class DomainWatcher : IAsyncDisposable
                     {
                         await _onPath(path, ct).ConfigureAwait(false);
                     }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
+                        // One path that cannot be looked at (a locked catalog, an unreadable file) must not end the loop for
+                        // every path after it.
                         _log.LogWarning(ex, "Could not look at {Path} after a change.", path);
                     }
                 }

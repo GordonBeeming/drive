@@ -67,6 +67,12 @@ public struct WireRequest: Codable, Sendable {
     /// (domain reset, interrupted upload). When set, an existing item with the same parent and
     /// name is returned instead of failing with `exists`.
     public var mayExist: Bool?
+    /// On delete: the system's own recursive option. Without it a folder that has children is refused, so a child the
+    /// system has not listed yet is never deleted along with its parent.
+    public var recursive: Bool?
+    /// On create of a file: whether the system handed over content. It does not for a dataless re-import, and a new
+    /// file made from no content would be uploaded as an empty one.
+    public var hasContents: Bool?
     /// Names of the fields a modify changes: "contents", "name", "parent", "mtime".
     public var fields: [String]?
     /// Number of raw bytes that follow the header.
@@ -84,6 +90,7 @@ public struct WireError: Codable, Sendable, Error {
         case exists
         case pendingUpload = "pending_upload"
         case versionConflict = "version_conflict"
+        case notEmpty = "not_empty"
         case invalid
         case unavailable
         case internalError = "internal"

@@ -91,6 +91,7 @@ func run(_ arguments: [String]) async throws {
         print("daemon ok anchor=\(reply.anchor ?? "-") socket=\(client.socketPath) bytes=\(client.socketPath.utf8.count)")
 
     case "socket-path":
+        try DriveConfig.verifyAppGroup()
         print(try DriveConfig.socketPath())
 
     case "helper":

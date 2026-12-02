@@ -187,6 +187,13 @@ internal sealed class ExtensionServer : IAsyncDisposable
                 return;
             }
 
+            if (!PeerCredentials.IsSameUser(client))
+            {
+                _log.LogWarning("Refused a connection from another user on the extension socket.");
+                client.Dispose();
+                continue;
+            }
+
             var connection = Task.Run(() => ServeAsync(client, ct), CancellationToken.None);
             lock (_connections)
             {

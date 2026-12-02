@@ -163,49 +163,66 @@ internal sealed class ItemCatalog : IDisposable
             if (version == 0)
             {
                 WasCreated = true;
-                Execute(
-                    """
-                    CREATE TABLE meta (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
-                    CREATE TABLE items (
-                        id          TEXT NOT NULL PRIMARY KEY,
-                        parent      TEXT NOT NULL,
-                        name        TEXT NOT NULL,
-                        is_dir      INTEGER NOT NULL,
-                        size        INTEGER NOT NULL DEFAULT 0,
-                        version     INTEGER NOT NULL DEFAULT 0,
-                        content_ver TEXT NOT NULL,
-                        meta_ver    INTEGER NOT NULL DEFAULT 0,
-                        mtime       REAL NOT NULL DEFAULT 0,
-                        clean_hash  TEXT NULL,
-                        cur_hash    TEXT NULL,
-                        hash_size   INTEGER NOT NULL DEFAULT -1,
-                        hash_ticks  INTEGER NOT NULL DEFAULT -1,
-                        staged_path TEXT NULL,
-                        staged_kind INTEGER NOT NULL DEFAULT 0,
-                        staged_until INTEGER NOT NULL DEFAULT 0,
-                        change_seq  INTEGER NOT NULL DEFAULT 0,
-                        engine_id   TEXT NULL
-                    );
-                    CREATE UNIQUE INDEX ux_items_parent_name ON items (parent, name);
-                    CREATE INDEX ix_items_change ON items (change_seq);
-                    CREATE INDEX ix_items_engine ON items (engine_id);
-                    CREATE TABLE tombstones (id TEXT NOT NULL, seq INTEGER NOT NULL);
-                    CREATE INDEX ix_tombstones_seq ON tombstones (seq);
-                    """);
-                Execute("PRAGMA user_version = 1");
-                SetMeta("epoch", Guid.NewGuid().ToString("N")[..12]);
-                SetMeta("seq", "1");
-                SetMeta("floor", "0");
-                using var root = _db.CreateCommand();
-                root.CommandText = $"INSERT INTO items ({Columns}) VALUES ($id,$parent,$name,1,0,0,'s0',0,0,NULL,NULL,-1,-1,NULL,0,0,1,NULL)";
-                root.Parameters.AddWithValue("$id", RootId);
-                root.Parameters.AddWithValue("$parent", RootId);
-                root.Parameters.AddWithValue("$name", string.Empty);
-                root.ExecuteNonQuery();
+
+                // One transaction, so a kill part way leaves no catalog that opens without its root or its meta rows.
+                Execute("BEGIN IMMEDIATE");
+                try
+                {
+                    CreateSchemaAndRoot();
+                    Execute("COMMIT");
+                }
+                catch
+                {
+                    Execute("ROLLBACK");
+                    throw;
+                }
             }
 
             Epoch = GetMeta("epoch") ?? throw new InvalidOperationException("The item catalog has no epoch.");
         }
+    }
+
+    private void CreateSchemaAndRoot()
+    {
+        Execute(
+            """
+            CREATE TABLE meta (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE items (
+                id          TEXT NOT NULL PRIMARY KEY,
+                parent      TEXT NOT NULL,
+                name        TEXT NOT NULL,
+                is_dir      INTEGER NOT NULL,
+                size        INTEGER NOT NULL DEFAULT 0,
+                version     INTEGER NOT NULL DEFAULT 0,
+                content_ver TEXT NOT NULL,
+                meta_ver    INTEGER NOT NULL DEFAULT 0,
+                mtime       REAL NOT NULL DEFAULT 0,
+                clean_hash  TEXT NULL,
+                cur_hash    TEXT NULL,
+                hash_size   INTEGER NOT NULL DEFAULT -1,
+                hash_ticks  INTEGER NOT NULL DEFAULT -1,
+                staged_path TEXT NULL,
+                staged_kind INTEGER NOT NULL DEFAULT 0,
+                staged_until INTEGER NOT NULL DEFAULT 0,
+                change_seq  INTEGER NOT NULL DEFAULT 0,
+                engine_id   TEXT NULL
+            );
+            CREATE UNIQUE INDEX ux_items_parent_name ON items (parent, name);
+            CREATE INDEX ix_items_change ON items (change_seq);
+            CREATE INDEX ix_items_engine ON items (engine_id);
+            CREATE TABLE tombstones (id TEXT NOT NULL, seq INTEGER NOT NULL);
+            CREATE INDEX ix_tombstones_seq ON tombstones (seq);
+            """);
+        Execute("PRAGMA user_version = 1");
+        SetMeta("epoch", Guid.NewGuid().ToString("N")[..12]);
+        SetMeta("seq", "1");
+        SetMeta("floor", "0");
+        using var root = _db.CreateCommand();
+        root.CommandText = $"INSERT INTO items ({Columns}) VALUES ($id,$parent,$name,1,0,0,'s0',0,0,NULL,NULL,-1,-1,NULL,0,0,1,NULL)";
+        root.Parameters.AddWithValue("$id", RootId);
+        root.Parameters.AddWithValue("$parent", RootId);
+        root.Parameters.AddWithValue("$name", string.Empty);
+        root.ExecuteNonQuery();
     }
 
     // ---- transactions ----
@@ -501,6 +518,9 @@ internal sealed class ItemCatalog : IDisposable
             cmd.Parameters.AddWithValue("$cs", row.ChangeSeq);
             cmd.Parameters.AddWithValue("$eid", (object?)row.EngineId ?? DBNull.Value);
             cmd.ExecuteNonQuery();
+
+            // An id that is saved again exists again; a delete reported after the update would remove the new item.
+            Execute("DELETE FROM tombstones WHERE id = $a", row.Id);
         }
     }
 
