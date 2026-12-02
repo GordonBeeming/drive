@@ -245,6 +245,12 @@ internal sealed partial class MountEngine
                         await DownloadAsync(prefetched, transfer, ct).ConfigureAwait(false);
                         break;
                     case TransferKind.Delete:
+                        if (!await RootVouchesForDeletesAsync(ct).ConfigureAwait(false))
+                        {
+                            // The root went away after the pass that queued this: wait for it instead of deleting.
+                            throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.RootRecheckInterval.TotalMilliseconds);
+                        }
+
                         await Api.DeleteNodeAsync(transfer.NodeId, ct).ConfigureAwait(false);
                         break;
                     case TransferKind.Rename:
@@ -466,8 +472,13 @@ internal sealed partial class MountEngine
             }
 
             var path = PathOf(row);
+
+            // Clean only if the file still is the content that was committed. The size and time catch a save that
+            // landed before this look on any adapter; the adapter then checks the generation and records it in one
+            // step, so one that lands after the look is not marked clean either.
             var now = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
-            var unchanged = now.Exists && now.ModifiedAt == snapshot.ModifiedAt && now.Size == snapshot.Size;
+            var unchanged = now.Exists && now.ModifiedAt == snapshot.ModifiedAt && now.Size == snapshot.Size
+                && await _adapter.MarkCleanAsync(path, chunks.Hash, snapshot.Generation, ct).ConfigureAwait(false);
             Store.InTransaction(() =>
             {
                 Store.SetContent(
@@ -484,11 +495,7 @@ internal sealed partial class MountEngine
                 }
             });
 
-            if (unchanged)
-            {
-                await _adapter.MarkCleanAsync(path, ct).ConfigureAwait(false);
-            }
-            else
+            if (!unchanged)
             {
                 _workSignal.Set();
             }

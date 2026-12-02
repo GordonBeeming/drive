@@ -35,6 +35,7 @@ internal sealed class FolderIndex : IDisposable
             CREATE TABLE IF NOT EXISTS placeholders (path TEXT NOT NULL PRIMARY KEY, size INTEGER NOT NULL, version INTEGER NOT NULL, stamp INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS clean (path TEXT NOT NULL PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS meta (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS asides (aside TEXT NOT NULL PRIMARY KEY, target TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL) WITHOUT ROWID;
             """);
         AddStampColumnIfMissing();
         Execute(
@@ -50,6 +51,41 @@ internal sealed class FolderIndex : IDisposable
         if (Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 0)
         {
             Execute("ALTER TABLE placeholders ADD COLUMN stamp INTEGER NOT NULL DEFAULT 0");
+        }
+    }
+
+    /// <summary>Records that what is at <paramref name="target"/> may be moved to <paramref name="aside"/> while it is replaced.</summary>
+    public void AddAside(string aside, string target, long size, long mtimeTicks)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "INSERT OR REPLACE INTO asides (aside, target, size, mtime) VALUES (@a, @t, @s, @m)",
+                ("a", aside), ("t", target), ("s", size), ("m", mtimeTicks));
+        }
+    }
+
+    public void RemoveAside(string aside)
+    {
+        lock (_gate)
+        {
+            Execute("DELETE FROM asides WHERE aside = @a", ("a", aside));
+        }
+    }
+
+    public IReadOnlyList<(string Aside, string Target, long Size, long MTimeTicks)> ListAsides()
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT aside, target, size, mtime FROM asides");
+            using var reader = cmd.ExecuteReader();
+            var rows = new List<(string, string, long, long)>();
+            while (reader.Read())
+            {
+                rows.Add((reader.GetString(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3)));
+            }
+
+            return rows;
         }
     }
 

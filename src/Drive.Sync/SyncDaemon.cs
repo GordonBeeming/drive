@@ -506,8 +506,8 @@ public sealed class SyncDaemon : IAsyncDisposable
     /// Applies the local deletions a mount is holding because they looked like a lost folder: whatever is still missing
     /// is deleted on the server. Returns how many nodes were deleted.
     /// </summary>
-    public Task<int> ConfirmDeletesAsync(string mount, CancellationToken cancellationToken) =>
-        FindEngine(mount).ConfirmDeletesAsync(cancellationToken);
+    public Task<int> ConfirmDeletesAsync(string mount, string held, CancellationToken cancellationToken) =>
+        FindEngine(mount).ConfirmDeletesAsync(held, cancellationToken);
 
     /// <summary>Runs the cold-after pass now instead of waiting for its interval.</summary>
     public Task<int> RunColdSweepAsync(string mount, CancellationToken cancellationToken) =>
@@ -656,7 +656,7 @@ public sealed class SyncDaemon : IAsyncDisposable
 
                 case ControlOps.ConfirmDeletes:
                     {
-                        var deleted = await ConfirmDeletesAsync(Required(request.Mount, "mount"), ct).ConfigureAwait(false);
+                        var deleted = await ConfirmDeletesAsync(Required(request.Mount, "mount"), Required(request.Held, "held"), ct).ConfigureAwait(false);
                         return new ControlResponse(true, Message: string.Create(CultureInfo.InvariantCulture, $"Deleted {deleted} files and folders."));
                     }
 

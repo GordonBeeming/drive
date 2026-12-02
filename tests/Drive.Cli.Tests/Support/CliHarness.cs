@@ -216,8 +216,8 @@ internal sealed class FakeDaemonClient : IDaemonClient
 
     public Task RetryFailedAsync(string mount, CancellationToken cancellationToken) => Answer($"retry:{mount}", 0);
 
-    public Task<string?> ConfirmDeletesAsync(string mount, CancellationToken cancellationToken) =>
-        Answer<string?>($"confirm-deletes:{mount}", "Deleted 0 files and folders.");
+    public Task<string?> ConfirmDeletesAsync(string mount, string held, CancellationToken cancellationToken) =>
+        Answer<string?>($"confirm-deletes:{mount}:{held}", "Deleted 0 files and folders.");
 
     public ValueTask DisposeAsync()
     {

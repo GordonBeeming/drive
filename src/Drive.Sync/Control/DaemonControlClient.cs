@@ -125,8 +125,8 @@ public sealed class DaemonControlClient : IAsyncDisposable
         SendAsync(new ControlRequest(ControlOps.Retry, mount), cancellationToken);
 
     /// <summary>Applies the local deletions a mount is holding for confirmation; returns the daemon's summary.</summary>
-    public async Task<string?> ConfirmDeletesAsync(string mount, CancellationToken cancellationToken) =>
-        (await SendAsync(new ControlRequest(ControlOps.ConfirmDeletes, mount), cancellationToken).ConfigureAwait(false)).Message;
+    public async Task<string?> ConfirmDeletesAsync(string mount, string held, CancellationToken cancellationToken) =>
+        (await SendAsync(new ControlRequest(ControlOps.ConfirmDeletes, mount, Held: held), cancellationToken).ConfigureAwait(false)).Message;
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()

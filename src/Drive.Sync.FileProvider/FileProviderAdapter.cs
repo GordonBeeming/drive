@@ -98,9 +98,22 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     /// absence itself: deletions come from the extension's own delete callbacks.
     /// </remarks>
     public Task<LocalRootState> CheckRootAsync(CancellationToken cancellationToken) =>
-        Task.FromResult(StateWasReset
+        Task.FromResult(StateWasReset && !_viewEstablished
             ? new LocalRootState(LocalRootStatus.Reset, $"The File Provider catalog for '{_domain}' was created afresh.")
             : LocalRootState.ReadyState);
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Called once the engine has filled a fresh catalog (a first attach, or after a reset view was rebuilt): from then on
+    /// the catalog is this mount's view, and what it lacks is what the user removed.
+    /// </remarks>
+    public Task EstablishRootAsync(CancellationToken cancellationToken)
+    {
+        _viewEstablished = true;
+        return Task.CompletedTask;
+    }
+
+    private volatile bool _viewEstablished;
 
     /// <summary>The File Provider domain identifier for this mount.</summary>
     public string Domain => _domain;

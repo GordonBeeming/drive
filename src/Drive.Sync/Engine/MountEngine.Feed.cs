@@ -391,11 +391,10 @@ internal sealed partial class MountEngine
 
         if (local.Exists && local.IsMaterialized)
         {
-            var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
+            var (chunks, generation) = await HashWithGenerationAsync(path, ct).ConfigureAwait(false);
             var identical = row.VersionNumber == 0 ? chunks.Size == 0 : chunks.Hash == row.Hash;
-            if (identical)
+            if (identical && await _adapter.MarkCleanAsync(path, chunks.Hash, generation, ct).ConfigureAwait(false))
             {
-                await _adapter.MarkCleanAsync(path, ct).ConfigureAwait(false);
                 return chunks;
             }
 
@@ -530,12 +529,12 @@ internal sealed partial class MountEngine
         if (dirty)
         {
             // Hash the bytes: an adapter can call a file dirty after a touch that changed nothing.
-            var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
-            if (newer is not null && chunks.Hash == newer.Hash)
+            var (chunks, generation) = await HashWithGenerationAsync(path, ct).ConfigureAwait(false);
+            if (newer is not null && chunks.Hash == newer.Hash
+                && await _adapter.MarkCleanAsync(path, chunks.Hash, generation, ct).ConfigureAwait(false))
             {
                 // The local bytes are the newer version itself (for instance our own commit seen again after a
                 // re-list): adopt it instead of making a copy of a file that already is the server's.
-                await _adapter.MarkCleanAsync(path, ct).ConfigureAwait(false);
                 Store.InTransaction(() =>
                 {
                     Store.SetContent(MountId, row.NodeId, NodeState.Hot, newer.Id, newer.Number, newer.Hash, newer.Size, _ctx.NowMs);

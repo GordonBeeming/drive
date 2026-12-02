@@ -56,11 +56,12 @@ internal static class DaemonCommands
     private static Command CreateConfirmDeletes(CliContext context)
     {
         var mount = new Argument<string>("mount") { Description = "Mount name or id." };
+        var held = new Argument<string>("held") { Description = "The held set's token, exactly as `drive status` shows it." };
         var confirm = new Command(
             "confirm-deletes",
-            "Delete on the server the files a mount is holding back because so many went missing at once (status shows the mount as paused).")
-        { mount };
-        confirm.SetHandler(context, (parse, ct) => ConfirmDeletesAsync(context, parse.GetRequiredValue(mount), ct));
+            "Delete on the server the files a mount is holding back because so many went missing at once (status shows the mount as paused, with the token to pass here).")
+        { mount, held };
+        confirm.SetHandler(context, (parse, ct) => ConfirmDeletesAsync(context, parse.GetRequiredValue(mount), parse.GetRequiredValue(held), ct));
         return confirm;
     }
 
@@ -256,10 +257,10 @@ internal static class DaemonCommands
         return ExitCodes.Success;
     }
 
-    internal static async Task<int> ConfirmDeletesAsync(CliContext context, string mount, CancellationToken cancellationToken)
+    internal static async Task<int> ConfirmDeletesAsync(CliContext context, string mount, string held, CancellationToken cancellationToken)
     {
         await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
-        var message = await daemon.ConfirmDeletesAsync(mount, cancellationToken).ConfigureAwait(false);
+        var message = await daemon.ConfirmDeletesAsync(mount, held, cancellationToken).ConfigureAwait(false);
         context.Console.Out.WriteLine(message ?? "Done.");
         return ExitCodes.Success;
     }
