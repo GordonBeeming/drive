@@ -87,5 +87,11 @@ internal static class Schema
         ALTER TABLE nodes ADD COLUMN name_key TEXT NOT NULL DEFAULT '';
         CREATE INDEX ix_nodes_name_key ON nodes (mount_id, parent_id, name_key);
         """,
+
+        // 4: the generation of the lease this device was last granted on the file, so a revocation of an older grant
+        // is not taken for the loss of the current one.
+        """
+        ALTER TABLE nodes ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0;
+        """,
     ];
 }

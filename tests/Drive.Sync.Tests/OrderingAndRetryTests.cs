@@ -49,10 +49,10 @@ public sealed class OrderingAndRetryTests : IAsyncLifetime
         Directory.Delete(_a.PathOf("build"), recursive: true);
         await TestDevice.EventuallyAsync(() => Volatile.Read(ref held) > 0, "the delete to be on its way");
 
-        // The first delete to reach the server can be the file's, with the folder's own deletion still unseen by the
-        // engine; a folder made again by then was never missing and keeps its node, which is correct but not what is
-        // tested here. The wait is long enough for the engine to have seen the whole removal.
-        await Task.Delay(2500);
+        // The first delete to reach the server can be the file's, with the folder's own removal not yet seen by the
+        // engine; the folder is made again only once the engine has recorded the whole removal.
+        await TestDevice.EventuallyAsync(
+            () => _a.StateOf("build") == "none" && _a.StateOf("build/out.txt") == "none", "the engine to have recorded the folder as removed");
         Directory.CreateDirectory(_a.PathOf("build"));
         _a.Write("build/new.txt", TestDevice.Random(300));
         await Task.Delay(1500);
@@ -62,6 +62,44 @@ public sealed class OrderingAndRetryTests : IAsyncLifetime
         Assert.NotEqual(oldId, _server.Find(_mount.Id, "build")?.Id);
         Assert.Null(_server.Find(_mount.Id, "build/out.txt"));
         await Task.Delay(800);
+        Assert.True(NoConflictNames(), string.Join(", ", _server.AllPaths(_mount.Id)));
+    }
+
+    [Fact]
+    public async Task A_folder_removed_and_made_again_before_the_engine_looks_keeps_its_node_and_loses_nothing_the_user_has()
+    {
+        _a.Write("build/out.txt", TestDevice.Random(500));
+        _a.Write("build/keep.txt", TestDevice.Random(400, seed: 7));
+        await TestDevice.EventuallyAsync(() => VersionOf("build/out.txt") == 1 && VersionOf("build/keep.txt") == 1, "the first upload");
+        var oldId = _server.Find(_mount.Id, "build")?.Id;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = 0;
+        _server.Hook = async (_, call, ct) =>
+        {
+            if (call == "DeleteNodeAsync")
+            {
+                Interlocked.Increment(ref held);
+                await release.Task.WaitAsync(ct);
+            }
+        };
+
+        // The state that matters: the engine has seen the file's removal and the folder is still there.
+        File.Delete(_a.PathOf("build/out.txt"));
+        await TestDevice.EventuallyAsync(
+            () => _a.StateOf("build/out.txt") == "none" && _a.StateOf("build") != "none" && Volatile.Read(ref held) > 0,
+            "the engine to have seen the file removed and not the folder");
+        var keep = File.ReadAllBytes(_a.PathOf("build/keep.txt"));
+        Directory.Delete(_a.PathOf("build"), recursive: true);
+        Directory.CreateDirectory(_a.PathOf("build"));
+        File.WriteAllBytes(_a.PathOf("build/keep.txt"), keep);
+        _a.Write("build/new.txt", TestDevice.Random(300, seed: 8));
+        release.SetResult();
+
+        await TestDevice.EventuallyAsync(() => VersionOf("build/new.txt") == 1, "the new file under the folder", context: () => _a.Dump(_server, _mount.Id));
+        Assert.Equal(oldId, _server.Find(_mount.Id, "build")?.Id);
+        Assert.Null(_server.Find(_mount.Id, "build/out.txt"));
+        Assert.Equal(keep, _server.ReadFile(_mount.Id, "build/keep.txt"));
+        Assert.Equal(TestDevice.Random(300, seed: 8), _server.ReadFile(_mount.Id, "build/new.txt"));
         Assert.True(NoConflictNames(), string.Join(", ", _server.AllPaths(_mount.Id)));
     }
 
@@ -86,10 +124,10 @@ public sealed class OrderingAndRetryTests : IAsyncLifetime
         Directory.Delete(_a.PathOf("build"), recursive: true);
         await TestDevice.EventuallyAsync(() => Volatile.Read(ref held) > 0, "the delete to be on its way");
 
-        // The first delete to reach the server can be the file's, with the folder's own deletion still unseen by the
-        // engine; a folder made again by then was never missing and keeps its node, which is correct but not what is
-        // tested here. The wait is long enough for the engine to have seen the whole removal.
-        await Task.Delay(2500);
+        // The first delete to reach the server can be the file's, with the folder's own removal not yet seen by the
+        // engine; the folder is made again only once the engine has recorded the whole removal.
+        await TestDevice.EventuallyAsync(
+            () => _a.StateOf("build") == "none" && _a.StateOf("build/out.txt") == "none", "the engine to have recorded the folder as removed");
         Directory.CreateDirectory(_a.PathOf("build"));
         _a.Write("build/new.txt", TestDevice.Random(300));
         await Task.Delay(1500);

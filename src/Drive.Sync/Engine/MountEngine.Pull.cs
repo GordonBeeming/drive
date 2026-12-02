@@ -166,7 +166,7 @@ internal sealed partial class MountEngine
                         version?.Hash ?? default, version?.Size ?? 0, _ctx.NowMs);
                     Store.ReplaceChunks(MountId, node.NodeId, list?.Chunks ?? []);
                 });
-                RememberLease(node.NodeId, IsReader ? null : lease.ExpiresAt);
+                RememberLease(node.NodeId, IsReader ? null : lease.ExpiresAt, lease.Generation);
             }, ct).ConfigureAwait(false);
         }
         catch

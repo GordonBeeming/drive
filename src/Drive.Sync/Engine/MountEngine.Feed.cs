@@ -249,6 +249,14 @@ internal sealed partial class MountEngine
                 if (change.TargetDeviceId == _ctx.DeviceId && change.NodeId is { } revoked
                     && Store.GetNode(MountId, revoked) is { } revokedRow)
                 {
+                    if (change.LeaseGeneration is { } revokedGeneration && revokedGeneration < Store.GetLeaseGeneration(MountId, revoked))
+                    {
+                        // A notice for a grant that has since been replaced by a newer one to this device: the lease it
+                        // holds now is not the one that was taken.
+                        _log.LogInformation("Ignoring the revocation of an older lease (generation {Generation}) on {Node}.", revokedGeneration, revoked);
+                        break;
+                    }
+
                     if (change.OriginDeviceId == default && revokedRow is { Kind: NodeKind.File, State: NodeState.Hot or NodeState.Dirty or NodeState.Uploading })
                     {
                         // The server's sweep took back a lease that lapsed, and it names no device: nobody else has the

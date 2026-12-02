@@ -671,6 +671,50 @@ public sealed class SafetyTests : IAsyncLifetime
         Assert.Equal(1, VersionOf("e.txt"));
         Assert.False(File.Exists(_a.PathOf(aside)));
     }
+
+    [Fact]
+    public async Task A_delete_waiting_for_the_write_gate_is_not_sent_when_the_root_goes_while_it_waits()
+    {
+        _a = await StartAsync("a", o => o.RootRecheckInterval = TimeSpan.FromSeconds(1));
+        await UploadedAsync(_a, ("top.txt", TestDevice.Random(100, 3)), ("keep.txt", TestDevice.Random(100, 4)));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gateHeld = 0;
+        _server.Hook = async (_, call, ct) =>
+        {
+            if (call == "DeleteNodeAsync")
+            {
+                Interlocked.Increment(ref _deletes);
+            }
+            else if (call == "DeclareIntentsAsync" && Interlocked.Exchange(ref gateHeld, 1) == 0)
+            {
+                // The engine's write to the mount is in flight, and holds the gate until this returns.
+                await release.Task.WaitAsync(ct);
+            }
+        };
+        _a.Write("busy.txt", TestDevice.Random(100, 5));
+        await TestDevice.EventuallyAsync(() => Volatile.Read(ref gateHeld) == 1, "the gate to be held by an upload");
+
+        File.Delete(_a.PathOf("top.txt"));
+        await TestDevice.EventuallyAsync(() => StatusOf(_a).QueueDepth >= 2, "the delete to be queued behind the held gate");
+        // The folder loses its identity marker, which is how the engine tells a mount folder from a stand-in; the files stay.
+        var marker = Path.Combine(_a.Root, ".drive-mount-id");
+        var markerBytes = File.ReadAllBytes(marker);
+        File.Delete(marker);
+        release.SetResult();
+
+        // The upload that held the gate finishes; the delete then has its turn, finds the root gone, and stays queued.
+        await TestDevice.EventuallyAsync(
+            () => Volatile.Read(ref _deletes) > 0 || (VersionOf("busy.txt") == 1 && StatusOf(_a).QueueDepth == 1),
+            "the held upload to finish and the delete to have been refused",
+            context: () => $"state {StatusOf(_a).State}, queue {StatusOf(_a).QueueDepth}, deletes {Volatile.Read(ref _deletes)}");
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.Equal(1, VersionOf("top.txt"));
+
+        // The delete is waited out, not dropped: it goes once the root is back and vouches for it.
+        File.WriteAllBytes(marker, markerBytes);
+        await TestDevice.EventuallyAsync(() => _server.Find(_mount.Id, "top.txt") is null, "the delete to go once the root is back");
+        Assert.Equal(1, VersionOf("keep.txt"));
+    }
 }
 
 public sealed class ConflictNameTests

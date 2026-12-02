@@ -260,14 +260,15 @@ internal sealed partial class MountEngine
                         await DownloadAsync(prefetched, transfer, ct).ConfigureAwait(false);
                         break;
                     case TransferKind.Delete:
-                        if (!await RootVouchesForDeletesAsync(ct).ConfigureAwait(false))
-                        {
-                            // The root went away after the pass that queued this: wait for it instead of deleting.
-                            throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.RootRecheckInterval.TotalMilliseconds);
-                        }
-
                         await MountWriteAsync(async () =>
                         {
+                            // Checked once the write gate is held, not before waiting for it: the wait can be long and
+                            // the root can go away meanwhile.
+                            if (!await RootVouchesForDeletesAsync(ct).ConfigureAwait(false))
+                            {
+                                throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.RootRecheckInterval.TotalMilliseconds);
+                            }
+
                             await Api.DeleteNodeAsync(transfer.NodeId, ct).ConfigureAwait(false);
                             return 0;
                         }, 0, ct).ConfigureAwait(false);
