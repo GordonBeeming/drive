@@ -244,7 +244,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             Routes.MountLeasesBatch(mountId),
             Body(request, DriveJsonContext.Default.BatchLeaseRequest),
             DriveJsonContext.Default.BatchLeaseResponse,
-            Calls.Once(_options.BatchTimeout),
+            BatchPolicy,
             true,
             cancellationToken);
 
@@ -274,7 +274,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             Routes.MountNodesBatch(mountId),
             Body(request, DriveJsonContext.Default.BatchCreateNodesRequest),
             DriveJsonContext.Default.BatchCreateNodesResponse,
-            Calls.Once(_options.BatchTimeout),
+            BatchPolicy,
             true,
             cancellationToken);
 
@@ -284,7 +284,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             Routes.MountIntentsBatch(mountId),
             Body(request, DriveJsonContext.Default.BatchDeclareIntentsRequest),
             DriveJsonContext.Default.BatchDeclareIntentsResponse,
-            Calls.Once(_options.BatchTimeout),
+            BatchPolicy,
             true,
             cancellationToken);
 
@@ -294,7 +294,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
 
         // Re-sending a chunk is a no-op, so a retry is safe when the pack can be read again from where it started.
         var policy = pack.CanSeek
-            ? new CallPolicy(_options.TransferTimeout, _options.MaxAttempts)
+            ? new CallPolicy(_options.TransferTimeout, _options.MaxAttempts, Cautious: true)
             : Calls.Once(_options.TransferTimeout);
         var start = pack.CanSeek ? pack.Position : 0;
 
@@ -322,7 +322,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             Routes.MountCommitBatch(mountId),
             Body(request, DriveJsonContext.Default.BatchCommitRequest),
             DriveJsonContext.Default.BatchCommitResponse,
-            Calls.Once(_options.BatchTimeout),
+            BatchPolicy,
             true,
             cancellationToken);
 
@@ -392,6 +392,8 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             throw;
         }
     }
+
+    private CallPolicy BatchPolicy => new(_options.BatchTimeout, _options.MaxAttempts, Cautious: true);
 
     private TimeSpan RequestTimeout => _options.RequestTimeout;
 
@@ -492,7 +494,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             if (response is null)
             {
                 var failure = transportFailure ?? new HttpRequestException("The request produced no response.");
-                if (attempt < policy.MaxAttempts)
+                if (attempt < policy.MaxAttempts && (!policy.Cautious || (!timedOut && NeverSent(failure))))
                 {
                     await BackOffAsync(method, path, attempt, null, failure.Message, cancellationToken).ConfigureAwait(false);
                     attempt++;
@@ -526,9 +528,11 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
                 }
 
                 var problem = await ReadProblemAsync(response, path, policy.Timeout, cancellationToken).ConfigureAwait(false);
-                if (IsTransient(response.StatusCode) && attempt < policy.MaxAttempts)
+                var retryAfter = RetryAfter(response, problem);
+                if (IsTransient(response.StatusCode) && attempt < policy.MaxAttempts
+                    && (!policy.Cautious || (response.StatusCode == HttpStatusCode.ServiceUnavailable && retryAfter is not null)))
                 {
-                    await BackOffAsync(method, path, attempt, RetryAfter(response, problem), $"HTTP {(int)response.StatusCode}", cancellationToken)
+                    await BackOffAsync(method, path, attempt, retryAfter, $"HTTP {(int)response.StatusCode}", cancellationToken)
                         .ConfigureAwait(false);
                     attempt++;
                     continue;
@@ -703,6 +707,22 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
         await Task.Delay(delay, _time, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// True only when the request cannot have reached the server: the name did not resolve, the TLS handshake
+    /// failed, or the connection was refused or unroutable. Anything after the connection is up may have been
+    /// processed, so it does not count.
+    /// </summary>
+    internal static bool NeverSent(Exception failure) => failure is HttpRequestException http
+        && (http.HttpRequestError is HttpRequestError.NameResolutionError or HttpRequestError.SecureConnectionError
+            || (http.HttpRequestError == HttpRequestError.ConnectionError
+                && http.InnerException is System.Net.Sockets.SocketException
+                {
+                    SocketErrorCode: System.Net.Sockets.SocketError.ConnectionRefused
+                        or System.Net.Sockets.SocketError.HostNotFound
+                        or System.Net.Sockets.SocketError.HostUnreachable
+                        or System.Net.Sockets.SocketError.NetworkUnreachable,
+                }));
+
     private static bool IsTransient(HttpStatusCode status) =>
         status is HttpStatusCode.TooManyRequests or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout;
 
@@ -790,5 +810,12 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
         public static CallPolicy Once(TimeSpan timeout) => new(timeout, 1);
     }
 
-    private readonly record struct CallPolicy(TimeSpan Timeout, int MaxAttempts);
+    /// <param name="Timeout">Limit for one attempt.</param>
+    /// <param name="MaxAttempts">Tries, counting the first.</param>
+    /// <param name="Cautious">
+    /// For calls that may still be running on the server when the client gives up (batches take the mount's write
+    /// lock and can be mid-transaction). Retrying them there would queue the same work behind itself, so only a
+    /// failure that provably never reached the server, or a 503 that says when to come back, is retried.
+    /// </param>
+    private readonly record struct CallPolicy(TimeSpan Timeout, int MaxAttempts, bool Cautious = false);
 }
