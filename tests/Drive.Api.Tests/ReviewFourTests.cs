@@ -273,4 +273,120 @@ public sealed class ReviewFourTests(ApiFactory factory) : IClassFixture<ApiFacto
         await reader.Client.ExpectAsync(
             HttpMethod.Post, Routes.NodeLeaseRenew(file.Id), 403, ErrorCodes.InsufficientRole, new RenewLeaseRequest(held.Generation));
     }
+
+    // ---- 10: progress belongs to the uploads the pack carries ----
+
+    private async Task<(NodeInfo Node, UploadSessionId Session, byte[] Content)> DeclareAsync(TestUser who, MountInfo mount, string name)
+    {
+        var node = await who.CreateNodeAsync(mount, mount.RootNodeId, name);
+        await who.LeaseAsync(node.Id);
+        var content = TestUser.RandomBytes(900);
+        var session = UploadSessionId.New();
+        var chunk = new ChunkRef(ContentHash.Compute(content), content.Length);
+        await who.Client.PostAsync<DeclareIntentResponse>(
+            Routes.NodeIntent(node.Id), new DeclareIntentRequest(session, 0, chunk.Hash, content.Length, [chunk]));
+        return (node, session, content);
+    }
+
+    private static async Task SendMountPackAsync(TestUser who, MountInfo mount, byte[] content)
+    {
+        var writer = new ChunkPackWriter();
+        Assert.True(writer.TryAdd(ContentHash.Compute(content), content));
+        var body = new ByteArrayContent(await writer.ToArrayAsync());
+        body.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(DriveMediaTypes.ChunkPack);
+        using var response = await who.Client.SendAsync(HttpMethod.Put, Routes.MountChunks(mount.Id), content: body);
+        await ApiClient.EnsureAsync(response, HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task A_pack_extends_only_the_uploads_it_carries_chunks_of_and_only_while_their_lease_is_theirs()
+    {
+        var (a, _, mount) = await StartAsync();
+        var carried = await DeclareAsync(a, mount, "carried.txt");
+        var abandoned = await DeclareAsync(a, mount, "abandoned.txt");
+        var unleased = await DeclareAsync(a, mount, "unleased.txt");
+        await factory.ExecuteAsync($"DELETE FROM Leases WHERE NodeId = '{unleased.Node.Id}'");
+        DateTimeOffset ExpiryOf(UploadSessionId id) => factory.WithDb(db => db.UploadSessions.Single(s => s.Id == id.Value).ExpiresAt);
+        var before = ExpiryOf(carried.Session);
+
+        factory.Clock.Advance(TimeSpan.FromHours(1));
+        await a.RenewAsync();
+        await SendMountPackAsync(a, mount, carried.Content);
+        await SendMountPackAsync(a, mount, unleased.Content);
+
+        Assert.True(ExpiryOf(carried.Session) > before, "the carried upload was not extended");
+        Assert.Equal(before, ExpiryOf(abandoned.Session));
+        Assert.Equal(before, ExpiryOf(unleased.Session));
+        var lease = factory.WithDb(db => db.Leases.Single(l => l.NodeId == carried.Node.Id.Value).ExpiresAt);
+        Assert.Equal(ExpiryOf(carried.Session), lease);
+    }
+
+    // ---- 13: a null batch item ----
+
+    [Fact]
+    public async Task A_null_item_is_refused_with_a_bad_request_in_every_batch_that_takes_items()
+    {
+        var (a, _, mount) = await StartAsync();
+        foreach (var route in new[] { Routes.MountIntentsBatch(mount.Id), Routes.MountNodesBatch(mount.Id) })
+        {
+            using var response = await a.Client.SendAsync(
+                HttpMethod.Post, route, content: new StringContent("{\"items\":[null]}", System.Text.Encoding.UTF8, DriveMediaTypes.Json));
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Equal(ErrorCodes.InvalidRequest, (await ApiClient.ReadAsync<ApiProblem>(response)).Code);
+        }
+    }
+
+    // ---- 11: blobs a failed pack left behind ----
+
+    [Fact]
+    public async Task The_sweep_removes_old_blobs_no_row_refers_to_and_leaves_referenced_and_young_ones()
+    {
+        var (a, _, mount) = await StartAsync();
+        var kept = await a.CreateNodeAsync(mount, mount.RootNodeId, "kept.txt");
+        var upload = await a.UploadAsync(kept, TestUser.RandomBytes(800));
+        var keptHash = upload.Chunks[0].Hash;
+
+        var store = new Drive.Api.Storage.BlobChunkStore(Drive.Api.Storage.BlobChunkStore.CreateContainer(
+            factory.BlobConnectionString, new Drive.Api.Infrastructure.StorageOptions { Container = factory.ContainerName }));
+        var orphan = TestUser.RandomBytes(300);
+        var orphanHash = ContentHash.Compute(orphan);
+        await store.PutAsync(mount.Id.Value, orphanHash, orphan, CancellationToken.None);
+
+        // Just written: could be a pack still on its way to inserting its rows.
+        var young = await factory.SweepAsync();
+        Assert.Equal(0, young.OrphanBlobsRemoved);
+        Assert.True(await factory.BlobExistsAsync(mount.Id, orphanHash));
+
+        await factory.AdvanceAsync(TimeSpan.FromHours(50), a);
+        var late = await factory.SweepAsync();
+
+        Assert.Equal(1, late.OrphanBlobsRemoved);
+        Assert.False(await factory.BlobExistsAsync(mount.Id, orphanHash));
+        Assert.True(await factory.BlobExistsAsync(mount.Id, keptHash));
+    }
+
+    [Fact]
+    public void Declare_replay_reads_the_manifest_only_of_sessions_that_could_match_an_item()
+    {
+        var mount = Guid.NewGuid();
+        var device = Guid.NewGuid();
+        var node = NodeId.New();
+        var chunk = new ChunkRef(ContentHash.Compute([1]), 1);
+        var item = new BatchIntentItem(UploadSessionId.New(), node, null, 0, chunk.Hash, 1, [chunk]);
+        var prepared = new[] { new Drive.Api.Endpoints.BatchEndpoints.PreparedIntent(item, [chunk], null, null, null, null) };
+
+        Drive.Api.Data.UploadSession Stored(Action<Drive.Api.Data.UploadSession>? change = null)
+        {
+            var session = new Drive.Api.Data.UploadSession { Id = item.UploadSessionId.Value, NodeId = node.Value, MountId = mount, DeviceId = device, ChunkCount = 1 };
+            change?.Invoke(session);
+            return session;
+        }
+
+        Assert.Single(Drive.Api.Endpoints.BatchEndpoints.ReplayCandidates([Stored()], prepared, mount, device));
+        Assert.Empty(Drive.Api.Endpoints.BatchEndpoints.ReplayCandidates([Stored(s => s.ChunkCount = 5_000)], prepared, mount, device));
+        Assert.Empty(Drive.Api.Endpoints.BatchEndpoints.ReplayCandidates([Stored(s => s.NodeId = Guid.NewGuid())], prepared, mount, device));
+        Assert.Empty(Drive.Api.Endpoints.BatchEndpoints.ReplayCandidates([Stored(s => s.DeviceId = Guid.NewGuid())], prepared, mount, device));
+        Assert.Empty(Drive.Api.Endpoints.BatchEndpoints.ReplayCandidates([Stored(s => s.MountId = Guid.NewGuid())], prepared, mount, device));
+        Assert.Empty(Drive.Api.Endpoints.BatchEndpoints.ReplayCandidates([Stored(s => s.Id = Guid.NewGuid())], prepared, mount, device));
+    }
 }

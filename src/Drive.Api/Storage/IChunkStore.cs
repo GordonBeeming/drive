@@ -16,7 +16,16 @@ public interface IChunkStore
     /// again while the sweep was deciding to remove it is kept. Returns whether a blob was deleted.
     /// </summary>
     Task<bool> DeleteIfOlderThanAsync(Guid mountId, ContentHash hash, DateTimeOffset unmodifiedSince, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Lists chunk blobs last written before <paramref name="cutoff"/>, whatever the database says about them. A pack
+    /// that failed after its blobs were stored leaves blobs with no row, which only a listing can find.
+    /// </summary>
+    IAsyncEnumerable<StoredChunkBlob> ListOlderThanAsync(DateTimeOffset cutoff, CancellationToken cancellationToken);
 }
+
+/// <summary>A chunk blob found by listing the store.</summary>
+public sealed record StoredChunkBlob(Guid MountId, ContentHash Hash);
 
 public sealed record ChunkDownload(Stream Content, long Length);
 

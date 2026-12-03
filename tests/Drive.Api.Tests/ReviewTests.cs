@@ -492,6 +492,8 @@ public sealed class ReviewTests(ApiFactory factory) : IClassFixture<ApiFactory>
 
         public Task<bool> DeleteIfOlderThanAsync(Guid mountId, ContentHash hash, DateTimeOffset unmodifiedSince, CancellationToken ct) =>
             throw new ChunkStoreUnavailableException(new HttpRequestException("storage is down"));
+
+        public IAsyncEnumerable<StoredChunkBlob> ListOlderThanAsync(DateTimeOffset cutoff, CancellationToken ct) => inner.ListOlderThanAsync(cutoff, ct);
     }
 
     [Fact]
