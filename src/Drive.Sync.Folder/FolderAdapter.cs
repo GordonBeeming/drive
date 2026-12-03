@@ -1026,6 +1026,10 @@ public sealed class FolderAdapter : IPlatformAdapter
             if (_fs.Stat(toPath) is not null)
             {
                 _index.MoveTree(fromPath, toPath);
+
+                // The user's rename moved the change time of the same file object; its length and time say whether it
+                // was also written.
+                RecordIdentity(toPath);
                 lock (_snapshotLock)
                 {
                     RenameInSnapshot(fromPath, toPath);

@@ -42,6 +42,9 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private readonly ConcurrentDictionary<NodeId, long> _hydratingVersion = new();
     private readonly ConcurrentDictionary<NodeId, SemaphoreSlim> _hydrationGates = new();
 
+    /// <summary>How many times each rename has found its name taken while another queued operation might free it.</summary>
+    private readonly ConcurrentDictionary<long, int> _renameWaits = new();
+
     /// <summary>How many lease grants this engine has received per file since it started.</summary>
     private readonly ConcurrentDictionary<NodeId, long> _grants = new();
     private readonly ConcurrentDictionary<ContentHash, Task> _sending = new();

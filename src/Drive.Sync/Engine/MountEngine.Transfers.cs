@@ -312,6 +312,7 @@ internal sealed partial class MountEngine
                 }
 
                 Store.Complete(transfer);
+                _renameWaits.TryRemove(transfer.Id, out _);
             }
             finally
             {
@@ -463,6 +464,7 @@ internal sealed partial class MountEngine
 
     private async Task RenameRemoteAsync(TransferRow transfer, CancellationToken ct)
     {
+        await StepAsync("rename:start", ct).ConfigureAwait(false);
         for (var attempt = 0; attempt < 3; attempt++)
         {
             var row = Store.GetNode(MountId, transfer.NodeId);
@@ -489,7 +491,15 @@ internal sealed partial class MountEngine
             {
                 if (TreeOpsPending(row, transfer.Id))
                 {
-                    // A delete or rename queued before this one may be about to free the name.
+                    // A delete or rename queued may be about to free the name. If this one waited before and still
+                    // finds it taken, the two may be waiting on each other (a swap of two names): this node steps to a
+                    // stand-in name on the server first, which frees its old name for the other, and then tries again.
+                    if (_renameWaits.AddOrUpdate(transfer.Id, 1, (_, waits) => waits + 1) > 1)
+                    {
+                        await StepAsideOnServerAsync(row, ct).ConfigureAwait(false);
+                        _renameWaits.TryRemove(transfer.Id, out _);
+                    }
+
                     throw new RescheduleException(_ctx.NowMs + 200);
                 }
 
@@ -505,6 +515,26 @@ internal sealed partial class MountEngine
                     },
                     ct).ConfigureAwait(false);
             }
+        }
+    }
+
+    /// <summary>Renames a node on the server to a name nothing else uses, keeping the row's own (desired) name.</summary>
+    private async Task StepAsideOnServerAsync(NodeRow row, CancellationToken ct)
+    {
+        if (row.ParentId is not { } parentId)
+        {
+            return;
+        }
+
+        var standIn = ConflictName(row.Name, "moving " + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            await MountWriteAsync(() => Api.UpdateNodeAsync(row.NodeId, new UpdateNodeRequest(standIn, parentId), ct), 0, ct).ConfigureAwait(false);
+        }
+        catch (DriveApiException ex) when (ex.Code is ErrorCodes.NameConflict or ErrorCodes.NotFound)
+        {
+            // Taken by chance, or the node is gone: the next attempt decides again.
+            _log.LogInformation(ex, "Could not move {Name} to a stand-in name.", row.Name);
         }
     }
 

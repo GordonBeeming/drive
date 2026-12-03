@@ -231,6 +231,14 @@ internal sealed partial class MountEngine
                 {
                     var row = Store.GetNode(MountId, updated)
                         ?? throw new FeedGapException($"Node {updated} was renamed before it was ever seen.");
+                    if (change.OriginDeviceId == _ctx.DeviceId
+                        && Store.ListTransfersForNode(MountId, updated).Any(t => t.Kind == TransferKind.Rename && t.State != TransferState.Failed))
+                    {
+                        // This device's own rename on its way (possibly through a stand-in name): the row already says
+                        // where the node is going, and moving the file to each name in between would only churn it.
+                        break;
+                    }
+
                     if (row.ParentId != parentId || row.Name != name)
                     {
                         await MoveRowAsync(row, parentId, name, ct).ConfigureAwait(false);
