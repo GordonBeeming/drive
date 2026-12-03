@@ -67,9 +67,14 @@ is `400 limit_exceeded`.
 - A lease is never trusted from local state: a write always asks the server first. A declare whose answer shows that
   the lease passed through another device since this device's last grant (the answer names the previous holder, or
   carries a generation other than the one this device still believed it held) gives up the edit as a conflict copy.
+- A hot file's lease is renewed before it lapses, and only as the grant this device holds (`POST .../leases/renew` with
+  the recorded generation): a renewal never takes the lease from another device. A refusal is settled against the
+  local copy: a clean copy goes back to a placeholder, an edit becomes a conflict copy. Only a file whose lease this
+  device never recorded asks the ordinary grant route, and a grant that turns out to have taken the lease from another
+  device is judged the same way before it is owned.
 - Opening a file that is already hot reads the local copy without asking the server while the lease is believed
-  good (its recorded expiry is beyond the renewal window); the feed says when it is not. Otherwise the open asks, and a
-  refusal or an unreachable server still leaves the local copy usable. Opens and their lease requests have their own
+  good (its recorded expiry is beyond the renewal window); the feed says when it is not. Otherwise the open renews the
+  lease as above, and a refusal or an unreachable server still leaves the local copy usable for this open. Opens and their lease requests have their own
   download slots and go ahead of queued batches at the write gate, so a bulk download never makes an open wait.
 - Bytes on disk that match the server's version (a folder attached with copies already in it, a file written back to
   what the server has) are adopted as the clean copy without a download, but their lease is marked unknown and asked
@@ -78,6 +83,9 @@ is `400 limit_exceeded`.
   generation, the download installs nothing, even if the file was still a placeholder when the notice arrived.
 - Evicting a file releases only the lease it held: a pull or download of the same file granted since the eviction
   began keeps its lease.
+- What the feed says about a file while its upload is in flight (the lease taken at the upload's generation, a newer
+  version committed elsewhere) is stored apart from the file's state and applied once the upload's answer is recorded,
+  so a late answer cannot leave a writable copy behind.
 
 ## Delta sync
 
@@ -114,8 +122,11 @@ everything is held, however little. A path under a folder that cannot be read ri
 is unknown, not missing, and is never deleted. The deletions are held when they cover at least `BulkDeleteMinimum`
 nodes (100) and half of the mount, or at least three nodes and nearly all (90%) of it: status shows the mount as
 `paused` with the count and a token naming the held set, nothing reaches the server, and
-`drive confirm-deletes <mount> <token>` applies exactly that set. A token for a set that has since changed is refused,
-and confirmations queue, so two callers both get an answer. The dispatcher checks the root once more just before each
+`drive confirm-deletes <mount> <token>` applies exactly that set: every node it showed and no other (a folder that
+gained a file since stays held, and nothing else missing is deleted by the confirmation). A token for a set that has
+since changed is refused, and confirmations queue, so two callers both get an answer. Every server delete carries
+what this device saw (a file's version, or the count and digest of the nodes beneath a folder); the server refuses a
+delete of anything else, nothing is deleted, and the engine lists the tree again so the user sees what is there. The dispatcher checks the root once more just before each
 delete is sent. A held deletion clears by itself if the files come back. An ordinary
 `rm -rf some-folder` stays under the limit and syncs. Only deletions inferred from the local disk are held; a
 deletion that arrives from the server is always applied.
@@ -131,7 +142,12 @@ to become before the file changes (a new placeholder's stamp, a hydrated file's 
 placeholder mark) and then brings the change in with one atomic rename from a staging name beside it; the swap first
 moves whatever is at the path aside (journalled, so a crash puts it back), checks that it is exactly the clean copy or
 placeholder it expected, and only then renames the new file in; a save that replaced the file at any moment goes back
-where it was and the operation fails with `ConcurrentEditException`. After an upload the engine marks a file clean
+where it was and the operation fails with `ConcurrentEditException`. "Exactly the clean copy" means the same file
+object (inode) with the same length and time, and bytes that hash to what was recorded; length and time alone are
+never taken as proof, since a save can put both back. A file reads as clean only while it is the recorded file object
+with its recorded change time. Every name a file of the user's is moved to for a moment, including the middle step of
+a case-only rename, is journalled first; recovery runs once, before the adapter starts, and a moved-aside file that is
+not in the journal is kept under a visible name, never deleted. After an upload the engine marks a file clean
 through `MarkCleanAsync(path, committedHash, observedGeneration)`, which records nothing if the file is no longer the
 content (`LocalState.Generation`) that was hashed, so a save landing as an upload completes is uploaded in its turn. A placeholder's marks
 never move on their own: when a file is found under a new name by its stamp or its clean size and time, the adapter
@@ -168,8 +184,12 @@ it while it is older than the last change, so on macOS folder mounts nothing is 
 ## Failed changes
 
 A change that fails for good (refused for the device's role, a request the server will never accept) stays on the
-failed list with its reason. Another look at the unchanged file does not try it again; editing the file, deleting it,
-`drive retry`, or the device becoming a writer again does.
+failed list with its reason. Another look at the same content (the adapter's content generation it failed with) does
+not try it again; changing the file, deleting it, `drive retry`, or the device becoming a writer again does.
+
+Renames reach the server in the order they were made. A rename whose name is still taken after waiting once for a
+queued rename or delete that should free it moves its node to a stand-in name on the server first, which breaks a
+cycle such as a swap of two names through a third.
 
 ## Known behaviours
 
