@@ -359,8 +359,9 @@ public sealed class ReviewTests(ApiFactory factory) : IClassFixture<ApiFactory>
 
         var report = await pruner;
         var prunedThrough = factory.WithDb(db => db.Mounts.Single(m => m.Id == mount.Id.Value).PrunedThroughSeq);
-        Assert.True(report.ChangesPruned >= 10, $"only {report.ChangesPruned} change(s) were pruned, so the test did not exercise pruning");
-        Assert.Equal(report.ChangesPruned, prunedThrough);
+
+        // The sweep is system-wide and this fixture's database is shared, so only this mount's own watermark is read.
+        Assert.True(report.ChangesPruned >= 10 && prunedThrough >= 10, $"pruned through {prunedThrough}, so the test did not exercise pruning");
         Assert.True(pages >= 1);
 
         // Settled: a cursor inside the pruned prefix is refused, the first kept change is reachable.
