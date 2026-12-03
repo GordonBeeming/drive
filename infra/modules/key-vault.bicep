@@ -20,6 +20,10 @@ param jwtSigningKeyCurrent string = ''
 @secure()
 param jwtSigningKeyPrevious string = ''
 @secure()
+param refreshDerivationKeyCurrent string = ''
+@secure()
+param refreshDerivationKeyPrevious string = ''
+@secure()
 param bootstrapAdminEmail string = ''
 @secure()
 param bootstrapAdminPassword string = ''
@@ -64,6 +68,18 @@ resource jwtPrevious 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!empty
   properties: { value: jwtSigningKeyPrevious }
 }
 
+resource refreshCurrent 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!empty(refreshDerivationKeyCurrent)) {
+  parent: vault
+  name: 'refresh-derivation-key-current'
+  properties: { value: refreshDerivationKeyCurrent }
+}
+
+resource refreshPrevious 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!empty(refreshDerivationKeyPrevious)) {
+  parent: vault
+  name: 'refresh-derivation-key-previous'
+  properties: { value: refreshDerivationKeyPrevious }
+}
+
 resource adminEmail 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!empty(bootstrapAdminEmail)) {
   parent: vault
   name: 'bootstrap-admin-email'
@@ -85,6 +101,8 @@ var secretWrites = [
   { name: 'cloudflare-tunnel-token', written: !empty(cloudflareTunnelToken) }
   { name: 'jwt-signing-key-current', written: !empty(jwtSigningKeyCurrent) }
   { name: 'jwt-signing-key-previous', written: !empty(jwtSigningKeyPrevious) }
+  { name: 'refresh-derivation-key-current', written: !empty(refreshDerivationKeyCurrent) }
+  { name: 'refresh-derivation-key-previous', written: !empty(refreshDerivationKeyPrevious) }
   { name: 'bootstrap-admin-email', written: !empty(bootstrapAdminEmail) }
   { name: 'bootstrap-admin-password', written: !empty(bootstrapAdminPassword) }
 ]
@@ -96,7 +114,7 @@ module secretGrants 'secret-grants.bicep' = [for (secret, i) in secretWrites: if
     secretName: secret.name
     principalIds: map(filter(secretReaders, r => contains(r.secretNames, secret.name)), r => r.principalId)
   }
-  dependsOn: [tunnelToken, jwtCurrent, jwtPrevious, adminEmail, adminPassword]
+  dependsOn: [tunnelToken, jwtCurrent, jwtPrevious, refreshCurrent, refreshPrevious, adminEmail, adminPassword]
 }]
 
 module endpoint 'private-endpoint.bicep' = {

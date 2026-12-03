@@ -138,6 +138,8 @@ jobs:
           CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
           JWT_SIGNING_KEY_CURRENT: ${{ secrets.JWT_SIGNING_KEY_CURRENT }}
           JWT_SIGNING_KEY_PREVIOUS: ${{ secrets.JWT_SIGNING_KEY_PREVIOUS }}
+          REFRESH_DERIVATION_KEY_CURRENT: ${{ secrets.REFRESH_DERIVATION_KEY_CURRENT }}
+          REFRESH_DERIVATION_KEY_PREVIOUS: ${{ secrets.REFRESH_DERIVATION_KEY_PREVIOUS }}
           BOOTSTRAP_ADMIN_EMAIL: ${{ secrets.BOOTSTRAP_ADMIN_EMAIL }}
           BOOTSTRAP_ADMIN_PASSWORD: ${{ secrets.BOOTSTRAP_ADMIN_PASSWORD }}
         run: |
@@ -147,6 +149,8 @@ jobs:
             --arg tunnel "${CLOUDFLARE_TUNNEL_TOKEN}" \
             --arg current "${JWT_SIGNING_KEY_CURRENT}" \
             --arg previous "${JWT_SIGNING_KEY_PREVIOUS}" \
+            --arg refresh_current "${REFRESH_DERIVATION_KEY_CURRENT}" \
+            --arg refresh_previous "${REFRESH_DERIVATION_KEY_PREVIOUS}" \
             --arg email "${BOOTSTRAP_ADMIN_EMAIL}" \
             --arg password "${BOOTSTRAP_ADMIN_PASSWORD}" \
             '{"$schema":"https://schema.management.azure.com/schemas/2015-01-01/deploymentParameters.json#",
@@ -155,6 +159,8 @@ jobs:
                 cloudflareTunnelToken:{value:$tunnel},
                 jwtSigningKeyCurrent:{value:$current},
                 jwtSigningKeyPrevious:{value:$previous},
+                refreshDerivationKeyCurrent:{value:$refresh_current},
+                refreshDerivationKeyPrevious:{value:$refresh_previous},
                 bootstrapAdminEmail:{value:$email},
                 bootstrapAdminPassword:{value:$password}}
                 | with_entries(select(.value.value != "")))}' > "${RUNNER_TEMP}/secret-params.json"

@@ -74,11 +74,11 @@ Copy `infra/main.bicepparam` to `infra/main.<env>.bicepparam` and replace each `
 | `alertEmail` | Optional. Without it the alerts exist but notify nobody. |
 | `additionalTrustedProxyCidrs` | Optional, empty by default. Ranges the API trusts as the sender of a request besides the apps subnet. Change it only after step 10b. |
 
-The five secrets are read from environment variables, so they never sit in a file. A variable that is unset or empty means "leave the stored secret alone".
+The seven secrets are read from environment variables, so they never sit in a file. A variable that is unset or empty means "leave the stored secret alone".
 
 | Deployment | Variables to set |
 | --- | --- |
-| First deployment of an environment | All five |
+| First deployment of an environment | All seven |
 | Routine deployment (new image tags, SKU change) | None |
 | Rotation | Only the one being rotated; see "Rotating secrets" |
 
@@ -88,15 +88,17 @@ For the first deployment:
 export DRIVE_CLOUDFLARE_TUNNEL_TOKEN='<token from step 3>'
 export DRIVE_JWT_SIGNING_KEY_CURRENT="$(openssl rand -base64 48)"
 export DRIVE_JWT_SIGNING_KEY_PREVIOUS="$DRIVE_JWT_SIGNING_KEY_CURRENT"   # same value on the first deployment
+export DRIVE_REFRESH_DERIVATION_KEY_CURRENT="$(openssl rand -base64 48)"
+export DRIVE_REFRESH_DERIVATION_KEY_PREVIOUS="$DRIVE_REFRESH_DERIVATION_KEY_CURRENT"   # same value on the first deployment
 export DRIVE_BOOTSTRAP_ADMIN_EMAIL='<your email>'
 export DRIVE_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -base64 24)"
 ```
 
 Write down the bootstrap password; it is what you sign in with after the first migration. Check each variable with `printenv` before deploying. Key Vault has no public endpoint, so a deployment is the only way to write these values.
 
-A first deployment with any of the five missing creates no secret for it, and whatever uses that secret can not start. How to tell:
+A first deployment with any of the seven missing creates no secret for it, and whatever uses that secret can not start. How to tell:
 
-- API: the `api` app shows a failed revision, and the system logs say the secret reference could not be resolved (`jwt-signing-key-current` or `jwt-signing-key-previous`).
+- API: the `api` app shows a failed revision, and the system logs say the secret reference could not be resolved (`jwt-signing-key-current`, `jwt-signing-key-previous`, `refresh-derivation-key-current` or `refresh-derivation-key-previous`).
 - Tunnel: the `cloudflared` app fails the same way (`cloudflare-tunnel-token`), and the tunnel stays Down in the Cloudflare dashboard.
 - Jobs: the `migrate` and `sweep` jobs fail to start (`bootstrap-admin-email` or `bootstrap-admin-password`).
 - The vault's contents can not be listed from outside the VNet. A what-if against the environment shows any secret that was never written as a create.
@@ -244,7 +246,7 @@ Repeat steps 2 to 10 with the next `environmentName`, its own app registration, 
 
 ## Rotating secrets
 
-A secret in Key Vault can not be edited from a laptop, because the vault has no public endpoint. Rotation is a redeployment that sets only the variable being rotated, which writes a new secret version through the Azure management plane and leaves the other four alone. Unset the rest first, or use a fresh shell.
+A secret in Key Vault can not be edited from a laptop, because the vault has no public endpoint. Rotation is a redeployment that sets only the variable being rotated, which writes a new secret version through the Azure management plane and leaves the others alone. Unset the rest first, or use a fresh shell.
 
 **JWT signing key.** The API signs with the current key and still accepts tokens signed with the previous one.
 
@@ -259,6 +261,18 @@ A secret in Key Vault can not be edited from a laptop, because the vault has no 
 
 2. Run the deployment from step 5 and restart the API revision as in step 7. Container Apps reads Key Vault references when a revision starts.
 3. After one access token lifetime (15 minutes) plus a margin, deploy again with only `DRIVE_JWT_SIGNING_KEY_PREVIOUS` set to the new current key, so the old key stops being accepted. Restart the API revision again.
+
+**Refresh derivation key.** The API derives refresh tokens from this key, so an attacker with the JWT signing key and row ids cannot compute them. The previous key matters only while a reuse grace window (60 seconds by default) may still be open.
+
+1. Current moves to previous and a new key becomes current, both in the same deployment and nothing else:
+
+   ```sh
+   export DRIVE_REFRESH_DERIVATION_KEY_PREVIOUS="<the key that is current now>"
+   export DRIVE_REFRESH_DERIVATION_KEY_CURRENT="$(openssl rand -base64 48)"
+   ```
+
+2. Run the deployment from step 5 and restart the API revision as in step 7.
+3. After a few minutes, deploy again with only `DRIVE_REFRESH_DERIVATION_KEY_PREVIOUS` set to the new current key, and restart the API revision.
 
 **Tunnel token.**
 
@@ -307,5 +321,6 @@ Trusting the apps subnet lets any workload in this environment set the header, b
 
 ## Upgrading an environment deployed earlier
 
+- The API now references two more Key Vault secrets, `refresh-derivation-key-current` and `refresh-derivation-key-previous`. An environment deployed before this must run one deployment with `set_secrets` and both new variables set (previous equal to current) before, or together with, the API revision that references them; a routine deployment without them gives a revision that can not resolve its secrets.
 - Key Vault reads used to be granted on the vault. A deployment never deletes role assignments, so an environment deployed from an older template still has vault-wide `Key Vault Secrets User` assignments for the API, ops and cloudflared identities. List them with `az role assignment list --scope <vault resource id> --role "Key Vault Secrets User" --query "[?scope=='<vault resource id>']"` and delete the ones whose scope is the vault itself; the per-secret assignments are the ones whose scope ends in `/secrets/<name>`.
 - A per-secret grant exists because the deployment that wrote the secret created it. Never delete and recreate a secret outside a deployment: the new secret has no grant, and the identity fails at the next revision start. Recreate it with a deployment that sets that secret.
