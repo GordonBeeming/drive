@@ -46,7 +46,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     // Files the system holds content for, with the size and modification time last seen. The file system events
     // that would announce an edit arrive seconds late and sometimes not at all, so these are polled.
     /// <summary>Test seams: let another writer in at the point named, where a stale decision used to be made.</summary>
-    internal Action? AfterPendingRead { get; set; }
+    internal Action<string>? AfterPendingRead { get; set; }
 
     internal Action? BeforeDeleteRemoval { get; set; }
 

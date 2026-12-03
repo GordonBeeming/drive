@@ -516,7 +516,7 @@ public sealed partial class FileProviderAdapter
         var diskHash = await ContentHash.OfFileAsync(full, ct).ConfigureAwait(false);
 
         // Tests use this to let a save land between what the poll read and what it changes.
-        AfterPendingRead?.Invoke();
+        AfterPendingRead?.Invoke(diskHash);
         if (string.Equals(diskHash, row.CurrentHash, StringComparison.Ordinal))
         {
             UpdateIfObserved(row, r => r with { HashedSize = info.Size, HashedTicks = info.ModifiedTicks });

@@ -43,18 +43,19 @@ public sealed class StagedRaceTests(MountFixture mount) : IClassFixture<MountFix
             // The folder copy is older than the first delivery, so the delivery stands until a newer save shows up.
             File.SetLastWriteTimeUtc(mount.System.FullPath(name), DateTime.UtcNow.AddSeconds(-300));
             await mount.Extension.ModifyContentsAsync(item.Id, TestDevice.Random(2050, 64), item.ContentVersion, Now() - 60);
-            await File.WriteAllBytesAsync(mount.System.FullPath(name), inFolder);
-
-            // The newest delivery arrives after the poll has read the row and hashed the folder copy.
-            mount.Adapter.AfterPendingRead = () =>
+            // The newest delivery arrives after a look at the folder has read the row and hashed the folder copy. The mount's
+            // own poll may be the one that looks, so the delivery waits for a look that has read this copy.
+            var copyHash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(inFolder));
+            mount.Adapter.AfterPendingRead = hash =>
             {
-                if (Interlocked.Exchange(ref landed, 1) == 0)
+                if (hash == copyHash && Interlocked.Exchange(ref landed, 1) == 0)
                 {
                     mount.Extension.ModifyContentsAsync(item.Id, delivered, null, Now()).GetAwaiter().GetResult();
                 }
             };
+            await File.WriteAllBytesAsync(mount.System.FullPath(name), inFolder);
             await mount.Adapter.OnWatchedPathAsync(name, CancellationToken.None);
-            Assert.Equal(1, landed);
+            await Wait.UntilAsync(() => Volatile.Read(ref landed) == 1, "a look at the folder that the delivery interleaved with");
             gate.TrySetResult();
 
             await Wait.UntilAsync(
