@@ -93,5 +93,20 @@ internal static class Schema
         """
         ALTER TABLE nodes ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0;
         """,
+
+        // 5: what the feed said while an upload of the file was in flight, kept apart from the row's own state so the
+        // upload's completion cannot overwrite it: the highest lease generation this device was told it lost, and a
+        // newer version another device committed. And the content generation a transfer failed with, so another
+        // look at the same content does not queue it again.
+        """
+        ALTER TABLE nodes ADD COLUMN lease_lost_generation INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE nodes ADD COLUMN remote_newer TEXT NULL;
+        ALTER TABLE transfers ADD COLUMN failed_generation TEXT NULL;
+        """,
+
+        // 6: what a queued delete saw (its version, or the nodes beneath a folder), so the server deletes that and no more.
+        """
+        ALTER TABLE transfers ADD COLUMN evidence TEXT NULL;
+        """,
     ];
 }

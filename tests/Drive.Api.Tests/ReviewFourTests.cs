@@ -96,7 +96,7 @@ public sealed class ReviewFourTests(ApiFactory factory) : IClassFixture<ApiFacto
         Assert.True(await Exists(a, added));
 
         // Emptied, it goes.
-        await b.Client.NoContentAsync(HttpMethod.Delete, Routes.Node(added.Id));
+        await b.Client.DeleteNodeAsync(added.Id);
         using var done = await Delete(a, folder, new DeleteNodeRequest(false));
         Assert.Equal(HttpStatusCode.NoContent, done.StatusCode);
         Assert.False(await Exists(a, folder));
@@ -141,7 +141,7 @@ public sealed class ReviewFourTests(ApiFactory factory) : IClassFixture<ApiFacto
         Assert.True(await Exists(a, folder) && await Exists(a, late) && await Exists(a, kept));
 
         // A new version of a file the caller saw: same ids, same count, different digest.
-        await b.Client.NoContentAsync(HttpMethod.Delete, Routes.Node(late.Id));
+        await b.Client.DeleteNodeAsync(late.Id);
         await b.UploadAsync(kept, TestUser.RandomBytes(400));
         var head = await HeadAsync(a, mount);
         await a.Client.ExpectAsync(
@@ -428,5 +428,20 @@ public sealed class ReviewFourTests(ApiFactory factory) : IClassFixture<ApiFacto
         await client.ExpectAsync(HttpMethod.Post, Routes.Refresh, 401, ErrorCodes.Unauthorized, new RefreshRequest(first));
 
         Assert.Equal(live, factory.WithDb(db => db.RefreshTokens.Count(t => t.UserId == user.UserId.Value && t.RevokedAt == null)));
+    }
+
+    [Fact]
+    public async Task The_old_unchecked_delete_route_is_gone_and_the_checked_route_is_the_only_way_to_delete()
+    {
+        var (a, _, mount) = await StartAsync();
+        var file = await a.CreateNodeAsync(mount, mount.RootNodeId, "f.txt");
+
+        using var old = await a.Client.SendAsync(HttpMethod.Delete, Routes.Node(file.Id));
+
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, old.StatusCode);
+        Assert.True(await Exists(a, file));
+        using var checkedDelete = await Delete(a, file, new DeleteNodeRequest(false, ExpectedVersion: 0));
+        Assert.Equal(HttpStatusCode.NoContent, checkedDelete.StatusCode);
+        Assert.False(await Exists(a, file));
     }
 }

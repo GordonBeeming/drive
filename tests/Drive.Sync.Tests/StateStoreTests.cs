@@ -154,29 +154,16 @@ public sealed class StateStoreTests : IDisposable
                     NodeState.Placeholder, true, 0, 0, null));
             }
         });
-        // Timed against the old way of asking (read the folder's rows, scan them) on the same machine, so a slow or busy
-        // one slows both: the lookup by key must be far cheaper per call, which is what stops listing a folder from
-        // costing the square of its size.
-        var indexed = System.Diagnostics.Stopwatch.StartNew();
         for (var i = 0; i < 200; i++)
         {
             Assert.Null(store.FindByNameKey(mount, parent, $"FILE-{i:000000}.TXT", $"file-{i:000000}.txt", NodeId.New()));
         }
 
-        indexed.Stop();
-
-        var scanned = System.Diagnostics.Stopwatch.StartNew();
-        for (var i = 0; i < 10; i++)
-        {
-            var key = $"FILE-{i:000000}.TXT";
-            Assert.Null(store.ListChildren(mount, parent).FirstOrDefault(c => c.Name.ToUpperInvariant() == key && c.Name != $"file-{i:000000}.txt"));
-        }
-
-        scanned.Stop();
-
-        var perIndexed = indexed.Elapsed.TotalMilliseconds / 200;
-        var perScan = scanned.Elapsed.TotalMilliseconds / 10;
-        Assert.True(perScan > perIndexed * 20, $"a lookup took {perIndexed:0.00} ms and reading the folder took {perScan:0.00} ms");
+        // The plan is a search of the name-key index, never a scan of the folder's rows: one lookup per call, which
+        // is what stops listing a folder from costing the square of its size.
+        var plan = store.ExplainFindByNameKey();
+        Assert.Contains("SEARCH nodes USING INDEX ix_nodes_name_key", plan, StringComparison.Ordinal);
+        Assert.DoesNotContain("SCAN", plan, StringComparison.Ordinal);
     }
 
     [Fact]

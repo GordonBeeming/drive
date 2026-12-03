@@ -356,8 +356,8 @@ internal sealed partial class MountEngine
                     }
 
                     if (Store.ListTransfersForNode(MountId, node.NodeId)
-                        .FirstOrDefault(t => t.Kind == TransferKind.Upload && t.State == TransferState.Failed) is { } failed
-                        && local.ModifiedAt.ToUnixTimeMilliseconds() <= failed.NotBeforeMs)
+                        .FirstOrDefault(t => t.Kind == TransferKind.Upload && t.State == TransferState.Failed) is { FailedGeneration: { } failedWith }
+                        && string.Equals(failedWith, local.Generation, StringComparison.Ordinal))
                     {
                         // Failed for good with this very content: another look at an unchanged file (an echoed or late
                         // event, a scan) would take it off the failed list and fail it again a moment later, over and

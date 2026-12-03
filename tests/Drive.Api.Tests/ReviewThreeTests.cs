@@ -352,8 +352,15 @@ public sealed class ReviewThreeTests(ApiFactory factory) : IClassFixture<ApiFact
 
         Assert.NotNull(directory);
         var bicep = File.ReadAllText(Path.Combine(directory.FullName, "infra", "modules", "api-app.bicep"));
-        var set = Regex.Matches(bicep, @"(?:setting|name):\s*'([A-Za-z_]+)'").Select(m => m.Groups[1].Value).ToHashSet();
-        foreach (var (_, environment) in StartupChecks.Required.Concat(StartupChecks.Recommended.Take(1)))
+        // The trusted proxy settings are written once per range with the index interpolated by Bicep; that text stands for any index.
+        var set = Regex.Matches(bicep, @"(?:setting|name):\s*'([A-Za-z_]+(?:__\$\{\w+\})?)'")
+            .Select(m => Regex.Replace(m.Groups[1].Value, @"__\$\{\w+\}$", "__0"))
+            .ToHashSet();
+        foreach (var environment in StartupChecks.Required.Select(r => r.Environment)
+            .Concat(StartupChecks.Recommended.Take(1).Select(r => r.Environment))
+            .Append("Drive__Auth__RefreshDerivationKey")
+            .Append("Drive__Auth__PreviousRefreshDerivationKey")
+            .Append("Drive__RateLimit__TrustedProxies__0"))
         {
             Assert.True(set.Contains(environment), $"infra/modules/api-app.bicep does not set {environment}");
         }

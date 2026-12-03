@@ -91,8 +91,9 @@ internal static class MountCommands
     {
         var mount = MountArgument();
         var force = new Option<bool>("--force") { Description = "Detach even when files have edits that were not uploaded yet." };
-        var detach = new Command("detach", "Stop syncing a mount here. Files in an ordinary folder stay where they are; a File Provider mount's folder and link go away.") { mount, force };
-        detach.SetHandler(context, (parse, ct) => DetachAsync(context, parse.GetRequiredValue(mount), parse.GetValue(force), ct));
+        var json = CommandHelpers.JsonOption();
+        var detach = new Command("detach", "Stop syncing a mount here. Files in an ordinary folder stay where they are; a File Provider mount's folder and link go away.") { mount, force, json };
+        detach.SetHandler(context, (parse, ct) => DetachAsync(context, parse.GetRequiredValue(mount), parse.GetValue(force), parse.GetValue(json), ct));
         return detach;
     }
 
@@ -143,11 +144,22 @@ internal static class MountCommands
         return ExitCodes.Success;
     }
 
-    internal static async Task<int> DetachAsync(CliContext context, string mountRef, bool force, CancellationToken cancellationToken)
+    internal static async Task<int> DetachAsync(CliContext context, string mountRef, bool force, bool json, CancellationToken cancellationToken)
     {
         await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
-        await daemon.DetachAsync(mountRef, force, cancellationToken).ConfigureAwait(false);
+        var result = await daemon.DetachAsync(mountRef, force, cancellationToken).ConfigureAwait(false);
+        if (json)
+        {
+            CommandHelpers.WriteJson(context, new DetachReport(mountRef, result.PreservedPath), CliJsonContext.Default.DetachReport);
+            return ExitCodes.Success;
+        }
+
         context.Console.Out.WriteLine($"Detached '{mountRef}'.");
+        if (result.PreservedPath is { } kept)
+        {
+            context.Console.Out.WriteLine($"Changes that were not uploaded were kept in {kept}.");
+        }
+
         return ExitCodes.Success;
     }
 
@@ -256,3 +268,8 @@ internal static class MountCommands
         _ => role.ToString(),
     };
 }
+
+/// <summary>What <c>drive mount detach --json</c> writes.</summary>
+/// <param name="Mount">The mount as the user named it.</param>
+/// <param name="PreservedPath">Where changes that were not uploaded were kept, or null when nothing was.</param>
+internal sealed record DetachReport(string Mount, string? PreservedPath);

@@ -373,7 +373,7 @@ public sealed class SyncDaemon : IAsyncDisposable
     /// a domain or link removes those. Refused, naming the files, while files have edits that were never uploaded,
     /// unless <paramref name="force"/> is set.
     /// </summary>
-    public async Task DetachAsync(string mount, CancellationToken cancellationToken, bool force = false)
+    public async Task<DetachResult> DetachAsync(string mount, CancellationToken cancellationToken, bool force = false)
     {
         MountEngine engine;
         await _mountsGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -406,9 +406,10 @@ public sealed class SyncDaemon : IAsyncDisposable
         }
 
         await engine.StopAsync().ConfigureAwait(false);
+        var result = DetachResult.None;
         if (engine.Adapter is IDetachableAdapter detachable)
         {
-            await detachable.DetachAsync(cancellationToken).ConfigureAwait(false);
+            result = await detachable.DetachAsync(cancellationToken).ConfigureAwait(false);
         }
 
         // The attachment goes before the adapter's own state does. A kill in between leaves state nobody owns, which the
@@ -416,6 +417,7 @@ public sealed class SyncDaemon : IAsyncDisposable
         // user deleted everything".
         Context.Store.DeleteAttachment(engine.MountId);
         await engine.DisposeAsync().ConfigureAwait(false);
+        return result;
     }
 
     /// <summary>Drops a mount's local state and rebuilds it from the server, adopting files that already match.</summary>
@@ -639,8 +641,7 @@ public sealed class SyncDaemon : IAsyncDisposable
                             .ConfigureAwait(false));
 
                 case ControlOps.Detach:
-                    await DetachAsync(Required(request.Mount, "mount"), ct, request.Force).ConfigureAwait(false);
-                    return new ControlResponse(true);
+                    return new ControlResponse(true, Detach: await DetachAsync(Required(request.Mount, "mount"), ct, request.Force).ConfigureAwait(false));
 
                 case ControlOps.ListRules:
                     return new ControlResponse(true, Rules: GetRules(Required(request.Mount, "mount")));

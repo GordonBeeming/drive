@@ -204,7 +204,7 @@ public sealed class ReviewTwoTests(ApiFactory factory) : IClassFixture<ApiFactor
         // Different folders do not clash, and a deleted name is free again.
         await user.CreateNodeAsync(mount, folder.Id, "readme.md");
         var doomed = await user.CreateNodeAsync(mount, mount.RootNodeId, "Gone.txt");
-        await user.Client.NoContentAsync(HttpMethod.Delete, Routes.Node(doomed.Id));
+        await user.Client.DeleteNodeAsync(doomed.Id);
         await user.CreateNodeAsync(mount, mount.RootNodeId, "GONE.txt");
     }
 

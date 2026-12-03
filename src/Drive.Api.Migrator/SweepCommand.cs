@@ -97,7 +97,7 @@ public sealed class SweepCommand(
         }
 
         logger.LogInformation(
-            "Sweep done: {SessionsExpired} sessions expired, {LeasesRemoved} leases removed, {ChangesPruned} changes pruned, "
+            OpsConsole.SweepDoneMarker + ": {SessionsExpired} sessions expired, {LeasesRemoved} leases removed, {ChangesPruned} changes pruned, "
             + "{VersionsPruned} versions pruned, {NodesPurged} nodes purged, {SessionsRemoved} sessions removed, "
             + "{ChunksRemoved} chunk rows, {BlobsRemoved} blobs and {OrphanBlobsRemoved} orphan blobs removed",
             report.SessionsExpired,

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using Drive.Contracts;
 using Drive.Contracts.Errors;
 using Drive.Contracts.Nodes;
@@ -32,8 +33,11 @@ internal sealed partial class MountEngine
     /// <summary>A whole-tree look: a scheduled recheck (no token) or a confirmation of the held set named by its token.</summary>
     private sealed record ScanRequest(string? HeldToken, TaskCompletionSource<int>? Done);
 
-    /// <summary>The deletions being held: how many nodes, the top nodes the user would confirm, and the token naming them.</summary>
-    private sealed record HeldSet(long Total, HashSet<NodeId> Top, string Token);
+    /// <summary>
+    /// The deletions being held: how many nodes, the top nodes the user would confirm, every node of the set as it was
+    /// shown, and the token naming exactly those.
+    /// </summary>
+    private sealed record HeldSet(long Total, HashSet<NodeId> Top, string Token, HashSet<NodeId> Members);
 
     // At least this many nodes and at least this share of the mount is held even below BulkDeleteMinimum: losing all or
     // nearly all of a small mount is the case the hold exists for. Below it (one or two files in a tiny mount) a
@@ -121,7 +125,7 @@ internal sealed partial class MountEngine
                             : $"The held deletions have changed since that confirmation was shown; `drive status` shows the current set ({hold.Total}, confirm with {hold.Token}).");
                 }
 
-                confirmed = hold.Top;
+                confirmed = hold.Members;
             }
 
             // A whole-tree look finds everything that is missing, so it supersedes the deletions still settling.
@@ -239,8 +243,32 @@ internal sealed partial class MountEngine
             return 0;
         }
 
-        // A confirmed set is applied as it was shown; anything missing beyond it is judged on its own.
-        var confirmed = pass.Confirmed is { } set ? top.Where(m => set.Contains(m.Row.NodeId)).ToList() : [];
+        // A confirmed set is applied exactly as it was shown: a top node whose subtree has gained nodes since (another
+        // device added a file under the missing folder) is not part of what was confirmed, and stays held. A confirming
+        // pass deletes nothing else either; whatever else is missing is judged by the next ordinary pass.
+        if (pass.Confirmed is { } set)
+        {
+            var exact = top.Where(m => Store.GetSubtree(MountId, m.Row.NodeId).All(r => set.Contains(r.NodeId))).ToList();
+            var appliedConfirmed = ApplyDeletes(exact);
+            var changed = top.Where(m => set.Contains(m.Row.NodeId)).Except(exact).ToList();
+            if (changed.Count > 0)
+            {
+                Hold(changed, "the set changed since it was shown");
+            }
+            else
+            {
+                ClearHold();
+            }
+
+            foreach (var (_, otherPath) in top.Where(m => !set.Contains(m.Row.NodeId)))
+            {
+                QueuePath(otherPath);
+            }
+
+            return (int)appliedConfirmed;
+        }
+
+        List<(NodeRow Row, string Path)> confirmed = [];
         var rest = top.Except(confirmed).ToList();
         var restTotal = rest.Sum(m => (long)Store.GetSubtree(MountId, m.Row.NodeId).Count);
         var mountTotal = Math.Max(1, Store.CountNodes(MountId) - 1);
@@ -248,28 +276,7 @@ internal sealed partial class MountEngine
             || (restTotal >= NearlyAllMinimum && restTotal >= mountTotal * NearlyAllShare);
         var apply = bulk ? confirmed : top;
 
-        var applied = 0L;
-        foreach (var (row, _) in apply)
-        {
-            var rows = Store.GetSubtree(MountId, row.NodeId);
-            applied += rows.Count;
-            var reachedServer = row.RemoteCreated
-                || Store.ListTransfersForNode(MountId, row.NodeId).Any(t => t.State == TransferState.Running);
-            Store.InTransaction(() =>
-            {
-                Store.DeleteNodes(MountId, rows.Select(r => r.NodeId));
-                if (reachedServer)
-                {
-                    Store.Enqueue(MountId, TransferKind.Delete, row.NodeId, 1, _ctx.NowMs, FreedKey(row.ParentId, row.Name));
-                }
-            });
-        }
-
-        if (applied > 0)
-        {
-            _workSignal.Set();
-        }
-
+        var applied = ApplyDeletes(apply);
         if (bulk)
         {
             Hold(rest, string.Create(CultureInfo.InvariantCulture, $"{restTotal} of the mount's {mountTotal}"));
@@ -280,6 +287,56 @@ internal sealed partial class MountEngine
         }
 
         return (int)applied;
+    }
+
+    /// <summary>
+    /// Forgets the given nodes with their subtrees and queues their server deletes, each carrying what this device saw:
+    /// a file's version, or exactly which nodes it knew beneath a folder. The server deletes that and nothing it added
+    /// since. Returns how many nodes were forgotten.
+    /// </summary>
+    private long ApplyDeletes(IReadOnlyList<(NodeRow Row, string Path)> tops)
+    {
+        var applied = 0L;
+        foreach (var (row, _) in tops)
+        {
+            var rows = Store.GetSubtree(MountId, row.NodeId);
+            applied += rows.Count;
+            var reachedServer = row.RemoteCreated
+                || Store.ListTransfersForNode(MountId, row.NodeId).Any(t => t.State == TransferState.Running);
+            var evidence = JsonSerializer.Serialize(EvidenceFor(row, rows), DriveJsonContext.Default.DeleteNodeRequest);
+            Store.InTransaction(() =>
+            {
+                Store.DeleteNodes(MountId, rows.Select(r => r.NodeId));
+                if (reachedServer)
+                {
+                    Store.Enqueue(MountId, TransferKind.Delete, row.NodeId, 1, _ctx.NowMs, FreedKey(row.ParentId, row.Name), evidence);
+                }
+            });
+        }
+
+        if (applied > 0)
+        {
+            _workSignal.Set();
+        }
+
+        return applied;
+    }
+
+    private static DeleteNodeRequest EvidenceFor(NodeRow top, IReadOnlyList<NodeRow> subtree)
+    {
+        if (top.Kind == NodeKind.File)
+        {
+            return new DeleteNodeRequest(false, ExpectedVersion: top.VersionNumber);
+        }
+
+        // Only what the server has: a node this device made and never sent is not part of the server's subtree.
+        var below = subtree.Where(r => r.NodeId != top.NodeId && r.RemoteCreated).ToList();
+        return below.Count == 0
+            ? new DeleteNodeRequest(false)
+            : new DeleteNodeRequest(
+                true,
+                ExpectedDescendantCount: below.Count,
+                ExpectedSubtreeDigest: SubtreeDigest.Compute(below.Select(r => (r.NodeId, r.Kind == NodeKind.File ? r.VersionNumber : 0L))));
     }
 
     /// <summary>
@@ -307,10 +364,11 @@ internal sealed partial class MountEngine
 
     private void Hold(IReadOnlyList<(NodeRow Row, string Path)> top, string why)
     {
-        var total = top.Sum(m => (long)Store.GetSubtree(MountId, m.Row.NodeId).Count);
+        var members = top.SelectMany(m => Store.GetSubtree(MountId, m.Row.NodeId)).Select(r => r.NodeId).ToHashSet();
+        var total = members.Count;
         var ids = top.Select(m => m.Row.NodeId).ToHashSet();
-        var token = TokenFor(ids);
-        _hold = new HeldSet(total, ids, token);
+        var token = TokenFor(members);
+        _hold = new HeldSet(total, ids, token, members);
         Interlocked.Exchange(ref _nextHeldRecheckMs, _ctx.NowMs + (long)_ctx.Options.RootRecheckInterval.TotalMilliseconds);
         _state = "paused";
         _error = string.Create(

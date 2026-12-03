@@ -21,6 +21,8 @@ param trustedProxyCidrs array
 var secretSettings = [
   { setting: 'Drive__Auth__SigningKey', secret: 'jwt-signing-key-current' }
   { setting: 'Drive__Auth__PreviousSigningKey', secret: 'jwt-signing-key-previous' }
+  { setting: 'Drive__Auth__RefreshDerivationKey', secret: 'refresh-derivation-key-current' }
+  { setting: 'Drive__Auth__PreviousRefreshDerivationKey', secret: 'refresh-derivation-key-previous' }
 ]
 
 var plainSettings = [

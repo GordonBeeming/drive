@@ -139,6 +139,10 @@ internal sealed partial class MountEngine
 
     // ---- the feed ----
 
+    // Set when the server refused a delete because it has something this device never saw; the feed loop lists the
+    // tree again, which brings those nodes back.
+    private int _relistWanted;
+
     private async Task FeedLoopAsync(CancellationToken ct)
     {
         var failures = 0;
@@ -146,6 +150,11 @@ internal sealed partial class MountEngine
         {
             try
             {
+                if (Interlocked.Exchange(ref _relistWanted, 0) == 1)
+                {
+                    await RelistWithBackoffAsync(ct).ConfigureAwait(false);
+                }
+
                 var started = Stopwatch.GetTimestamp();
                 var page = await Api.GetChangesAsync(MountId, Cursor, DriveLimits.PageSize, ct).ConfigureAwait(false);
                 await ApplyPageAsync(page, ct).ConfigureAwait(false);
@@ -231,6 +240,14 @@ internal sealed partial class MountEngine
                 {
                     var row = Store.GetNode(MountId, updated)
                         ?? throw new FeedGapException($"Node {updated} was renamed before it was ever seen.");
+                    if (change.OriginDeviceId == _ctx.DeviceId
+                        && Store.ListTransfersForNode(MountId, updated).Any(t => t.Kind == TransferKind.Rename && t.State != TransferState.Failed))
+                    {
+                        // This device's own rename on its way (possibly through a stand-in name): the row already says
+                        // where the node is going, and moving the file to each name in between would only churn it.
+                        break;
+                    }
+
                     if (row.ParentId != parentId || row.Name != name)
                     {
                         await MoveRowAsync(row, parentId, name, ct).ConfigureAwait(false);
@@ -262,7 +279,7 @@ internal sealed partial class MountEngine
                 {
                     // Noted whatever state the file is in: a placeholder whose download already holds a grant ignores the
                     // notice below, and only this lets the download see that its grant is gone.
-                    _revokedUpTo.AddOrUpdate(lost, lostGeneration, (_, known) => Math.Max(known, lostGeneration));
+                    Store.NoteLeaseLost(MountId, lost, lostGeneration);
                 }
 
                 if (change.TargetDeviceId == _ctx.DeviceId && change.NodeId is { } revoked
@@ -548,8 +565,14 @@ internal sealed partial class MountEngine
 
             case NodeState.Uploading:
                 // The lease went while an upload was being prepared. Written on the row, so the upload (and a restart of
-                // it) knows before it declares that this edit was made without the lease.
+                // it) knows before it declares that this edit was made without the lease. A newer version is kept on its
+                // own: the upload's completion rewrites the row, and must still find it.
                 Store.SetState(MountId, row.NodeId, NodeState.Uploading, LeaseLostMarker);
+                if (newer is not null && newer.Number > (Store.GetRemoteNewer(MountId, row.NodeId)?.Number ?? 0))
+                {
+                    Store.SetRemoteNewer(MountId, row.NodeId, newer);
+                }
+
                 return;
 
             case NodeState.Conflict:

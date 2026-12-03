@@ -1,6 +1,7 @@
 using Drive.Client.Storage;
 using Drive.Contracts.Client;
 using Drive.Sync.Control;
+using Drive.Sync.Platform;
 using Drive.Sync.Rules;
 
 namespace Drive.Cli.Tests.Support;
@@ -222,7 +223,11 @@ internal sealed class FakeDaemonClient : IDaemonClient
     public Task<AttachResult> AttachAsync(string mount, string localPath, RuleSet? rules, CancellationToken cancellationToken) =>
         Answer($"attach:{mount}:{localPath}", new AttachResult(Drive.Contracts.MountId.Parse(mount, null), "attached", localPath));
 
-    public Task DetachAsync(string mount, bool force, CancellationToken cancellationToken) => Answer(force ? $"detach:{mount}:force" : $"detach:{mount}", 0);
+    /// <summary>What a detach answers; set a preserved path to stand in for a File Provider domain that kept unsynced changes.</summary>
+    public DetachResult DetachResult { get; set; } = DetachResult.None;
+
+    public Task<DetachResult> DetachAsync(string mount, bool force, CancellationToken cancellationToken) =>
+        Answer(force ? $"detach:{mount}:force" : $"detach:{mount}", DetachResult);
 
     public Task<RuleSet> GetRulesAsync(string mount, CancellationToken cancellationToken) => Answer($"rules.list:{mount}", Rules);
 

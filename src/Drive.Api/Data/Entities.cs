@@ -309,6 +309,14 @@ public sealed class RefreshToken
 
     /// <summary>The token issued when this one was rotated, so a replay inside the grace can be given the same one.</summary>
     public Guid? SuccessorId { get; set; }
+
+    /// <summary>The address (as the rate limiter buckets it) the rotation came from, so a replay from elsewhere can be told from a retry.</summary>
+    public string? RotatedFromAddress { get; set; }
+
+    /// <summary>How many times this rotated token has been shown again inside the grace.</summary>
+    public int ReplayCount { get; set; }
+
+    public DateTimeOffset? LastReplayAt { get; set; }
 }
 
 /// <summary>

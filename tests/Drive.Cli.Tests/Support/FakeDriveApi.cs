@@ -186,8 +186,6 @@ public sealed class FakeDriveApi : IDriveApi, IDisposable
         return Task.FromResult(node);
     }
 
-    public Task DeleteNodeAsync(NodeId nodeId, CancellationToken cancellationToken) => DeleteNodeAsync(nodeId, new DeleteNodeRequest(true), cancellationToken);
-
     public Task DeleteNodeAsync(NodeId nodeId, DeleteNodeRequest request, CancellationToken cancellationToken)
     {
         Record(nameof(DeleteNodeAsync));

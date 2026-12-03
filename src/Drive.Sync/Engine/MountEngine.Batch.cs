@@ -37,7 +37,7 @@ internal sealed partial class MountEngine
     private static readonly TimeSpan QuickCall = TimeSpan.FromSeconds(2);
 
     /// <summary>Items per batch call right now: between 10 and the API's limit, adapted to how fast calls are answered.</summary>
-    private int BatchCap => Math.Clamp(Volatile.Read(ref _batchCap), 10, DriveLimits.BatchIntentsMax);
+    internal int BatchCap => Math.Clamp(Volatile.Read(ref _batchCap), 10, DriveLimits.BatchIntentsMax);
 
     /// <summary>
     /// Runs one write to the mount on its own: the API serialises writes per mount, so sending another while one is in
@@ -48,14 +48,23 @@ internal sealed partial class MountEngine
         // A call for a handful of files, or any single write, is what a person is waiting for: it goes ahead of queued batches.
         await _mountWrites.WaitAsync(urgent || items <= 5, ct).ConfigureAwait(false);
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var timedOut = false;
         try
         {
             return await call().ConfigureAwait(false);
         }
+        catch (Exception ex) when (items > 0 && ex is IConnectionFailure { IsTimeout: true })
+        {
+            // No answer in time: the same batch at the same size would likely time out again, so the retry goes out at
+            // half. A failure to reach the server at all says nothing about size and leaves it as it is.
+            timedOut = true;
+            Volatile.Write(ref _batchCap, Math.Max(10, BatchCap / 2));
+            throw;
+        }
         finally
         {
             var took = System.Diagnostics.Stopwatch.GetElapsedTime(started);
-            if (items > 0)
+            if (items > 0 && !timedOut)
             {
                 var cap = BatchCap;
                 if (took > SlowCall)
@@ -153,7 +162,7 @@ internal sealed partial class MountEngine
         {
             foreach (var transfer in transfers.Where(t => !state.IsFinished(t)))
             {
-                HandleTransferFailure(transfer, ex);
+                await HandleTransferFailureAsync(transfer, ex).ConfigureAwait(false);
             }
         }
         finally
@@ -206,17 +215,17 @@ internal sealed partial class MountEngine
         state.Mark(transfer);
     }
 
-    private void FinishFailed(BatchState state, TransferRow transfer, string reason)
+    private async Task FinishFailedAsync(BatchState state, TransferRow transfer, string reason)
     {
         _log.LogError("Upload of node {Node} failed for good: {Reason}.", transfer.NodeId, reason);
-        Store.Fail(transfer, reason, _ctx.NowMs);
+        Store.Fail(transfer, reason, _ctx.NowMs, await FailedContentAsync(transfer).ConfigureAwait(false));
         RestoreIdleState(transfer);
         state.Mark(transfer);
     }
 
-    private void FinishException(BatchState state, TransferRow transfer, Exception ex)
+    private async Task FinishExceptionAsync(BatchState state, TransferRow transfer, Exception ex)
     {
-        HandleTransferFailure(transfer, ex);
+        await HandleTransferFailureAsync(transfer, ex).ConfigureAwait(false);
         state.Mark(transfer);
     }
 
@@ -250,20 +259,35 @@ internal sealed partial class MountEngine
                 }
                 catch (Exception ex)
                 {
-                    FinishException(state, transfer, ex);
+                    await FinishExceptionAsync(state, transfer, ex).ConfigureAwait(false);
                 }
             }).ConfigureAwait(false);
 
         var items = ready.OrderBy(i => i.Transfer.Id).ToList();
+        var dropped = new List<UploadItem>();
         Store.InTransaction(() =>
         {
             foreach (var item in items)
             {
+                // Only a file that is still an edit of content this device holds goes up: the feed may have made it a
+                // placeholder or a conflict while it was hashed. Its lease-lost mark, if any, is kept.
+                if (Store.GetNode(MountId, item.Node.NodeId) is not { State: NodeState.Hot or NodeState.Dirty or NodeState.Uploading } current)
+                {
+                    dropped.Add(item);
+                    continue;
+                }
+
                 // The session id is written down before the server hears of it, so a crash resumes the same session.
                 SavePlan(item.Transfer.Id, item.Plan);
-                Store.SetState(MountId, item.Node.NodeId, NodeState.Uploading);
+                Store.SetState(MountId, item.Node.NodeId, NodeState.Uploading, current.Aux);
             }
         });
+        foreach (var item in dropped)
+        {
+            FinishDone(state, item.Transfer);
+            items.Remove(item);
+        }
+
         return items;
     }
 
@@ -325,7 +349,11 @@ internal sealed partial class MountEngine
             plan = new UploadPlan(UploadSessionId.New(), node.VersionNumber, chunks.Hash, chunks.Size, ToRefs(chunks), false);
         }
 
-        return new UploadItem(transfer, node, path, chunks, after, plan) { HeldLease = Store.GetChunks(MountId, node.NodeId).Count > 0 };
+        // Synced content (chunks) or a recorded grant: an empty file has no chunks but was held all the same.
+        return new UploadItem(transfer, node, path, chunks, after, plan)
+        {
+            HeldLease = Store.GetChunks(MountId, node.NodeId).Count > 0 || Store.GetLeaseGeneration(MountId, node.NodeId) > 0,
+        };
     }
 
     /// <summary>
@@ -590,7 +618,7 @@ internal sealed partial class MountEngine
         {
             if (group.Count == 1)
             {
-                FinishFailed(state, group[0].Transfer, ex.Code);
+                await FinishFailedAsync(state, group[0].Transfer, ex.Code).ConfigureAwait(false);
                 return;
             }
 
@@ -608,7 +636,7 @@ internal sealed partial class MountEngine
             var result = response.Items[i];
             if (result.ErrorCode is null)
             {
-                if (item.HeldLease && TakenMeanwhile(item, result.Lease))
+                if (item.HeldLease && LeaseTakenMeanwhile(item.Node.NodeId, result.Lease))
                 {
                     // Another device held the file just before this declare took it back: ours was taken while this
                     // edit waited. It is kept as a conflict copy, as an edit made without the lease always is.
@@ -640,29 +668,6 @@ internal sealed partial class MountEngine
 
         var unreadable = await SendChunksAsync(accepted, new HashSet<ContentHash>(response.MissingChunks), state, ct).ConfigureAwait(false);
         await CommitAsync(accepted.Where(i => !unreadable.Contains(i)).ToList(), state, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Whether another device held the file between this device's last grant and the declare that just took it. The
-    /// answer may name the old holder; when it does not, a grant of a different generation than the one this device
-    /// believed it still held (unexpired) says the same. A lease that had lapsed by its own time is not counted: the
-    /// server's sweep takes those back with nobody else involved.
-    /// </summary>
-    private bool TakenMeanwhile(UploadItem item, LeaseInfo? granted)
-    {
-        if (granted is null)
-        {
-            return false;
-        }
-
-        if (granted.PreviousHolder is { } previous && previous != _ctx.DeviceId)
-        {
-            return true;
-        }
-
-        var held = Store.GetLeaseGeneration(MountId, item.Node.NodeId);
-        return granted.Generation > 0 && held > 0 && granted.Generation != held
-            && Store.GetLeaseUntil(MountId, item.Node.NodeId) > _ctx.NowMs;
     }
 
     private async Task GiveUpLostLeaseAsync(UploadItem item, BatchState state, CancellationToken ct)
@@ -739,7 +744,7 @@ internal sealed partial class MountEngine
 
             case ErrorCodes.LimitExceeded or ErrorCodes.InvalidRequest or ErrorCodes.InsufficientRole or ErrorCodes.Forbidden:
                 // Nothing a retry changes: the request is refused for what it is, or the role no longer allows writing.
-                FinishFailed(state, transfer, code);
+                await FinishFailedAsync(state, transfer, code).ConfigureAwait(false);
                 break;
 
             default:
@@ -893,7 +898,7 @@ internal sealed partial class MountEngine
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     unreadable.Add(item);
-                    FinishException(state, item.Transfer, ex);
+                    await FinishExceptionAsync(state, item.Transfer, ex).ConfigureAwait(false);
                 }
             }
 
@@ -938,8 +943,11 @@ internal sealed partial class MountEngine
                     var result = response.Items[i];
                     if (result.Result is { } commit)
                     {
-                        await FinishUploadAsync(item.Node.NodeId, commit.Version, item.Chunks, item.Snapshot, ct).ConfigureAwait(false);
-                        RememberLease(item.Node.NodeId, item.LeaseUntil, item.LeaseGeneration);
+                        if (await FinishUploadAsync(item.Node.NodeId, commit.Version, item.Chunks, item.Snapshot, item.LeaseGeneration, ct).ConfigureAwait(false))
+                        {
+                            RememberLease(item.Node.NodeId, item.LeaseUntil, item.LeaseGeneration);
+                        }
+
                         FinishDone(state, item.Transfer);
                     }
                     else if (result.ErrorCode == ErrorCodes.ChunksMissing && result.MissingChunks is { Count: > 0 } missing && round < ChunksMissingRounds)
@@ -976,7 +984,7 @@ internal sealed partial class MountEngine
                 break;
 
             case ErrorCodes.InsufficientRole or ErrorCodes.Forbidden:
-                FinishFailed(state, transfer, code);
+                await FinishFailedAsync(state, transfer, code).ConfigureAwait(false);
                 break;
 
             case ErrorCodes.LeaseNotHeld or ErrorCodes.UploadExpired or ErrorCodes.NotFound:

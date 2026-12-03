@@ -209,6 +209,30 @@ public sealed class SafetyTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Placeholders_put_back_after_their_deletion_was_held_are_placeholders_again_and_nothing_is_uploaded()
+    {
+        _a = await StartAsync("a", o => o.BulkDeleteMinimum = 2);
+        await _server.SeedFileAsync(_mount.Id, "p/one.txt", TestDevice.Random(400, 1));
+        await _server.SeedFileAsync(_mount.Id, "p/two.txt", TestDevice.Random(500, 2));
+        await _server.SeedFileAsync(_mount.Id, "p/three.txt", TestDevice.Random(600, 3));
+        await TestDevice.EventuallyAsync(() => _a.StateOf("p/three.txt") == "placeholder", "the placeholders");
+        CountDeletes();
+        var commits = _server.Commits;
+        var away = Path.Combine(_a.Home, "away");
+
+        Directory.Move(_a.PathOf("p"), away);
+        await TestDevice.EventuallyAsync(() => StatusOf(_a).State == "paused", "the deletions to be held");
+        Directory.Move(away, _a.PathOf("p"));
+
+        await TestDevice.EventuallyAsync(() => StatusOf(_a).State == "ready", "the hold to clear");
+        Assert.All(["p/one.txt", "p/two.txt", "p/three.txt"], f => Assert.Equal("placeholder", _a.StateOf(f)));
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.Equal(commits, _server.Commits);
+        Assert.DoesNotContain(_server.AllPaths(_mount.Id), p => p.Contains("conflict", StringComparison.Ordinal));
+        Assert.Empty(Directory.GetFiles(_a.PathOf("p"), "*conflict*"));
+    }
+
+    [Fact]
     public async Task Deleting_one_folder_of_several_syncs_without_confirmation()
     {
         // With the threshold this low, only the "half of the mount" rule stands between the folder and the server.

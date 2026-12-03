@@ -71,7 +71,8 @@ public sealed record ControlResponse(
     RuleSet? Rules = null,
     PullResult? Pull = null,
     EvictResult? Evict = null,
-    AttachResult? Attach = null);
+    AttachResult? Attach = null,
+    Platform.DetachResult? Detach = null);
 
 /// <summary>Error codes the daemon adds to the API's.</summary>
 public static class ControlErrors

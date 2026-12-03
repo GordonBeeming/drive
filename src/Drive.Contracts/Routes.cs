@@ -48,7 +48,7 @@ public static class Routes
 
     // Nodes
     public const string MountNodesTemplate = Prefix + "/mounts/{mountId}/nodes";         // POST create
-    public const string NodeTemplate = Prefix + "/nodes/{nodeId}";                       // GET, PATCH rename/move, DELETE (unchecked, going away)
+    public const string NodeTemplate = Prefix + "/nodes/{nodeId}";                       // GET, PATCH rename/move; a delete is POST NodeDeleteTemplate
     public const string NodeDeleteTemplate = Prefix + "/nodes/{nodeId}/delete";          // POST checked delete
     public const string NodeChildrenTemplate = Prefix + "/nodes/{nodeId}/children";      // GET paged
 
