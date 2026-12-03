@@ -194,6 +194,12 @@ public sealed class RuleMatcher
             if (c == '*')
             {
                 var crossSlash = glob.Length > 1 && glob[1] == '*';
+                if (crossSlash && glob.Length > 2 && glob[2] == '/' && Match(glob[3..], text))
+                {
+                    // "**/" also stands for no folder at all, so "src/**/.env" covers "src/.env".
+                    return true;
+                }
+
                 var rest = glob[(crossSlash ? 2 : 1)..];
                 for (var i = 0; i <= text.Length; i++)
                 {

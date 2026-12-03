@@ -75,7 +75,9 @@ internal sealed record TransferRow(
     long NotBeforeMs,
     string? Payload,
     string? Error,
-    long Generation);
+    long Generation,
+    string? FailedGeneration = null,
+    string? Evidence = null);
 
 internal sealed record AttachmentRow(
     MountId MountId,

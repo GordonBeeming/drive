@@ -38,11 +38,24 @@ internal sealed class FolderIndex : IDisposable
             CREATE TABLE IF NOT EXISTS asides (aside TEXT NOT NULL PRIMARY KEY, target TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, removing INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
             """);
         AddStampColumnIfMissing();
+        AddColumnIfMissing("clean", "ino", "INTEGER NOT NULL DEFAULT 0");
+        AddColumnIfMissing("clean", "ctime", "INTEGER NOT NULL DEFAULT 0");
+        AddColumnIfMissing("clean", "hash", "TEXT NULL");
+        AddColumnIfMissing("asides", "ino", "INTEGER NOT NULL DEFAULT 0");
         Execute(
             """
             CREATE INDEX IF NOT EXISTS ix_placeholders_stamp ON placeholders (stamp);
             CREATE INDEX IF NOT EXISTS ix_clean_identity ON clean (size, mtime);
             """);
+    }
+
+    private void AddColumnIfMissing(string table, string column, string definition)
+    {
+        using var cmd = Command($"SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = @c", ("c", column));
+        if (Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 0)
+        {
+            Execute($"ALTER TABLE {table} ADD COLUMN {column} {definition}");
+        }
     }
 
     private void AddStampColumnIfMissing()
@@ -61,13 +74,14 @@ internal sealed class FolderIndex : IDisposable
     /// <param name="mtimeTicks">The modification time the caller checked it had.</param>
     /// <param name="removing">True when the entry is being removed, not replaced: an interrupted removal finishes
     /// instead of putting the entry back.</param>
-    public void AddAside(string aside, string target, long size, long mtimeTicks, bool removing = false)
+    /// <param name="ino">The file object the caller checked it was, 0 when unknown: recovery removes only that object.</param>
+    public void AddAside(string aside, string target, long size, long mtimeTicks, bool removing = false, long ino = 0)
     {
         lock (_gate)
         {
             Execute(
-                "INSERT OR REPLACE INTO asides (aside, target, size, mtime, removing) VALUES (@a, @t, @s, @m, @r)",
-                ("a", aside), ("t", target), ("s", size), ("m", mtimeTicks), ("r", removing ? 1L : 0L));
+                "INSERT OR REPLACE INTO asides (aside, target, size, mtime, removing, ino) VALUES (@a, @t, @s, @m, @r, @i)",
+                ("a", aside), ("t", target), ("s", size), ("m", mtimeTicks), ("r", removing ? 1L : 0L), ("i", ino));
         }
     }
 
@@ -79,16 +93,16 @@ internal sealed class FolderIndex : IDisposable
         }
     }
 
-    public IReadOnlyList<(string Aside, string Target, long Size, long MTimeTicks, bool Removing)> ListAsides()
+    public IReadOnlyList<(string Aside, string Target, long Size, long MTimeTicks, bool Removing, long Ino)> ListAsides()
     {
         lock (_gate)
         {
-            using var cmd = Command("SELECT aside, target, size, mtime, removing FROM asides");
+            using var cmd = Command("SELECT aside, target, size, mtime, removing, ino FROM asides");
             using var reader = cmd.ExecuteReader();
-            var rows = new List<(string, string, long, long, bool)>();
+            var rows = new List<(string, string, long, long, bool, long)>();
             while (reader.Read())
             {
-                rows.Add((reader.GetString(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetInt64(4) != 0));
+                rows.Add((reader.GetString(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetInt64(4) != 0, reader.GetInt64(5)));
             }
 
             return rows;
@@ -201,23 +215,28 @@ internal sealed class FolderIndex : IDisposable
         }
     }
 
-    public (long Size, long MTimeTicks)? GetClean(string path)
+    public CleanRecord? GetClean(string path)
     {
         lock (_gate)
         {
-            using var cmd = Command("SELECT size, mtime FROM clean WHERE path = @p", ("p", path));
+            using var cmd = Command("SELECT size, mtime, ino, ctime, hash FROM clean WHERE path = @p", ("p", path));
             using var reader = cmd.ExecuteReader();
-            return reader.Read() ? (reader.GetInt64(0), reader.GetInt64(1)) : null;
+            return reader.Read()
+                ? new CleanRecord(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3), reader.IsDBNull(4) ? null : reader.GetString(4))
+                : null;
         }
     }
 
-    public void SetClean(string path, long size, long mtimeTicks)
+    public void SetClean(string path, CleanRecord record)
     {
         lock (_gate)
         {
             Execute(
-                "INSERT INTO clean (path, size, mtime) VALUES (@p, @s, @m) ON CONFLICT(path) DO UPDATE SET size = @s, mtime = @m",
-                ("p", path), ("s", size), ("m", mtimeTicks));
+                """
+                INSERT INTO clean (path, size, mtime, ino, ctime, hash) VALUES (@p, @s, @m, @i, @c, @h)
+                ON CONFLICT(path) DO UPDATE SET size = @s, mtime = @m, ino = @i, ctime = @c, hash = @h
+                """,
+                ("p", path), ("s", record.Size), ("m", record.MTimeTicks), ("i", record.Ino), ("c", record.CTimeTicks), ("h", (object?)record.Hash ?? DBNull.Value));
         }
     }
 
@@ -291,3 +310,10 @@ internal sealed class FolderIndex : IDisposable
 
     internal static string Describe(long ticks) => ticks.ToString(CultureInfo.InvariantCulture);
 }
+
+/// <summary>
+/// What the adapter knows about a clean file: its length and modification time (which survive a rename, so a moved file
+/// can be recognised), which file object it was (inode and change time, which any write moves), and the hash of its
+/// content when known. Null hash: recorded before hashes were kept, or by a caller that could not say.
+/// </summary>
+internal readonly record struct CleanRecord(long Size, long MTimeTicks, long Ino, long CTimeTicks, string? Hash);

@@ -223,7 +223,7 @@ internal sealed partial class MountEngine
 
     /// <summary>Whether the feed has said this device lost the lease at or after the generation <paramref name="lease"/> was granted as.</summary>
     private bool GrantRevoked(NodeId nodeId, LeaseInfo lease) =>
-        lease.Generation > 0 && _revokedUpTo.TryGetValue(nodeId, out var revoked) && revoked >= lease.Generation;
+        lease.Generation > 0 && Store.GetLeaseLost(MountId, nodeId) >= lease.Generation;
 
     private void DeleteQuietly(string file)
     {
@@ -283,6 +283,14 @@ internal sealed partial class MountEngine
             if (node.State == NodeState.Hot)
             {
                 var onDisk = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+                if (!onDisk.Exists && !onDisk.Unavailable)
+                {
+                    // Deleted or moved since the engine last looked: an open must not be told it has content. The look
+                    // at the path decides which it was.
+                    QueuePath(path, TimeSpan.Zero);
+                    throw new SyncRequestException(ControlErrors.PathNotFound, $"'{path}' is no longer there.");
+                }
+
                 if (onDisk.Exists && !onDisk.IsMaterialized)
                 {
                     // The platform dropped the content by itself (the user, or low disk space); what the engine
@@ -379,10 +387,48 @@ internal sealed partial class MountEngine
         await _interactiveSlots.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var lease = await AcquireLeaseAsync(node.NodeId, path, null, ct).ConfigureAwait(false);
+            if (Store.GetLeaseGeneration(MountId, node.NodeId) is var generation and > 0)
+            {
+                // The grant this device holds is renewed as itself, never taken back from another device. A refusal
+                // does not fail the open: the copy is the last one this device synced, and the next renewal pass (or
+                // the feed's notice) settles it, evicting a clean copy and keeping an edit as a conflict copy.
+                var renewal = await MountWriteAsync(
+                    () => Api.RenewLeaseAsync(node.NodeId, new RenewLeaseRequest(generation), ct), 0, ct, urgent: true).ConfigureAwait(false);
+                if (renewal.Lease is { } renewed)
+                {
+                    if (renewed.Version is { } newer && newer.Number > node.VersionNumber)
+                    {
+                        await HydrateAsync(node, path, renewed, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        RememberLease(node.NodeId, renewed.ExpiresAt, renewed.Generation);
+                    }
+
+                    return;
+                }
+
+                if (renewal.ErrorCode != ErrorCodes.LeaseNotHeld
+                    && !(renewal.ErrorCode == ErrorCodes.LeaseLapsed && renewal.CurrentGeneration == generation))
+                {
+                    if (renewal.ErrorCode != ErrorCodes.NotFound)
+                    {
+                        Store.SetLeaseUntil(MountId, node.NodeId, 0);
+                    }
+
+                    return;
+                }
+            }
+
+            var (lease, taken) = await RequestLeaseInGateAsync(node.NodeId, path, ct).ConfigureAwait(false);
             if (lease.Version is { } version && version.Number > node.VersionNumber)
             {
                 await HydrateAsync(node, path, lease, ct).ConfigureAwait(false);
+            }
+            else if (taken)
+            {
+                // The open took the lease back from another device; an edit made meanwhile is not the file's.
+                await WithTreeLockAsync(() => KeepCopyAfterTakeoverAsync(node.NodeId, lease, ct), ct).ConfigureAwait(false);
             }
             else
             {

@@ -44,9 +44,11 @@ public sealed class TwoDeviceTests : IAsyncLifetime
     {
         var content = await CreateOnAAsync("shared/notes.txt");
 
-        await TestDevice.EventuallyAsync(() => _b.Exists("shared/notes.txt"), "the placeholder on b");
+        // The placeholder is on disk a moment before b's engine stores its node (on purpose: a crash in between leaves a
+        // placeholder nothing owns, never a stored node with a missing path), so the engine's answer is what is waited for.
+        await TestDevice.EventuallyAsync(() => StateOf(_b, "shared/notes.txt") == "placeholder", "the placeholder on b");
 
-        Assert.Equal("placeholder", StateOf(_b, "shared/notes.txt"));
+        Assert.True(_b.Exists("shared/notes.txt"));
         Assert.Equal(0, _b.LengthOf("shared/notes.txt"));
         Assert.Equal(content.Length, _b.Daemon.GetStatus(null, _b.PathOf("shared/notes.txt")).Path?.Size);
     }

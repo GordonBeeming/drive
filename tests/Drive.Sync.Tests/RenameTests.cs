@@ -244,3 +244,49 @@ public sealed class RenameWithWatcherTests : IAsyncLifetime
         Assert.Equal(content, _server.ReadFile(_mount.Id, "c2.txt"));
     }
 }
+
+public sealed class RenameCycleTests
+{
+    [Fact]
+    public async Task Swapping_two_names_through_a_third_reaches_the_server_instead_of_waiting_for_ever()
+    {
+        var server = new FakeDriveServer();
+        var mount = server.CreateMount("swap");
+        await using var a = await TestDevice.StartAsync(server, "a");
+        await a.AttachAsync(mount);
+        var first = TestDevice.Random(500, seed: 1);
+        var second = TestDevice.Random(600, seed: 2);
+        a.Write("a.txt", first);
+        a.Write("b.txt", second);
+        await TestDevice.EventuallyAsync(
+            () => server.Find(mount.Id, "a.txt")?.Version?.Number == 1 && server.Find(mount.Id, "b.txt")?.Version?.Number == 1
+                && a.Daemon.GetStatus(null, null).Mounts[0].QueueDepth == 0,
+            "both uploaded");
+        var nodeA = server.Find(mount.Id, "a.txt")!.Id;
+        var nodeB = server.Find(mount.Id, "b.txt")!.Id;
+
+        // The renames reach the server only once all three local steps are in: a -> t, b -> a, t -> b.
+        var engine = a.Daemon.EngineFor(mount.Id.ToString());
+        var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.Steps = (step, ct) => step == "rename:start" ? go.Task.WaitAsync(ct) : Task.CompletedTask;
+        // Each step is noted before the next is made, as when a person or a tool works at an ordinary pace.
+        File.Move(a.PathOf("a.txt"), a.PathOf("t.txt"));
+        await TestDevice.EventuallyAsync(() => a.StateOf("t.txt") == "hot" && a.StateOf("a.txt") == "none", "a -> t to be noted");
+        File.Move(a.PathOf("b.txt"), a.PathOf("a.txt"));
+        await TestDevice.EventuallyAsync(() => a.StateOf("a.txt") == "hot" && a.StateOf("b.txt") == "none", "b -> a to be noted");
+        File.Move(a.PathOf("t.txt"), a.PathOf("b.txt"));
+        await TestDevice.EventuallyAsync(() => a.StateOf("b.txt") == "hot" && a.StateOf("t.txt") == "none", "t -> b to be noted");
+        go.SetResult();
+
+        var other = server.CreateClient(Drive.Contracts.DeviceId.New());
+        await TestDevice.EventuallyAsync(
+            async () => (await other.GetNodeAsync(nodeA, CancellationToken.None)).Name == "b.txt"
+                && (await other.GetNodeAsync(nodeB, CancellationToken.None)).Name == "a.txt",
+            "the swap on the server");
+        Assert.Equal(first, server.ReadFile(mount.Id, "b.txt"));
+        Assert.Equal(second, server.ReadFile(mount.Id, "a.txt"));
+        Assert.Equal(first, a.Read("b.txt"));
+        Assert.Equal(second, a.Read("a.txt"));
+        Assert.DoesNotContain(server.AllPaths(mount.Id), p => p.Contains("moving", StringComparison.Ordinal));
+    }
+}

@@ -25,6 +25,12 @@ public sealed class FakeDriveServer
     /// <summary>Called at the start of every API call with the call's name; may delay or fail it.</summary>
     public Func<DeviceId, string, CancellationToken, Task>? Hook { get; set; }
 
+    /// <summary>
+    /// Called after a batch commit has been applied and before its answer goes back: a test holds the answer there, as a
+    /// slow network would, while other things happen on the server.
+    /// </summary>
+    public Func<DeviceId, string, CancellationToken, Task>? AfterHook { get; set; }
+
     /// <summary>When set, every call fails as if the network were down.</summary>
     public bool Offline { get; set; }
 
@@ -1219,17 +1225,8 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
                 throw FakeDriveServer.Problem(ErrorCodes.VersionConflict);
             }
 
-            using var whole = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            foreach (var chunk in s.Request.Chunks)
-            {
-                whole.AppendData(m.Chunks[chunk.Hash]);
-            }
-
-            if (ContentHash.FromBytes(whole.GetHashAndReset()) != s.Request.Hash)
-            {
-                throw FakeDriveServer.Problem(ErrorCodes.ChunkHashMismatch);
-            }
-
+            // Like the API, the whole-file hash the client declared is taken as given: chunk hashes and sizes are what
+            // is checked, so re-reading every byte at commit does not undo delta sync.
             var version = new VersionInfo(VersionId.New(), node.Id, current + 1, s.Request.Hash, s.Request.Size, Device, DateTimeOffset.UtcNow);
             node.Versions.Add(new FakeVersion(version, [.. s.Request.Chunks]));
             s.State = UploadState.Committed;
@@ -1438,6 +1435,11 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
             {
                 items.Add(new BatchCommitItem(id, null, ex.Code, ex.Problem.MissingChunks));
             }
+        }
+
+        if (server.AfterHook is { } after)
+        {
+            await after(Device, nameof(CommitUploadsAsync), cancellationToken);
         }
 
         return new BatchCommitResponse(items);
