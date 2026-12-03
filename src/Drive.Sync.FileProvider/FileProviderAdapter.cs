@@ -1021,6 +1021,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             && onDisk.Size == source.Size;
         string? discard = null;
         var applied = false;
+        var becameUploaded = false;
         _catalog.Update(row.Id, r =>
         {
             // The row may have moved on since it was read: only the generation that was confirmed is touched.
@@ -1033,18 +1034,27 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             var confirmsPending = r.StagedKind == StagedKind.Pending && string.Equals(r.CurrentHash, hash, StringComparison.Ordinal);
             var release = confirmsPending && diskHasIt;
             discard = release ? r.StagedPath : null;
-            return r with
+            var next = r with
             {
                 CleanHash = hash,
                 CurrentHash = hash,
                 StagedPath = release ? null : r.StagedPath,
                 StagedKind = release ? StagedKind.None : r.StagedKind,
             };
+
+            // The item's "uploaded" flag turning true is a change the system only learns about by being told.
+            becameUploaded = !IsUploaded(r) && IsUploaded(next);
+            return becameUploaded ? next with { ChangeSeq = _catalog.NextSeq() } : next;
         });
 
         if (discard is not null)
         {
             TryDelete(discard);
+        }
+
+        if (becameUploaded)
+        {
+            NotifyChanged();
         }
 
         return applied;

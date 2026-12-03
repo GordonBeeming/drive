@@ -147,6 +147,44 @@ if ! wait_until 90 grep -q READY "$host_out"; then
 fi
 echo "   ready; $mount_name is linked at $link"
 
+# SMOKE_ONLY=access prints which time values move when ordinary programs read a materialised file, then stops.
+if [[ "${SMOKE_ONLY:-}" == access ]]; then
+  real="$(cd -P "$link" && pwd -P)"
+  probe="$real/probe.txt"
+  cat > "$work/times.swift" <<'SWIFT'
+import Foundation
+let url = URL(fileURLWithPath: CommandLine.arguments[1])
+let keys: Set<URLResourceKey> = [.contentAccessDateKey, .contentModificationDateKey, .attributeModificationDateKey]
+guard let v = try? url.resourceValues(forKeys: keys) else { print("resourceValues failed"); exit(1) }
+func e(_ d: Date?) -> String { d.map { String(Int($0.timeIntervalSince1970)) } ?? "nil" }
+print("contentAccess=\(e(v.contentAccessDate)) contentMod=\(e(v.contentModificationDate))")
+SWIFT
+  swiftc -O -o "$work/times" "$work/times.swift" 2>&1 | head -3
+  times() {
+    echo "   $1: atime=$(stat -f %a "$probe") mtime=$(stat -f %m "$probe") $("$work/times" "$probe") lastused=$(mdls -raw -name kMDItemLastUsedDate "$probe" 2>&1 | head -1) now=$(date +%s)"
+  }
+  ctl "seed probe.txt 3000 11" > /dev/null
+  wait_until 90 test "$(stat -f %z "$probe" 2>/dev/null)" = 3000
+  times "placeholder"
+  run_t 120 cat "$probe" > /dev/null; times "after first cat (hydrated)"
+  sleep 20; times "20 s later, untouched"
+  run_t 60 cat "$probe" > /dev/null; times "right after a second cat"
+  sleep 20; run_t 60 cp "$probe" "$work/probe.copy"; times "right after cp"
+  sleep 20; run_t 60 head -c 10 "$probe" > /dev/null; times "right after head"
+  sleep 30; times "30 s later"
+  if [[ "${SMOKE_PROBE_APP:-}" == 1 ]]; then
+    # The first open also downloads the file; the later ones open a file that is already on disk.
+    for n in 1 2 3; do
+      sleep 20; open -g -a TextEdit "$probe"; sleep 10; times "TextEdit open $n"
+      osascript -e 'tell application "TextEdit" to quit' 2>/dev/null
+    done
+    sleep 20; times "20 s after the last quit"
+  fi
+  echo "   requests the extension sent while the file was read and opened:"
+  grep -E "Request [0-9]+ (modify|fetch)" "$DRIVE_TEST_LOG" | sed 's/^/     /' | cut -c1-200
+  exit 0
+fi
+
 # ---------------------------------------------------------------------------------------------------------------
 # checks
 
@@ -260,6 +298,20 @@ else
   check delete 1 "delete did not reach the server within $wait_secs s"
 fi
 
+echo "== 6b. deleting a folder does not take a child the system has not listed yet"
+ctl "seed keepdir/old.txt 500 21" > /dev/null
+wait_until 90 test -e "$link/keepdir/old.txt"
+# The new child is added after the folder was listed and removed straight away, in one command, so the system has no
+# chance to list it first. If it did list it the folder is not empty from its side and the check does not apply.
+ctl "seed keepdir/late.txt 700 22" > /dev/null
+if rm "$link/keepdir/old.txt" 2>/dev/null && rmdir "$link/keepdir" 2>/dev/null; then
+  # Watches for 30 s for a delete that wrongly reached the server; reaching the timeout is the pass.
+  rc=0; wait_until 30 server_absent keepdir/late.txt && rc=1
+  check delete-keeps-unlisted-child "$rc" "keepdir/late.txt is still on the server 30 s after its parent folder was deleted here"
+else
+  echo "SKIP delete-keeps-unlisted-child: the system listed late.txt before the folder was removed, so the folder was not empty"
+fi
+
 echo "== 7. opening one file in a tree with a .git marker hydrates the tree"
 ctl "seed tree/.git/HEAD 40 5" > /dev/null
 for f in a b c d; do ctl "seed tree/src/$f.txt 2000 6" > /dev/null; done
@@ -337,6 +389,14 @@ evict_out="$(run_t 60 "$drive_bin" evict "$link/evictexp.txt" 2>&1)"
 echo "   Drive evict said: ${evict_out:-nothing}"
 rc=1; wait_until 30 grep -q "saved just before evict" "$link/evictexp.txt" && rc=0
 check evict-keeps-unsynced-save "$rc" "the save is still readable after the system was asked to evict (evict said: ${evict_out:-nothing})"
+
+# The save above must be on the server before the domain goes: macOS keeps the folder of a domain that is removed while it
+# holds a change it has not seen uploaded, under a dated name in ~/Library/CloudStorage, and nothing removes it after.
+if s="$(wait_commit evictexp.txt 2 "$(now_ms)" "$wait_secs")" || [[ "$(ctl "server-file evictexp.txt" | sed -n 's/.*version=\([0-9]*\).*/\1/p')" -ge 2 ]]; then
+  check evict-save-uploads 0 "the saved line reached the server, so detaching has nothing unsynced to keep"
+else
+  check evict-save-uploads 1 "the saved line did not reach the server within $wait_secs s"
+fi
 
 echo "== 12. detach removes the domain and the link, and a later attach lists the server again"
 ctl "a-detach force" | sed 's/^/   /'

@@ -23,8 +23,22 @@ internal static unsafe partial class MacOsKeychain
 
     private static readonly Lazy<Symbols> Loaded = new(Symbols.Load);
 
+    // The legacy Keychain objects behind SecItem* take internal locks in an order that differs between calls, so two
+    // threads of one process inside the framework at once can deadlock there with no prompt and no CPU use (seen as
+    // threads parked in SecItemUpdate and SecItemAdd). One call at a time per process; other processes are
+    // serialised by the Keychain daemon itself.
+    private static readonly Lock Gate = new();
+
     /// <summary>Reads the secret stored for the service and account, or null when there is none.</summary>
     public static byte[]? Read(string service, string account)
+    {
+        lock (Gate)
+        {
+            return ReadCore(service, account);
+        }
+    }
+
+    private static byte[]? ReadCore(string service, string account)
     {
         var symbols = Loaded.Value;
         using var scope = new CfScope();
@@ -65,6 +79,14 @@ internal static unsafe partial class MacOsKeychain
 
     /// <summary>Creates the item, or replaces its secret when it already exists.</summary>
     public static void Write(string service, string account, ReadOnlySpan<byte> secret)
+    {
+        lock (Gate)
+        {
+            WriteCore(service, account, secret);
+        }
+    }
+
+    private static void WriteCore(string service, string account, ReadOnlySpan<byte> secret)
     {
         var symbols = Loaded.Value;
         using var scope = new CfScope();
@@ -116,6 +138,14 @@ internal static unsafe partial class MacOsKeychain
 
     /// <summary>Removes the item. Succeeds when it does not exist.</summary>
     public static void Delete(string service, string account)
+    {
+        lock (Gate)
+        {
+            DeleteCore(service, account);
+        }
+    }
+
+    private static void DeleteCore(string service, string account)
     {
         var symbols = Loaded.Value;
         using var scope = new CfScope();
