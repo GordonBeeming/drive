@@ -43,3 +43,32 @@ public sealed record BatchLeaseItem(NodeId NodeId, LeaseInfo? Lease, string? Err
 
 /// <summary>One result per requested node, in request order. The batch itself succeeds even when items are refused.</summary>
 public sealed record BatchLeaseResponse(IReadOnlyList<BatchLeaseItem> Items);
+
+/// <summary>
+/// Renews a lease this device already holds, and nothing else: unlike a lease request it can never take a lease from
+/// another device or grant a new one.
+/// </summary>
+/// <param name="Generation">The generation of the lease the caller believes it holds (<see cref="LeaseInfo.Generation"/>).</param>
+public sealed record RenewLeaseRequest(long Generation);
+
+/// <summary>
+/// The outcome of renewing one lease. On success <see cref="Lease"/> is the extended lease. On a refusal nothing was
+/// changed, <see cref="ErrorCode"/> says why (<c>lease_taken</c>, <c>lease_lapsed</c>, <c>lease_not_held</c> for a file
+/// this device never held, <c>lease_stale</c>, or <c>not_found</c>), and <see cref="CurrentHolder"/> and
+/// <see cref="CurrentGeneration"/> describe the lease as it stands (the holder is null when nobody holds it).
+/// </summary>
+public sealed record RenewLeaseItem(
+    NodeId NodeId,
+    LeaseInfo? Lease,
+    string? ErrorCode,
+    DeviceId? CurrentHolder = null,
+    long CurrentGeneration = 0);
+
+/// <summary>One lease to renew and the generation the caller holds it at.</summary>
+public sealed record RenewLeaseEntry(NodeId NodeId, long Generation);
+
+/// <summary>Renews up to <see cref="DriveLimits.LeaseBatchMax"/> leases of one mount; see <see cref="RenewLeaseRequest"/>.</summary>
+public sealed record BatchRenewRequest(IReadOnlyList<RenewLeaseEntry> Items);
+
+/// <summary>One result per requested lease, in request order. The batch succeeds even when items are refused.</summary>
+public sealed record BatchRenewResponse(IReadOnlyList<RenewLeaseItem> Items);
