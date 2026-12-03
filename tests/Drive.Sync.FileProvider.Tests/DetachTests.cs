@@ -66,6 +66,27 @@ public sealed class DetachTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Detaching_returns_where_the_system_kept_changes_it_had_not_uploaded()
+    {
+        await AttachAsync();
+        _system.PreservedPath = "/kept/by/the/system";
+
+        var result = await _daemon.DetachAsync("m", CancellationToken.None);
+
+        Assert.Equal("/kept/by/the/system", result.PreservedPath);
+    }
+
+    [Fact]
+    public async Task Detaching_with_nothing_unsynced_returns_no_path()
+    {
+        await AttachAsync();
+
+        var result = await _daemon.DetachAsync("m", CancellationToken.None);
+
+        Assert.Null(result.PreservedPath);
+    }
+
+    [Fact]
     public async Task A_later_attach_lists_the_server_again_instead_of_uploading_anything()
     {
         await _server.SeedFileAsync(_mount.Id, "keep.txt", TestDevice.Random(500, 1));
