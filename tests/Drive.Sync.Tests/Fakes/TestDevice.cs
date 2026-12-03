@@ -100,7 +100,9 @@ public sealed class TestDevice : IAsyncDisposable
             TimeProvider = Clock,
         };
         _tweak?.Invoke(options);
-        var adapterOptions = new FolderAdapterOptions { ScanInterval = TimeSpan.FromMilliseconds(250) };
+        // Access times are taken as usable everywhere so the cold-file tests run the same on every file system; the
+        // probe that decides it for real has its own test.
+        var adapterOptions = new FolderAdapterOptions { ScanInterval = TimeSpan.FromMilliseconds(250), AccessTimes = true };
         _adapterTweak?.Invoke(adapterOptions);
         Adapters = new ScriptedAdapterFactory(new FolderAdapterFactory(adapterOptions))
         {

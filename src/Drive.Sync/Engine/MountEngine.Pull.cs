@@ -28,6 +28,7 @@ internal sealed partial class MountEngine
         }
 
         var lease = await AcquireLeaseAsync(node.NodeId, path, prefetched, ct).ConfigureAwait(false);
+        await StepAsync("download:leased", ct).ConfigureAwait(false);
         await HydrateAsync(node, path, lease, ct).ConfigureAwait(false);
     }
 
@@ -238,6 +239,17 @@ internal sealed partial class MountEngine
 
         if (node.Kind == NodeKind.File)
         {
+            while (wait && node.State == NodeState.Hydrating)
+            {
+                // A queued download of this file is under way. Waiting for it, rather than answering at once, is what
+                // keeps an open from being answered without content; afterwards the file is decided as it is then.
+                var gate = _hydrationGates.GetOrAdd(node.NodeId, _ => new SemaphoreSlim(1, 1));
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                gate.Release();
+                node = Store.GetNode(MountId, node.NodeId)
+                    ?? throw new SyncRequestException(ControlErrors.PathNotFound, $"'{path}' is not in this mount.");
+            }
+
             if (node.State == NodeState.Hot)
             {
                 var onDisk = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
@@ -280,7 +292,7 @@ internal sealed partial class MountEngine
             else if (node.State == NodeState.Hot)
             {
                 hydrated = true;
-                if (wait)
+                if (wait && LeaseNeedsCheckOnOpen(node))
                 {
                     await RefreshIfStaleAsync(node, path, ct).ConfigureAwait(false);
                 }
@@ -303,7 +315,7 @@ internal sealed partial class MountEngine
 
     private async Task HydrateNowAsync(NodeRow node, string path, CancellationToken ct)
     {
-        await _slots.WaitAsync(ct).ConfigureAwait(false);
+        await _interactiveSlots.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             var lease = await AcquireLeaseAsync(node.NodeId, path, null, ct).ConfigureAwait(false);
@@ -313,11 +325,19 @@ internal sealed partial class MountEngine
         }
         finally
         {
-            _slots.Release();
+            _interactiveSlots.Release();
         }
     }
 
-    /// <summary>A hot file's feed can lag; asking for the lease shows whether the server has a newer version.</summary>
+    /// <summary>
+    /// Opening a hot file is a read of what is on disk and needs no answer from the server while the lease is believed
+    /// good: the feed tells this device when it is not. Only a file whose lease may have lapsed (or was never recorded)
+    /// asks, to learn of a newer version the feed has not yet delivered. A refusal or an unreachable server leaves the
+    /// local copy in use: an upload by another device supersedes it through the feed, never by failing the open.
+    /// </summary>
+    private bool LeaseNeedsCheckOnOpen(NodeRow node) =>
+        !IsReader && Store.GetLeaseUntil(MountId, node.NodeId) <= _ctx.NowMs + (long)_ctx.Options.LeaseRenewBefore.TotalMilliseconds;
+
     private async Task RefreshIfStaleAsync(NodeRow node, string path, CancellationToken ct)
     {
         var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
@@ -326,7 +346,7 @@ internal sealed partial class MountEngine
             return;
         }
 
-        await _slots.WaitAsync(ct).ConfigureAwait(false);
+        await _interactiveSlots.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             var lease = await AcquireLeaseAsync(node.NodeId, path, null, ct).ConfigureAwait(false);
@@ -334,15 +354,19 @@ internal sealed partial class MountEngine
             {
                 await HydrateAsync(node, path, lease, ct).ConfigureAwait(false);
             }
+            else
+            {
+                RememberLease(node.NodeId, lease.ExpiresAt, lease.Generation);
+            }
         }
-        catch (Exception ex) when (Failure.IsOffline(ex))
+        catch (Exception ex) when (Failure.IsOffline(ex) || ex is PendingUploadException)
         {
-            // The file is already here and usable; staleness is only checked when the server can be asked.
+            // The file is already here and usable; staleness is only checked when the server can say.
             _log.LogInformation(ex, "Could not check whether {Path} is up to date; using the local copy.", path);
         }
         finally
         {
-            _slots.Release();
+            _interactiveSlots.Release();
         }
     }
 
@@ -467,6 +491,8 @@ internal sealed partial class MountEngine
     /// <summary>Evicts one clean, fully uploaded file and lets the server know the device no longer holds it.</summary>
     private async Task<bool> EvictNodeAsync(NodeId nodeId, CancellationToken ct, long? staleBeforeMs = null)
     {
+        var evictedGeneration = 0L;
+        var grantsBefore = _grants.GetValueOrDefault(nodeId);
         var done = await WithTreeLockAsync(async () =>
         {
             var row = Store.GetNode(MountId, nodeId);
@@ -488,6 +514,23 @@ internal sealed partial class MountEngine
                 return false;
             }
 
+            // The engine only sees opens that go through a pull; the platform sees every read. Only the platform's word
+            // that the file has not been used since the cutoff lets it go: a file it cannot vouch for stays.
+            if (staleBeforeMs is { } coldCutoff)
+            {
+                if (local.AccessedAt is not { } accessed)
+                {
+                    return false;
+                }
+
+                if (accessed.ToUnixTimeMilliseconds() >= coldCutoff)
+                {
+                    Store.Touch(MountId, nodeId, accessed.ToUnixTimeMilliseconds());
+                    return false;
+                }
+            }
+
+            evictedGeneration = Store.GetLeaseGeneration(MountId, nodeId);
             if (local.Exists && local.IsMaterialized)
             {
                 try
@@ -515,9 +558,27 @@ internal sealed partial class MountEngine
 
         if (done && !IsReader)
         {
+            await StepAsync("evict:released-tree", ct).ConfigureAwait(false);
             try
             {
-                await Api.ReleaseLeaseAsync(nodeId, ct).ConfigureAwait(false);
+                // Only the lease that was held when the copy went. A pull or a queued download of the same file since
+                // the eviction began has been granted it again, and the server cannot tell the two apart. Every lease
+                // request goes through the write gate and notes its grant there, so the look and the release, made
+                // inside the gate too, cannot fall either side of one.
+                await MountWriteAsync(
+                    async () =>
+                    {
+                        if (Store.GetNode(MountId, nodeId) is { State: NodeState.Placeholder }
+                            && Store.GetLeaseGeneration(MountId, nodeId) == evictedGeneration
+                            && _grants.GetValueOrDefault(nodeId) == grantsBefore)
+                        {
+                            await Api.ReleaseLeaseAsync(nodeId, ct).ConfigureAwait(false);
+                        }
+
+                        return 0;
+                    },
+                    0,
+                    ct).ConfigureAwait(false);
             }
             catch (DriveApiException ex)
             {
@@ -535,6 +596,11 @@ internal sealed partial class MountEngine
     /// <summary>Evicts clean, committed files not accessed within the cold-after age.</summary>
     public async Task<int> ColdSweepAsync(CancellationToken ct)
     {
+        if (!_adapter.ReportsAccess)
+        {
+            return 0;
+        }
+
         var cutoff = _ctx.NowMs - (long)_rules.ColdAfter.TotalMilliseconds;
         var evicted = 0;
         foreach (var row in Store.ListHotFilesOlderThan(MountId, cutoff, 1000))

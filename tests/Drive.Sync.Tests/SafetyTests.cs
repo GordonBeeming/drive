@@ -81,6 +81,9 @@ public sealed class SafetyTests : IAsyncLifetime
 
         await TestDevice.EventuallyAsync(
             () => files.All(f => VersionOf(f.Path) == 1 && device.StateOf(f.Path) == "hot"), "the files to be uploaded and clean");
+
+        // A file is clean a moment before its transfer row is completed; start from an empty queue.
+        await TestDevice.EventuallyAsync(() => StatusOf(device).QueueDepth == 0, "the upload queue to drain");
     }
 
     private static string? ConflictCopyOf(TestDevice device, string folder, string pattern) =>

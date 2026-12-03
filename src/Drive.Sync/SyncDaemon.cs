@@ -530,6 +530,9 @@ public sealed class SyncDaemon : IAsyncDisposable
         };
     }
 
+    /// <summary>The engine of an attached mount, for tests that drive one step by step.</summary>
+    internal MountEngine EngineFor(string mount) => FindEngine(mount);
+
     private MountEngine FindEngine(string mount)
     {
         lock (_engines)

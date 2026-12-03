@@ -50,6 +50,10 @@ public sealed record LocalEntry(string Path, NodeKind Kind, bool IsMaterialized)
 /// <param name="MovedTo">Set on a missing path when the file that was there has been found at this other path.</param>
 /// <param name="Generation">An opaque token naming exactly which content is at the path now: equal tokens mean the same
 /// bytes. Null when the adapter cannot say. The engine hands it back to <see cref="IPlatformAdapter.MarkCleanAsync(string, ContentHash, string?, CancellationToken)"/>.</param>
+/// <param name="AccessedAt">When the platform last recorded the file's content being used, UTC. Null when the adapter cannot
+/// say for this file. Only read from an adapter that declares <see cref="IPlatformAdapter.ReportsAccess"/>: the cold sweep
+/// asks for it immediately before evicting and evicts only a file whose time is known and older than the cutoff, so a file
+/// in use is never taken for a cold one by the engine's own timestamp.</param>
 /// <param name="Unavailable">Set on a path that was not seen because something on the way cannot be read right now
 /// (permissions, an I/O error, a volume going away). Such a path is unknown, never absent: nothing is deleted for it.</param>
 public sealed record LocalState(
@@ -62,7 +66,8 @@ public sealed record LocalState(
     string? MovedFrom = null,
     string? MovedTo = null,
     string? Generation = null,
-    bool Unavailable = false)
+    bool Unavailable = false,
+    DateTimeOffset? AccessedAt = null)
 {
     /// <summary>The state of a path with nothing at it.</summary>
     public static LocalState Missing { get; } = new(false, NodeKind.File, false, false, 0, default);
@@ -123,7 +128,10 @@ public enum LocalEventKind
     /// </summary>
     OpenedCold = 4,
 
-    /// <summary>A materialised file was read. Optional; it keeps the file from being evicted as cold.</summary>
+    /// <summary>
+    /// A materialised file was read. Optional: it moves the engine's own record of the file's use forward, which only
+    /// decides which files the cold sweep looks at. What decides eviction is <see cref="LocalState.AccessedAt"/>.
+    /// </summary>
     Accessed = 5,
 }
 
@@ -186,6 +194,14 @@ public interface IPlatformAdapter : IAsyncDisposable
     /// file system that tells them apart returns the name unchanged.
     /// </summary>
     string NameKey(string name) => name.Normalize(NormalizationForm.FormC).ToUpperInvariant();
+
+    /// <summary>
+    /// Whether this adapter fills <see cref="LocalState.AccessedAt"/> for materialised files with when they were last
+    /// used. The engine evicts files that have not been used within the cold-after age only for an adapter that says so;
+    /// one that cannot tell (the default) keeps its files until the user evicts them, because a timestamp only the engine
+    /// keeps sees opens through the engine and misses every read an application makes.
+    /// </summary>
+    bool ReportsAccess => false;
 
     /// <summary>
     /// Makes <paramref name="spec"/> visible as a placeholder (a folder as a real folder) without any content.

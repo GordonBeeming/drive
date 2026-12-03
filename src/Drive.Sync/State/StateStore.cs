@@ -487,6 +487,16 @@ internal sealed class StateStore : IDisposable
         }
     }
 
+    /// <summary>When the lease on the file lapses (unix ms), 0 when unknown.</summary>
+    public long GetLeaseUntil(MountId mountId, NodeId nodeId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT lease_until FROM nodes WHERE mount_id = @m AND node_id = @n", ("m", mountId), ("n", nodeId));
+            return cmd.ExecuteScalar() is { } v and not DBNull ? Convert.ToInt64(v, CultureInfo.InvariantCulture) : 0;
+        }
+    }
+
     /// <summary>Remembers the generation of the lease just granted; it never goes down.</summary>
     public void SetLeaseGeneration(MountId mountId, NodeId nodeId, long generation)
     {
