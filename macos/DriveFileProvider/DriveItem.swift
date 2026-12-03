@@ -43,6 +43,10 @@ final class DriveItem: NSObject, NSFileProviderItem {
         }
     }
 
+    // The system only evicts an item that is uploaded, and an item with a save the daemon has not sent yet is not.
+    var isUploaded: Bool { wire.uploaded ?? true }
+    var isUploading: Bool { wire.uploaded == false }
+
     // Explicit so eviction is not refused by an inherited "keep downloaded" policy.
     var contentPolicy: NSFileProviderContentPolicy { .downloadLazily }
 

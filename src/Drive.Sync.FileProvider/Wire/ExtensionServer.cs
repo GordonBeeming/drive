@@ -271,8 +271,9 @@ internal sealed class ExtensionServer : IAsyncDisposable
         }
 
         _log.LogDebug(
-            "Request {Id} {Op} domain={Domain} item={Item} parent={Parent} name={Name} payload={Payload}",
-            request.Id, request.Op, request.Domain, request.Item, request.Parent, request.Name, request.Payload);
+            "Request {Id} {Op} domain={Domain} item={Item} parent={Parent} name={Name} payload={Payload} fields={Fields}",
+            request.Id, request.Op, request.Domain, request.Item, request.Parent, request.Name, request.Payload,
+            request.Fields is null ? "-" : string.Join(',', request.Fields));
         IDomainRequestHandler? handler;
         lock (_handlers)
         {

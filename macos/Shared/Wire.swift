@@ -26,6 +26,8 @@ public struct WireItem: Codable, Sendable, Equatable {
     public var contentVersion: String
     /// Opaque; changes whenever name, parent or other metadata changes.
     public var metaVersion: String
+    /// False while the daemon holds content of this item that the server does not have yet. Absent means uploaded.
+    public var uploaded: Bool?
 
     public enum Kind: String, Codable, Sendable {
         case file
@@ -73,6 +75,8 @@ public struct WireRequest: Codable, Sendable {
     /// On create of a file: whether the system handed over content. It does not for a dataless re-import, and a new
     /// file made from no content would be uploaded as an empty one.
     public var hasContents: Bool?
+    /// On modify with "lastUsed": when the user last used the item, seconds since the Unix epoch.
+    public var lastUsed: Double?
     /// Names of the fields a modify changes: "contents", "name", "parent", "mtime".
     public var fields: [String]?
     /// Number of raw bytes that follow the header.

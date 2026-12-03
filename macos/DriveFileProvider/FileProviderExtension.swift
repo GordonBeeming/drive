@@ -170,6 +170,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 names.append("mtime")
                 wire.mtime = (item.contentModificationDate ?? nil)?.timeIntervalSince1970
             }
+            if changedFields.contains(.lastUsedDate) {
+                names.append("lastUsed")
+                wire.lastUsed = (item.lastUsedDate ?? nil)?.timeIntervalSince1970
+            }
             wire.fields = names
             let upload = changedFields.contains(.contents) ? newContents : nil
             if changedFields.contains(.contents) && upload == nil {
