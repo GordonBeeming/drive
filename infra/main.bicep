@@ -60,20 +60,13 @@ param cloudflaredImageDigest string
 @description('Cron expression, in UTC, for the nightly sweep.')
 param sweepCron string = '0 17 * * *'
 
-// The API believes CF-Connecting-IP only when the TCP peer is inside one of these ranges. The apps
-// subnet is always trusted. Microsoft documents that a workload profiles environment reserves the
-// 100.100.x.x ranges below for its own pod and service networks
-// (https://learn.microsoft.com/en-us/azure/container-apps/custom-virtual-networks), which is where the
-// ingress proxy is most likely to reach the container from. Microsoft does not state the source address
-// an app sees, so docs/deploy.md has a first-deployment step that reads the logged peer and narrows or
-// corrects this list.
-@description('Platform-internal ranges trusted as the ingress proxy, in addition to the apps subnet. Correct it from the peer address the API logs on the first deployment.')
-param trustedProxyPlatformCidrs array = [
-  '100.100.0.0/17'
-  '100.100.128.0/19'
-  '100.100.160.0/19'
-  '100.100.192.0/19'
-]
+// The API believes CF-Connecting-IP only when the rightmost X-Forwarded-For entry is inside one of these
+// ranges. Container Apps sets that entry itself, so a caller can not forge it
+// (https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview), and for traffic from the
+// tunnel it is the cloudflared replica, which lives in the apps subnet. The subnet is always trusted;
+// Microsoft does not document the TCP peer address an app sees, so that is not what the API relies on.
+@description('Extra ranges trusted as the sender of the request, besides the apps subnet. Normally empty; widen it only after reading what the API logs on the first deployment.')
+param additionalTrustedProxyCidrs array = []
 
 // ---------------------------------------------------------------------------------------------
 // Data
@@ -307,7 +300,7 @@ module api 'modules/api-app.bicep' = {
     blobEndpoint: storage.outputs.blobEndpoint
     // Only workloads of this environment can send from these ranges, and Cloudflare overwrites
     // CF-Connecting-IP at its edge, so a client cannot supply the header through the tunnel.
-    trustedProxyCidrs: concat([network.outputs.appsSubnetPrefix], trustedProxyPlatformCidrs)
+    trustedProxyCidrs: concat([network.outputs.appsSubnetPrefix], additionalTrustedProxyCidrs)
   }
 }
 

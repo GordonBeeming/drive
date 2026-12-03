@@ -18,8 +18,10 @@ param sweepJobName string
 @description('Console text the sweep prints when a run finishes.')
 param sweepSuccessMarker string = 'Sweep done'
 
-@description('Reasons the platform records when a job execution fails or times out.')
-param failureReasons array = ['BackoffLimitExceeded', 'DeadlineExceeded', 'Failed']
+// Microsoft documents no values for the system log's Reason column, so failures are matched on a line
+// the migrator itself prints whenever a verb exits non-zero. Change it only together with that line.
+@description('Console text the migrator prints when a job (migrate, cutover or sweep) exits with an error.')
+param failureMarker string = 'Job failed'
 
 // Both tables have a JobName column (checked against the Azure Monitor table reference), so these
 // filters are valid. isfuzzy keeps the rule valid in a workspace that has not received a row for a table
@@ -41,22 +43,20 @@ var sweepQuery = join([
   '| project SuccessCount = iff(now() < datetime(${sweepJobCreatedAt}) + 2d, 1, Successes)'
 ], '\n')
 
-var quotedReasons = join(map(failureReasons, r => '\'${r}\''), ', ')
-
 var migrateQuery = join([
   'union isfuzzy=true'
-  '  (ContainerAppSystemLogs | where Reason in (${quotedReasons}) and JobName in (\'${migrateJobName}\', \'${cutoverJobName}\')),'
-  '  (datatable(TimeGenerated: datetime, Reason: string)[])'
+  '  (ContainerAppConsoleLogs | where Log has \'${failureMarker}\' and JobName in (\'${migrateJobName}\', \'${cutoverJobName}\')),'
+  '  (datatable(TimeGenerated: datetime, Log: string)[])'
   '| where TimeGenerated > ago(15m)'
-  '| summarize FailureCount = countif(isnotempty(Reason))'
+  '| summarize FailureCount = countif(isnotempty(Log))'
 ], '\n')
 
 var sweepFailedQuery = join([
   'union isfuzzy=true'
-  '  (ContainerAppSystemLogs | where Reason in (${quotedReasons}) and JobName == \'${sweepJobName}\'),'
-  '  (datatable(TimeGenerated: datetime, Reason: string)[])'
+  '  (ContainerAppConsoleLogs | where Log has \'${failureMarker}\' and JobName == \'${sweepJobName}\'),'
+  '  (datatable(TimeGenerated: datetime, Log: string)[])'
   '| where TimeGenerated > ago(15m)'
-  '| summarize FailureCount = countif(isnotempty(Reason))'
+  '| summarize FailureCount = countif(isnotempty(Log))'
 ], '\n')
 
 var actions = empty(actionGroupId) ? [] : [actionGroupId]

@@ -72,7 +72,7 @@ Copy `infra/main.bicepparam` to `infra/main.<env>.bicepparam` and replace each `
 | `vnetAddressPrefix` | Optional. Default `10.42.0.0/24`; use another range if it overlaps a network you peer with later. |
 | `enableDefenderForStorage` | `false` by default. |
 | `alertEmail` | Optional. Without it the alerts exist but notify nobody. |
-| `trustedProxyPlatformCidrs` | Optional. Ranges the API trusts as the ingress proxy besides the apps subnet. The default is the four `100.100.x.x` ranges Microsoft reserves for a workload profiles environment. Correct it in step 10b. |
+| `additionalTrustedProxyCidrs` | Optional, empty by default. Ranges the API trusts as the sender of a request besides the apps subnet. Change it only after step 10b. |
 
 The five secrets are read from environment variables, so they never sit in a file. A variable that is unset or empty means "leave the stored secret alone".
 
@@ -221,11 +221,11 @@ az containerapp job start -g <resourceGroupName> -n <sweepJobName>
 
 The nightly schedule is `sweepCron`, in UTC.
 
-## 10b. First-deployment checklist: the proxy range
+## 10b. First-deployment checklist: the trusted sender range
 
-The API trusts the `CF-Connecting-IP` header only from the ranges in `Drive:RateLimit:TrustedProxies`, and Microsoft does not document which source address an app sees. Check it on the first deployment of each environment, before anything depends on per-client rate limits.
+The API believes the `CF-Connecting-IP` header only when the rightmost `X-Forwarded-For` entry is inside `Drive:RateLimit:TrustedProxies` (the apps subnet, plus `additionalTrustedProxyCidrs`). Check it on the first deployment of each environment, before anything depends on per-client rate limits.
 
-1. Send a request through the tunnel (step 10), then read the peer address the API logged on its first request after start-up. In Log Analytics, with `<apiAppName>` from the outputs:
+1. Send a request through the tunnel (step 10), then read what the API logged about the sender on its first request after start-up. In Log Analytics, with `<apiAppName>` from the outputs:
 
    ```kusto
    ContainerAppConsoleLogs
@@ -235,8 +235,8 @@ The API trusts the `CF-Connecting-IP` header only from the ranges in `Drive:Rate
    | take 20
    ```
 
-2. The line says the peer address and whether it matched a trusted proxy. If it says it did not, the peer is outside the list. Set `trustedProxyPlatformCidrs` in the parameter file to the smallest range that contains the logged address (the apps subnet is always added), deploy again, and read the log after the next start-up.
-3. An IPv4 peer may be logged as `::ffff:a.b.c.d` (an IPv4-mapped IPv6 address); the CIDR is the IPv4 one.
+2. The line gives the TCP peer, the rightmost `X-Forwarded-For` entry and whether it matched a trusted range. The entry should be cloudflared's address, inside the apps subnet. If it matched nothing, set `additionalTrustedProxyCidrs` to the smallest range that contains it, deploy again, and read the log after the next start-up.
+3. An IPv4 address may be logged as `::ffff:a.b.c.d` (IPv4-mapped IPv6); the CIDR is the IPv4 one.
 
 ## 11. The next environment
 
@@ -294,16 +294,16 @@ These need a real deployment to confirm, so check them on the `dev` run.
 
 - **Deny-all NSGs on the apps subnet.** The rules follow [Microsoft's list for workload profiles environments](https://learn.microsoft.com/en-us/azure/container-apps/firewall-integration). Microsoft warns that deny rules can interrupt the platform. If the environment fails to provision or the apps do not start, read the environment's system logs and the NSG rule counters in the workspace to find what was blocked, then add the missing rule by name.
 - **VNet flow logs and Container Apps.** The [VNet flow logs overview](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-overview) lists Azure Container Apps as an incompatible service. The flow log is deployed as asked, but it may record nothing for traffic that starts in the apps subnet. NSG diagnostic logs and the endpoint subnets' flow records still apply.
-- **Job alerts.** The queries read Container Apps console and system logs, because jobs expose no result metrics. The [Azure Monitor table reference](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/tables/containerappsystemlogs) lists `JobName`, `Reason` and `ReplicaName` for `ContainerAppSystemLogs`, and [`JobName`, `ContainerGroupName` and `Log`](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/tables/containerappconsolelogs) for `ContainerAppConsoleLogs`, so the columns the queries use exist. What the references do not give is the list of `Reason` values for a failed job execution; `BackoffLimitExceeded`, `DeadlineExceeded` and `Failed` (the Kubernetes job reasons) are assumed. Because `isfuzzy=true` silently drops a leg whose column is wrong, run each alert's query by hand in the workspace after the first failed and first successful run and confirm it returns rows; start the migrate job with an unpullable image once on `dev` to produce a failure and read its `Reason`. The sweep alert looks for the line `Sweep done` (the start of what `SweepCommand` logs when a run finishes) in the console output. It does not fire during the first two days of a new sweep job, so a new environment is not flagged before its first nightly run. The age comes from the job's `systemData.createdAt`, read at deployment time; if the first deployment rejects that reference, remove the `sweepJobCreatedAt` parameter from the alerts module.
+- **Job alerts.** The queries read Container Apps console logs, because jobs expose no result metrics. The [Azure Monitor table reference](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/tables/containerappconsolelogs) lists `JobName`, `ContainerGroupName` and `Log` for `ContainerAppConsoleLogs` (it has no `ReplicaName`); `ContainerAppSystemLogs` has `JobName`, `ReplicaName` and `Reason`, but [Microsoft documents no `Reason` values](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/tables/containerappsystemlogs). The failure alerts therefore match the line `Job failed` that the migrator prints when a verb exits with an error (`failureMarker` in `infra/modules/alerts.bicep`), and the sweep alert looks for `Sweep done`. Because `isfuzzy=true` silently drops a leg whose column is wrong, run each alert's query by hand in the workspace after the first failed and first successful run and confirm it returns rows. The sweep alert does not fire during the first two days of a new sweep job, so a new environment is not flagged before its first nightly run; the age comes from the job's `systemData.createdAt`, read at deployment time, and if the first deployment rejects that reference, remove the `sweepJobCreatedAt` parameter from the alerts module.
 - **Flow log storage with shared key disabled.** The flow log account allows trusted Microsoft services only. If Network Watcher can not write to it, set `allowSharedKeyAccess` to `true` on that one account.
 
 ## Client address behind the tunnel
 
 The API rate-limits by client address and believes the `CF-Connecting-IP` header only from addresses listed in `Drive:RateLimit:TrustedProxies`. In Azure the request reaches the API through the Container Apps environment's ingress proxy, with cloudflared in front of it.
 
-What the documentation says, and what it leaves out. [Microsoft's custom virtual network page](https://learn.microsoft.com/en-us/azure/container-apps/custom-virtual-networks) says a workload profiles environment reserves `100.100.0.0/17`, `100.100.128.0/19`, `100.100.160.0/19` and `100.100.192.0/19` for its own use, and the [ingress page](https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview) says only the rightmost `X-Forwarded-For` entry is provided by Container Apps. Neither page states the TCP source address an app sees from the ingress proxy. The proxy's pods most likely sit in the reserved `100.100.x.x` ranges rather than the infrastructure subnet, so `main.bicep` trusts both: the apps subnet, and the `trustedProxyPlatformCidrs` parameter whose default is those four ranges. Step 10b reads the real peer address from the API's log and corrects the list.
+What the documentation says, and what it leaves out. The [ingress page](https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview) says "Only the rightmost IP is provided by Azure Container Apps. Any other values must be validated by the user to prevent IP spoofing." for `X-Forwarded-For`. No Microsoft networking page states the TCP source address an app sees from the ingress proxy in a workload profiles environment with a custom VNet; the [custom virtual network page](https://learn.microsoft.com/en-us/azure/container-apps/custom-virtual-networks) only says such an environment reserves `100.100.0.0/17`, `100.100.128.0/19`, `100.100.160.0/19` and `100.100.192.0/19`. So the API does not rely on the TCP peer. It believes `CF-Connecting-IP` only when the rightmost `X-Forwarded-For` entry, which Container Apps sets, is the address of whatever connected to the ingress, and for tunnel traffic that is the cloudflared replica in the apps subnet. `main.bicep` trusts the apps subnet plus `additionalTrustedProxyCidrs`. Step 10b reads the logged addresses and corrects the list.
 
-Trusting these ranges lets any workload in this environment set the header, because its requests also reach the API through the same ingress. Only `drive` workloads run in the environment: cloudflared, the API, and the migrate, cutover and sweep jobs, and the jobs never call the API. That is the limit of the guarantee, so do not deploy anything else into this environment. Cloudflare overwrites `CF-Connecting-IP` at its edge, so a client cannot supply the header through the tunnel. The setting names are `Drive__RateLimit__TrustedProxies__0`, `__1` and so on, one per CIDR, in the order the apps subnet then the platform ranges.
+Trusting the apps subnet lets any workload in this environment set the header, because its requests also reach the API through the same ingress. Only `drive` workloads run in the environment: cloudflared, the API, and the migrate, cutover and sweep jobs, and the jobs never call the API. That is the limit of the guarantee, so do not deploy anything else into this environment. Cloudflare overwrites `CF-Connecting-IP` at its edge, so a client cannot supply the header through the tunnel. The setting names are `Drive__RateLimit__TrustedProxies__0`, `__1` and so on, one per CIDR; the apps subnet is first.
 
 ## Upgrading an environment deployed earlier
 
