@@ -49,6 +49,9 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
     public string? EvictFailure { get; set; }
 
+    /// <summary>Where the system says it kept unsynced changes when a domain is removed; null when there were none.</summary>
+    public string? PreservedPath { get; set; }
+
     /// <summary>Runs while the system is taking a file's bytes, where a save the system delivers can interleave.</summary>
     public Func<Task>? DuringEvict { get; set; }
 
@@ -104,7 +107,7 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
     public Task<string?> RemoveDomainAsync(string domain, CancellationToken cancellationToken)
     {
         DomainsRemoved.Add(domain);
-        return Task.FromResult<string?>(null);
+        return Task.FromResult(PreservedPath);
     }
 
     public Task<string?> GetDomainPathAsync(string domain, CancellationToken cancellationToken) =>
