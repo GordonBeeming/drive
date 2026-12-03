@@ -28,6 +28,9 @@ public sealed record SweepReport
 
     public int BlobsRemoved { get; set; }
 
+    /// <summary>Blobs found by listing the store that no chunk row refers to, left by packs that failed after storing them.</summary>
+    public int OrphanBlobsRemoved { get; set; }
+
     /// <summary>True when another sweep held the lock and this one did nothing.</summary>
     public bool Skipped { get; set; }
 }
@@ -81,6 +84,7 @@ public sealed class SweepCommand(
                 await PurgeDeletedNodesAsync(report, ct).ConfigureAwait(false);
                 await RemoveFinishedSessionsAsync(report, ct).ConfigureAwait(false);
                 await CollectChunksAsync(report, ct).ConfigureAwait(false);
+                await CollectOrphanBlobsAsync(report, ct).ConfigureAwait(false);
             }
             finally
             {
@@ -95,7 +99,7 @@ public sealed class SweepCommand(
         logger.LogInformation(
             "Sweep done: {SessionsExpired} sessions expired, {LeasesRemoved} leases removed, {ChangesPruned} changes pruned, "
             + "{VersionsPruned} versions pruned, {NodesPurged} nodes purged, {SessionsRemoved} sessions removed, "
-            + "{ChunksRemoved} chunk rows and {BlobsRemoved} blobs removed",
+            + "{ChunksRemoved} chunk rows, {BlobsRemoved} blobs and {OrphanBlobsRemoved} orphan blobs removed",
             report.SessionsExpired,
             report.LeasesRemoved,
             report.ChangesPruned,
@@ -103,7 +107,8 @@ public sealed class SweepCommand(
             report.NodesPurged,
             report.SessionsRemoved,
             report.ChunksRemoved,
-            report.BlobsRemoved);
+            report.BlobsRemoved,
+            report.OrphanBlobsRemoved);
         return report;
     }
 
@@ -382,6 +387,59 @@ public sealed class SweepCommand(
             {
                 // Every candidate was claimed again before the delete; nothing more to do this run.
                 return;
+            }
+        }
+    }
+
+    private sealed class PresentRow
+    {
+        public Guid MountId { get; set; }
+
+        public string Sha256 { get; set; } = string.Empty;
+    }
+
+    /// <summary>
+    /// A chunk pack stores its blobs first and inserts the rows last, so a pack that fails or is cancelled in between
+    /// leaves blobs the database never heard of, which the row-driven collection above cannot see. This lists the store
+    /// instead and removes blobs with no row. Only blobs older than the minimum chunk age are looked at, so a pack still
+    /// in flight is safe, and the delete is conditional on the blob not having been rewritten since the listing.
+    /// </summary>
+    private async Task CollectOrphanBlobsAsync(SweepReport report, CancellationToken ct)
+    {
+        var cutoff = clock.GetUtcNow().AddHours(-_o.MinChunkAgeHours);
+        var batch = new List<StoredChunkBlob>(_o.BatchSize);
+        await foreach (var blob in chunks.ListOlderThanAsync(cutoff, ct).ConfigureAwait(false))
+        {
+            batch.Add(blob);
+            if (batch.Count >= _o.BatchSize)
+            {
+                await RemoveOrphansAsync(batch, cutoff, report, ct).ConfigureAwait(false);
+                batch.Clear();
+            }
+        }
+
+        if (batch.Count > 0)
+        {
+            await RemoveOrphansAsync(batch, cutoff, report, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task RemoveOrphansAsync(List<StoredChunkBlob> batch, DateTimeOffset cutoff, SweepReport report, CancellationToken ct)
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(batch.Select(b => new { m = b.MountId, h = b.Hash.Hex }));
+        var present = (await db.Database.SqlQuery<PresentRow>($"""
+            SELECT c.MountId, c.Sha256
+            FROM Chunks c
+            JOIN OPENJSON({json}) WITH (m uniqueidentifier '$.m', h char(64) '$.h') j ON c.MountId = j.m AND c.Sha256 = j.h
+            """).ToListAsync(ct).ConfigureAwait(false))
+            .Select(r => (r.MountId, r.Sha256))
+            .ToHashSet();
+
+        foreach (var blob in batch.Where(b => !present.Contains((b.MountId, b.Hash.Hex))))
+        {
+            if (await chunks.DeleteIfOlderThanAsync(blob.MountId, blob.Hash, cutoff, ct).ConfigureAwait(false))
+            {
+                report.OrphanBlobsRemoved++;
             }
         }
     }

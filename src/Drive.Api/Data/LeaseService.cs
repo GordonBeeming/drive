@@ -72,7 +72,7 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
         var results = new List<LeaseOutcome>(nodeIds.Count);
         foreach (var nodeId in nodeIds)
         {
-            results.Add(await GrantOneAsync(txn, set, nodeId, deviceId, ct).ConfigureAwait(false));
+            results.Add(GrantOne(txn, set, nodeId, deviceId));
         }
 
         await FlushAsync(txn, set, ct).ConfigureAwait(false);
@@ -108,8 +108,68 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
         }
     }
 
+    /// <summary>
+    /// Extends leases the device already holds at the generation it presents, and changes nothing else: a renewal can
+    /// neither grant a lease nor take one, and a refusal says why and leaves every row as it was.
+    /// </summary>
+    public async Task<IReadOnlyList<RenewLeaseItem>> RenewAsync(
+        MountTxn txn,
+        IReadOnlyList<(Guid NodeId, long Generation)> entries,
+        Guid deviceId,
+        CancellationToken ct)
+    {
+        var set = await LoadAsync(txn, entries.Select(e => e.NodeId).ToList(), ct).ConfigureAwait(false);
+        var expires = txn.Now.AddHours(options.Value.LeaseHours);
+        var results = new List<RenewLeaseItem>(entries.Count);
+        foreach (var (nodeId, presented) in entries)
+        {
+            var id = NodeId.From(nodeId);
+            if (!set.Nodes.TryGetValue(nodeId, out var node))
+            {
+                results.Add(new RenewLeaseItem(id, null, ErrorCodes.NotFound));
+                continue;
+            }
+
+            if (node.Kind != NodeKind.File)
+            {
+                results.Add(new RenewLeaseItem(id, null, ErrorCodes.InvalidRequest));
+                continue;
+            }
+
+            var current = node.LeaseGeneration;
+            if (!set.Leases.TryGetValue(nodeId, out var lease))
+            {
+                // Generation 0 means the file was never leased at all; anything above it was held and has since lapsed or been released.
+                results.Add(new RenewLeaseItem(id, null, current == 0 ? ErrorCodes.LeaseNotHeld : ErrorCodes.LeaseLapsed, null, current));
+                continue;
+            }
+
+            if (lease.DeviceId != deviceId)
+            {
+                results.Add(new RenewLeaseItem(id, null, ErrorCodes.LeaseTaken, DeviceId.From(lease.DeviceId), current));
+                continue;
+            }
+
+            if (current != presented)
+            {
+                results.Add(new RenewLeaseItem(id, null, ErrorCodes.LeaseStale, DeviceId.From(lease.DeviceId), current));
+                continue;
+            }
+
+            // A declared lease runs to its upload's expiry, which the upload routes move.
+            if (lease.State == LeaseState.Held)
+            {
+                lease.ExpiresAt = expires;
+            }
+
+            results.Add(new RenewLeaseItem(id, ToInfo(set, node, lease, null), null, DeviceId.From(lease.DeviceId), current));
+        }
+
+        return results;
+    }
+
     /// <summary>Grants, renews or takes the lease on one node of the workset, writing a <c>LeaseRevoked</c> when it is taken.</summary>
-    public async Task<LeaseOutcome> GrantOneAsync(MountTxn txn, LeaseWorkset set, Guid nodeId, Guid deviceId, CancellationToken ct)
+    public LeaseOutcome GrantOne(MountTxn txn, LeaseWorkset set, Guid nodeId, Guid deviceId)
     {
         if (!set.Nodes.TryGetValue(nodeId, out var node))
         {
