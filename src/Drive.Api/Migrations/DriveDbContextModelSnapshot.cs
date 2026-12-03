@@ -521,6 +521,15 @@ partial class DriveDbContextModelSnapshot : ModelSnapshot
                 b.Property<Guid>("FamilyId")
                     .HasColumnType("uniqueidentifier");
 
+                b.Property<DateTimeOffset?>("LastReplayAt")
+                    .HasColumnType("datetimeoffset");
+
+                b.Property<string>("RotatedFromAddress")
+                    .HasColumnType("nvarchar(max)");
+
+                b.Property<int>("ReplayCount")
+                    .HasColumnType("int");
+
                 b.Property<DateTimeOffset?>("RevokedAt")
                     .HasColumnType("datetimeoffset");
 

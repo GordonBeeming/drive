@@ -5,7 +5,9 @@ using Drive.Api.Tests.Infrastructure;
 using Drive.Contracts;
 using Drive.Contracts.Errors;
 using Microsoft.Data.SqlClient;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace Drive.Api.Tests;
@@ -261,5 +263,129 @@ public sealed class ReviewFiveTests
         var (refused, refusedError) = await RunVerbAsync(null, connection, OpsHost.CutoverVerb);
         Assert.Equal(1, refused);
         Assert.StartsWith($"{OpsConsole.FailureMarker}: {OpsHost.CutoverVerb} exited with code 1", refusedError, StringComparison.Ordinal);
+    }
+
+    // ---- a replay inside the refresh grace is counted, logged, capped and tied to its address ----
+
+    private sealed class CaptureProvider(List<string> lines) : ILoggerProvider
+    {
+        public ILogger CreateLogger(string categoryName) => new Sink(categoryName, lines);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class Sink(string category, List<string> lines) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                if (category.EndsWith("TokenService", StringComparison.Ordinal))
+                {
+                    lock (lines)
+                    {
+                        lines.Add($"{logLevel}: {formatter(state, exception)}");
+                    }
+                }
+            }
+        }
+    }
+
+    private static ApiClient FromAddress(HttpClient http, string address)
+    {
+        var client = new ApiClient(http);
+        client.Http.DefaultRequestHeaders.Add(ClientAddress.TunnelHeader, address);
+        return client;
+    }
+
+    private static Dictionary<string, string?> TrustEveryone() => new()
+    {
+        ["Drive:RateLimit:TrustedProxies:0"] = "0.0.0.0/0",
+        ["Drive:RateLimit:PermitPerMinute"] = "100000",
+        ["Drive:RateLimit:AnonymousPermitPerMinute"] = "100000",
+    };
+
+    [Fact]
+    public async Task A_replay_inside_the_grace_is_counted_logged_and_the_third_one_revokes_the_family()
+    {
+        await using var f = new ApiFactory(TrustEveryone());
+        await ((IAsyncLifetime)f).InitializeAsync();
+        var lines = new List<string>();
+        using var logged = f.WithWebHostBuilder(host => host.ConfigureServices(services => services.AddSingleton<ILoggerProvider>(new CaptureProvider(lines))));
+        var user = await TestUser.CreateAsync(f);
+        var client = FromAddress(logged.CreateClient(), "198.51.100.1");
+        var first = user.Tokens.RefreshToken;
+        var second = await client.PostAsync<Drive.Contracts.Auth.TokenResponse>(Routes.Refresh, new Drive.Contracts.Auth.RefreshRequest(first));
+
+        var again = await client.PostAsync<Drive.Contracts.Auth.TokenResponse>(Routes.Refresh, new Drive.Contracts.Auth.RefreshRequest(first));
+        Assert.Equal(second.RefreshToken, again.RefreshToken);
+        var row = f.WithDb(db => db.RefreshTokens.Single(t => t.UserId == user.UserId.Value && t.UsedAt != null && t.SuccessorId != null && t.ReplayCount > 0));
+        Assert.Equal(1, row.ReplayCount);
+        Assert.NotNull(row.LastReplayAt);
+        var line = Assert.Single(lines, l => l.Contains("shown again", StringComparison.Ordinal));
+        Assert.StartsWith("Warning:", line, StringComparison.Ordinal);
+        Assert.Contains(user.DeviceId.Value.ToString("D"), line, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("198.51.100.1", line, StringComparison.Ordinal);
+
+        // A second replay is still what a lost response and one retry can explain.
+        await client.PostAsync<Drive.Contracts.Auth.TokenResponse>(Routes.Refresh, new Drive.Contracts.Auth.RefreshRequest(first));
+
+        // The third is a second holder of the token: refused, and the whole family is revoked.
+        await client.ExpectAsync(HttpMethod.Post, Routes.Refresh, 401, ErrorCodes.Unauthorized, new Drive.Contracts.Auth.RefreshRequest(first));
+        Assert.Equal(0, f.WithDb(db => db.RefreshTokens.Count(t => t.UserId == user.UserId.Value && t.DeviceId == user.DeviceId.Value && t.RevokedAt == null)));
+        await client.ExpectAsync(HttpMethod.Post, Routes.Refresh, 401, ErrorCodes.Unauthorized, new Drive.Contracts.Auth.RefreshRequest(second.RefreshToken));
+        Assert.Contains(lines, l => l.Contains("family revoked", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_replay_from_another_address_than_the_rotation_revokes_the_family_at_once()
+    {
+        await using var f = new ApiFactory(TrustEveryone());
+        await ((IAsyncLifetime)f).InitializeAsync();
+        var user = await TestUser.CreateAsync(f);
+        var owner = FromAddress(f.CreateClient(), "198.51.100.1");
+        var thief = FromAddress(f.CreateClient(), "203.0.113.77");
+        var first = user.Tokens.RefreshToken;
+        var second = await owner.PostAsync<Drive.Contracts.Auth.TokenResponse>(Routes.Refresh, new Drive.Contracts.Auth.RefreshRequest(first));
+
+        await thief.ExpectAsync(HttpMethod.Post, Routes.Refresh, 401, ErrorCodes.Unauthorized, new Drive.Contracts.Auth.RefreshRequest(first));
+
+        Assert.Equal(0, f.WithDb(db => db.RefreshTokens.Count(t => t.UserId == user.UserId.Value && t.DeviceId == user.DeviceId.Value && t.RevokedAt == null)));
+        await owner.ExpectAsync(HttpMethod.Post, Routes.Refresh, 401, ErrorCodes.Unauthorized, new Drive.Contracts.Auth.RefreshRequest(second.RefreshToken));
+    }
+
+    // ---- a key of their own for refresh tokens ----
+
+    [Fact]
+    public async Task With_a_derivation_key_of_its_own_a_replay_survives_a_new_signing_key_and_a_new_derivation_key_kept_as_previous()
+    {
+        const string DerivationOne = "refresh-derivation-key-one-0123456789abcdef0123";
+        const string DerivationTwo = "refresh-derivation-key-two-0123456789abcdef0123";
+        const string SigningTwo = "another-signing-key-for-tests-0123456789abcdef01";
+        await using var f = new ApiFactory(new() { ["Drive:Auth:RefreshDerivationKey"] = DerivationOne });
+        await ((IAsyncLifetime)f).InitializeAsync();
+        var user = await TestUser.CreateAsync(f);
+        var first = user.Tokens.RefreshToken;
+        var before = new ApiClient(f.CreateClient());
+        var second = await before.PostAsync<Drive.Contracts.Auth.TokenResponse>(Routes.Refresh, new Drive.Contracts.Auth.RefreshRequest(first));
+
+        // The signing keys change completely: the derivation key is separate, so the replay still finds the same successor.
+        using var newSigning = f.WithWebHostBuilder(host => host
+            .UseSetting("Drive:Auth:SigningKey", SigningTwo)
+            .UseSetting("Drive:Auth:PreviousSigningKey", string.Empty));
+        var retry = await new ApiClient(newSigning.CreateClient()).PostAsync<Drive.Contracts.Auth.TokenResponse>(Routes.Refresh, new Drive.Contracts.Auth.RefreshRequest(first));
+        Assert.Equal(second.RefreshToken, retry.RefreshToken);
+
+        // Rotating the derivation key itself, with the old one kept as previous, keeps working too.
+        using var newDerivation = f.WithWebHostBuilder(host => host
+            .UseSetting("Drive:Auth:RefreshDerivationKey", DerivationTwo)
+            .UseSetting("Drive:Auth:PreviousRefreshDerivationKey", DerivationOne));
+        var again = await new ApiClient(newDerivation.CreateClient()).PostAsync<Drive.Contracts.Auth.TokenResponse>(Routes.Refresh, new Drive.Contracts.Auth.RefreshRequest(first));
+        Assert.Equal(second.RefreshToken, again.RefreshToken);
+        Assert.Equal(1, f.WithDb(db => db.RefreshTokens.Count(t => t.UserId == user.UserId.Value && t.DeviceId == user.DeviceId.Value && t.UsedAt == null && t.RevokedAt == null)));
     }
 }
