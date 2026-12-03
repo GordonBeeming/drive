@@ -66,7 +66,6 @@ public sealed class AuthorizationTests(ApiFactory factory) : IClassFixture<ApiFa
         yield return ("get node", HttpMethod.Get, Routes.Node(w.File.Id), null, null);
         yield return ("list children", HttpMethod.Get, Routes.NodeChildren(w.Folder.Id), null, null);
         yield return ("update node", HttpMethod.Patch, Routes.Node(w.File.Id), new UpdateNodeRequest("hijacked", null), null);
-        yield return ("delete node", HttpMethod.Delete, Routes.Node(w.File.Id), null, null);
         yield return ("checked delete", HttpMethod.Post, Routes.NodeDelete(w.File.Id), new DeleteNodeRequest(false, ExpectedVersion: 0), null);
         yield return ("renew lease", HttpMethod.Post, Routes.NodeLeaseRenew(w.Leased.Id), new RenewLeaseRequest(1), null);
         yield return ("batch renew", HttpMethod.Post, Routes.MountLeasesRenew(w.Mount.Id), new BatchRenewRequest([new RenewLeaseEntry(w.Leased.Id, 1)]), null);
@@ -211,7 +210,7 @@ public sealed class AuthorizationTests(ApiFactory factory) : IClassFixture<ApiFa
         var hash = ContentHash.Compute([1]);
         await reader.Client.ExpectAsync(HttpMethod.Post, Routes.MountNodes(mount.Id), Role, ErrorCodes.InsufficientRole, new CreateNodeRequest(NodeId.New(), mount.RootNodeId, "x", NodeKind.File));
         await reader.Client.ExpectAsync(HttpMethod.Patch, Routes.Node(file.Id), Role, ErrorCodes.InsufficientRole, new UpdateNodeRequest("x", null));
-        await reader.Client.ExpectAsync(HttpMethod.Delete, Routes.Node(file.Id), Role, ErrorCodes.InsufficientRole);
+        await reader.Client.ExpectDeleteAsync(file.Id, Role, ErrorCodes.InsufficientRole);
         await reader.Client.ExpectAsync(HttpMethod.Put, Routes.NodeLease(file.Id), Role, ErrorCodes.InsufficientRole);
         await reader.Client.ExpectAsync(HttpMethod.Post, Routes.MountLeasesBatch(mount.Id), Role, ErrorCodes.InsufficientRole, new BatchLeaseRequest([file.Id]));
         await reader.Client.ExpectAsync(HttpMethod.Post, Routes.NodeIntent(file.Id), Role, ErrorCodes.InsufficientRole, new DeclareIntentRequest(UploadSessionId.New(), 1, hash, 1, [new ChunkRef(hash, 1)]));
@@ -220,7 +219,7 @@ public sealed class AuthorizationTests(ApiFactory factory) : IClassFixture<ApiFa
         var made = await writer.CreateNodeAsync(mount, mount.RootNodeId, "by-writer");
         await writer.Client.SendAsync<NodeInfo>(HttpMethod.Patch, Routes.Node(made.Id), new UpdateNodeRequest("renamed", null));
         await writer.UploadAsync(made, TestUser.RandomBytes(100));
-        await writer.Client.NoContentAsync(HttpMethod.Delete, Routes.Node(made.Id));
+        await writer.Client.DeleteNodeAsync(made.Id);
         await writer.Client.ExpectAsync(HttpMethod.Post, Routes.MountMembers(mount.Id), Role, ErrorCodes.InsufficientRole, new ShareMountRequest(reader.Email, MountRole.Writer));
         await writer.Client.ExpectAsync(HttpMethod.Delete, Routes.MountMember(mount.Id, reader.UserId), Role, ErrorCodes.InsufficientRole);
         await writer.Client.ExpectAsync(HttpMethod.Post, Routes.NodeUnlock(file.Id), Role, ErrorCodes.InsufficientRole);

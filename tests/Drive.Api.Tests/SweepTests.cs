@@ -179,11 +179,11 @@ public sealed class SweepTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var folder = await user.CreateNodeAsync(mount, mount.RootNodeId, "dir", NodeKind.Folder);
         var file = await user.CreateNodeAsync(mount, folder.Id, "f");
         var upload = await user.UploadAsync(file, TestUser.RandomBytes(400));
-        await user.Client.NoContentAsync(HttpMethod.Delete, Routes.Node(folder.Id));
+        await user.Client.DeleteNodeAsync(folder.Id);
 
         await factory.AdvanceAsync(TimeSpan.FromDays(10), user);
         Assert.Equal(0, (await factory.SweepAsync()).NodesPurged);
-        await user.Client.NoContentAsync(HttpMethod.Delete, Routes.Node(folder.Id));
+        await user.Client.DeleteNodeAsync(folder.Id);
 
         await factory.AdvanceAsync(TimeSpan.FromDays(25), user);
         var report = await factory.SweepAsync();
@@ -192,7 +192,7 @@ public sealed class SweepTests(ApiFactory factory) : IClassFixture<ApiFactory>
         Assert.Equal(0, factory.WithDb(db => db.Nodes.Count(n => n.Id == folder.Id.Value || n.Id == file.Id.Value)));
         Assert.Equal(0, factory.WithDb(db => db.FileVersions.Count(v => v.NodeId == file.Id.Value)));
         Assert.False(await factory.BlobExistsAsync(mount.Id, upload.Chunks[0].Hash));
-        await user.Client.ExpectAsync(HttpMethod.Delete, Routes.Node(folder.Id), 404, ErrorCodes.NotFound);
+        await user.Client.ExpectDeleteAsync(folder.Id, 404, ErrorCodes.NotFound);
     }
 
     [Fact]

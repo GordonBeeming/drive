@@ -79,12 +79,6 @@ public interface IDriveApi
     /// </summary>
     Task DeleteNodeAsync(NodeId nodeId, DeleteNodeRequest request, CancellationToken cancellationToken);
 
-    /// <summary>
-    /// <c>DELETE /v1/nodes/{nodeId}</c>. Deletes whatever is there, with no evidence of what the caller saw. Kept only
-    /// until callers send a <see cref="DeleteNodeRequest"/>; the server will then refuse this form.
-    /// </summary>
-    Task DeleteNodeAsync(NodeId nodeId, CancellationToken cancellationToken);
-
     // Change feed
 
     /// <summary>

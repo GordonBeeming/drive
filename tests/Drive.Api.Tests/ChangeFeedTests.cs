@@ -25,7 +25,7 @@ public sealed class ChangeFeedTests(ApiFactory factory) : IClassFixture<ApiFacto
         var file = await user.CreateNodeAsync(mount, folder.Id, "f.txt");
         var upload = await user.UploadAsync(file, TestUser.RandomBytes(2000));
         await user.Client.SendAsync<NodeInfo>(HttpMethod.Patch, Routes.Node(file.Id), new UpdateNodeRequest("g.txt", null));
-        await user.Client.NoContentAsync(HttpMethod.Delete, Routes.Node(folder.Id));
+        await user.Client.DeleteNodeAsync(folder.Id);
 
         var page = await user.ChangesAsync(mount.Id, 0);
 

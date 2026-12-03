@@ -190,8 +190,8 @@ public sealed class NodeTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var file = await user.CreateNodeAsync(mount, inner.Id, "f");
         await user.LeaseAsync(file.Id);
 
-        await user.Client.NoContentAsync(HttpMethod.Delete, Routes.Node(folder.Id));
-        await user.Client.NoContentAsync(HttpMethod.Delete, Routes.Node(folder.Id));
+        await user.Client.DeleteNodeAsync(folder.Id);
+        await user.Client.DeleteNodeAsync(folder.Id);
 
         foreach (var id in new[] { folder.Id, inner.Id, file.Id })
         {
@@ -213,7 +213,7 @@ public sealed class NodeTests(ApiFactory factory) : IClassFixture<ApiFactory>
     public async Task The_root_cannot_be_deleted()
     {
         var (user, mount) = await StartAsync();
-        await user.Client.ExpectAsync(HttpMethod.Delete, Routes.Node(mount.RootNodeId), 400, ErrorCodes.InvalidRequest);
+        await user.Client.ExpectDeleteAsync(mount.RootNodeId, 400, ErrorCodes.InvalidRequest);
     }
 
     [Fact]
@@ -229,7 +229,7 @@ public sealed class NodeTests(ApiFactory factory) : IClassFixture<ApiFactory>
             Routes.NodeIntent(file.Id),
             new DeclareIntentRequest(session, 0, ContentHash.Compute(content), content.Length, parts.Select(p => p.Ref).ToList()));
 
-        await user.Client.NoContentAsync(HttpMethod.Delete, Routes.Node(file.Id));
+        await user.Client.DeleteNodeAsync(file.Id);
 
         await user.Client.ExpectAsync(HttpMethod.Post, Routes.UploadCommit(session), 410, ErrorCodes.UploadExpired);
     }

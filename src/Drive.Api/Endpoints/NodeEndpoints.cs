@@ -23,7 +23,6 @@ public static class NodeEndpoints
         app.MapGet(Routes.NodeTemplate, GetAsync);
         app.MapGet(Routes.NodeChildrenTemplate, ListChildrenAsync);
         app.MapPatch(Routes.NodeTemplate, UpdateAsync);
-        app.MapDelete(Routes.NodeTemplate, DeleteAsync);
         app.MapPost(Routes.NodeDeleteTemplate, CheckedDeleteAsync);
     }
 
@@ -210,44 +209,6 @@ public static class NodeEndpoints
         }, ct).ConfigureAwait(false);
 
         return TypedResults.Ok(await WithVersionAsync(db, node, ct).ConfigureAwait(false));
-    }
-
-    private static async Task<IResult> DeleteAsync(
-        NodeId nodeId,
-        ClaimsPrincipal principal,
-        MountAccess access,
-        MountWork work,
-        CancellationToken ct)
-    {
-        var caller = Caller.From(principal);
-        var (visible, _) = await access.RequireNodeAsync(caller, nodeId.Value, MountRole.Writer, ct, allowDeleted: true)
-            .ConfigureAwait(false);
-        if (visible.ParentId is null)
-        {
-            throw ApiException.Invalid("The root folder cannot be deleted.");
-        }
-
-        if (visible.DeletedAt is not null)
-        {
-            return TypedResults.NoContent();
-        }
-
-        await work.RunAsync(visible.MountId, caller, MountRole.Writer, async txn =>
-        {
-            var live = await txn.Db.Nodes
-                .AnyAsync(n => n.Id == nodeId.Value && n.MountId == txn.MountId && n.DeletedAt == null, ct)
-                .ConfigureAwait(false);
-            if (!live)
-            {
-                return false;
-            }
-
-            await DeleteSubtreeAsync(txn, nodeId.Value, ct).ConfigureAwait(false);
-            txn.Append(new ChangeSpec(ChangeKind.NodeDeleted, caller.Device, nodeId.Value));
-            return true;
-        }, ct).ConfigureAwait(false);
-
-        return TypedResults.NoContent();
     }
 
     private sealed class SubtreeRow
