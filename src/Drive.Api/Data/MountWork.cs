@@ -76,82 +76,83 @@ public sealed class MountWork(
     {
         var strategy = db.Database.CreateExecutionStrategy();
 
-        (T value, int count) result;
-        try
+        var result = await strategy.ExecuteAsync(async () =>
         {
-            result = await strategy.ExecuteAsync(async () =>
-        {
-            // A retry starts from nothing: whatever the failed attempt tracked is stale.
-            db.ChangeTracker.Clear();
-            var queued = Stopwatch.StartNew();
-            var commandsBefore = db.CommandCount;
-            await using var tx = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                // A retry starts from nothing: whatever the failed attempt tracked is stale.
+                db.ChangeTracker.Clear();
+                var queued = Stopwatch.StartNew();
+                var commandsBefore = db.CommandCount;
+                await using var tx = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
-            // Bounded: a write that cannot get the lock in time says so, and the caller retries, rather than waiting
-            // out the SQL command timeout and looking like a server that does not answer.
-            var waitMs = Math.Max(1, options.Value.MountLockWaitSeconds) * 1000;
+                // Bounded: a write that cannot get the lock in time says so, and the caller retries, rather than waiting
+                // out the SQL command timeout and looking like a server that does not answer.
+                var waitMs = Math.Max(1, options.Value.MountLockWaitSeconds) * 1000;
 
-            // SET takes no parameters; the value is an integer formatted here, never text from a caller.
+                // SET takes no parameters; the value is an integer formatted here, never text from a caller.
 #pragma warning disable EF1003
-            await db.Database.ExecuteSqlRawAsync("SET LOCK_TIMEOUT " + waitMs.ToString(System.Globalization.CultureInfo.InvariantCulture), cancellationToken).ConfigureAwait(false);
+                await db.Database.ExecuteSqlRawAsync("SET LOCK_TIMEOUT " + waitMs.ToString(System.Globalization.CultureInfo.InvariantCulture), cancellationToken).ConfigureAwait(false);
 #pragma warning restore EF1003
 
-            var heads = await db.Database
-                .SqlQuery<long>($"SELECT HeadSeq AS Value FROM Mounts WITH (UPDLOCK, ROWLOCK) WHERE Id = {mountId}")
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-            if (heads.Count == 0)
-            {
-                throw ApiException.NotFound();
+                var heads = await db.Database
+                    .SqlQuery<long>($"SELECT HeadSeq AS Value FROM Mounts WITH (UPDLOCK, ROWLOCK) WHERE Id = {mountId}")
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                if (heads.Count == 0)
+                {
+                    throw ApiException.NotFound();
+                }
+
+                var lockWait = queued.Elapsed;
+                var role = await db.MountMembers
+                    .Where(m => m.MountId == mountId && m.UserId == caller.UserId)
+                    .Select(m => (MountRole?)m.Role)
+                    .SingleOrDefaultAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                if (role is not { } granted)
+                {
+                    throw ApiException.NotFound();
+                }
+
+                if (granted < minimum)
+                {
+                    throw new ApiException(ErrorCodes.InsufficientRole, "Your role in this mount does not allow this.");
+                }
+
+                var txn = new MountTxn(db, mountId, clock.GetUtcNow(), heads[0]);
+                var value = await work(txn).ConfigureAwait(false);
+
+                var count = txn.Pending.Count;
+                if (count > 0)
+                {
+                    await ChangeWriter.AppendAsync(db, mountId, txn.Head, txn.Now, txn.Pending, cancellationToken).ConfigureAwait(false);
+                }
+
+                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+                if (logger.IsEnabled(LogLevel.Debug))
+                {
+                    logger.LogDebug(
+                        "Mount {MountId} write: waited {WaitMs:0} ms for the lock, held it {HeldMs:0} ms, {Commands} SQL command(s), {Changes} change(s)",
+                        mountId,
+                        lockWait.TotalMilliseconds,
+                        (queued.Elapsed - lockWait).TotalMilliseconds,
+                        db.CommandCount - commandsBefore,
+                        count);
+                }
+
+
+                return (value, count);
             }
-
-            var lockWait = queued.Elapsed;
-            var role = await db.MountMembers
-                .Where(m => m.MountId == mountId && m.UserId == caller.UserId)
-                .Select(m => (MountRole?)m.Role)
-                .SingleOrDefaultAsync(cancellationToken)
-                .ConfigureAwait(false);
-            if (role is not { } granted)
+            catch (SqlException ex) when (ex.Number == 1222)
             {
-                throw ApiException.NotFound();
+                // Translated inside the strategy: the retrying strategy treats a lock timeout as transient and would
+                // repeat the whole wait before giving up with an unrelated error.
+                logger.LogWarning("Mount {MountId} stayed locked for {Seconds} s; the write was refused for a retry", mountId, options.Value.MountLockWaitSeconds);
+                throw new ApiException(ErrorCodes.ConcurrentUpdate, "The mount is busy with another change. Retry shortly.") { RetryAfterSeconds = 2 };
             }
-
-            if (granted < minimum)
-            {
-                throw new ApiException(ErrorCodes.InsufficientRole, "Your role in this mount does not allow this.");
-            }
-
-            var txn = new MountTxn(db, mountId, clock.GetUtcNow(), heads[0]);
-            var value = await work(txn).ConfigureAwait(false);
-
-            var count = txn.Pending.Count;
-            if (count > 0)
-            {
-                await ChangeWriter.AppendAsync(db, mountId, txn.Head, txn.Now, txn.Pending, cancellationToken).ConfigureAwait(false);
-            }
-
-            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-            if (logger.IsEnabled(LogLevel.Debug))
-            {
-                logger.LogDebug(
-                    "Mount {MountId} write: waited {WaitMs:0} ms for the lock, held it {HeldMs:0} ms, {Commands} SQL command(s), {Changes} change(s)",
-                    mountId,
-                    lockWait.TotalMilliseconds,
-                    (queued.Elapsed - lockWait).TotalMilliseconds,
-                    db.CommandCount - commandsBefore,
-                    count);
-            }
-
-            return (value, count);
-            }).ConfigureAwait(false);
-        }
-        catch (SqlException ex) when (ex.Number == 1222)
-        {
-            // Lock request time out: another write to this mount is still running.
-            logger.LogWarning("Mount {MountId} stayed locked for {Seconds} s; the write was refused for a retry", mountId, options.Value.MountLockWaitSeconds);
-            throw new ApiException(ErrorCodes.ConcurrentUpdate, "The mount is busy with another change. Retry shortly.") { RetryAfterSeconds = 2 };
-        }
+        }).ConfigureAwait(false);
 
         if (result.count > 0)
         {

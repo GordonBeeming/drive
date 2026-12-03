@@ -204,18 +204,26 @@ public sealed class ReviewThreeTests(ApiFactory factory) : IClassFixture<ApiFact
     }
 
     [Fact]
-    public async Task A_null_chunk_entry_is_a_bad_request_and_never_a_server_error()
+    public async Task A_null_chunk_entry_refuses_that_item_only_and_never_fails_the_request()
     {
         var (user, mount) = await StartAsync();
+        var empty = ContentHash.Compute([]).Hex;
+        var bad = Guid.NewGuid();
+        var good = Guid.NewGuid();
         var body = $$"""
-            {"items":[{"uploadSessionId":"{{Guid.NewGuid()}}","nodeId":"{{Guid.NewGuid()}}","create":{"parentId":"{{mount.RootNodeId}}","name":"n"},
-            "baseVersion":0,"hash":"{{new string('a', 64)}}","size":1,"chunks":[null]}]}
+            {"items":[
+            {"uploadSessionId":"{{bad}}","nodeId":"{{Guid.NewGuid()}}","create":{"parentId":"{{mount.RootNodeId}}","name":"n"},
+            "baseVersion":0,"hash":"{{new string('a', 64)}}","size":1,"chunks":[null]},
+            {"uploadSessionId":"{{good}}","nodeId":"{{Guid.NewGuid()}}","create":{"parentId":"{{mount.RootNodeId}}","name":"empty"},
+            "baseVersion":0,"hash":"{{empty}}","size":0,"chunks":[]}]}
             """;
 
         using var response = await user.Client.SendAsync(
             HttpMethod.Post, Routes.MountIntentsBatch(mount.Id), content: new StringContent(body, Encoding.UTF8, DriveMediaTypes.Json));
 
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var result = await ApiClient.ReadAsync<BatchDeclareIntentsResponse>(response);
+        Assert.Equal([ErrorCodes.InvalidRequest, null], result.Items.Select(i => i.ErrorCode));
     }
 
     // ---- 12: progress is atomic and monotonic ----
