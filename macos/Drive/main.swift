@@ -40,8 +40,9 @@ func run(_ arguments: [String]) async throws {
 
     case "remove-domain":
         guard let id = rest.first else { throw UsageError(description: "remove-domain <id>") }
-        try await NSFileProviderManager.remove(try await domain(for: id))
-        print("removed domain \(id)")
+        // Keeps what the user changed and the system had not uploaded, as the daemon's removal does, instead of discarding it.
+        let preserved = try await NSFileProviderManager.remove(try await domain(for: id), mode: .preserveDirtyUserData)
+        print("removed domain \(id)" + (preserved.map { "; unsynced changes kept at \($0.path)" } ?? ""))
 
     case "list-domains":
         for d in try await NSFileProviderManager.domains() {

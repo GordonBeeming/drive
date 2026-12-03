@@ -5,7 +5,7 @@ using Microsoft.EntityFrameworkCore.Migrations;
 namespace Drive.Api.Migrations;
 
 /// <inheritdoc />
-public partial class _20261202055005_NodeNameKeyCutover : Migration
+public partial class _20261203000000_NodeNameKeyCutover : Migration
 {
     /// <inheritdoc />
     protected override void Up(MigrationBuilder migrationBuilder)
@@ -27,20 +27,13 @@ public partial class _20261202055005_NodeNameKeyCutover : Migration
             FROM Nodes n JOIN ranked r ON r.Id = n.Id
             WHERE r.rn > 1");
 
-        migrationBuilder.DropIndex(
-            name: "IX_Nodes_KeylessNames",
-            table: "Nodes");
-
-        migrationBuilder.DropIndex(
-            name: "IX_Nodes_MountId_ParentId_Name",
-            table: "Nodes");
-
-        migrationBuilder.CreateIndex(
-            name: "IX_Nodes_MountId_ParentId_NameKey",
-            table: "Nodes",
-            columns: new[] { "MountId", "ParentId", "NameKey" },
-            unique: true,
-            filter: "[DeletedAt] IS NULL");
+        // Each statement tolerates the state of a database that ran the earlier one-step version of this change, which
+        // had already swapped the unique index.
+        migrationBuilder.Sql("DROP INDEX IF EXISTS [IX_Nodes_KeylessNames] ON [Nodes]");
+        migrationBuilder.Sql("DROP INDEX IF EXISTS [IX_Nodes_MountId_ParentId_Name] ON [Nodes]");
+        migrationBuilder.Sql(@"
+            IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Nodes_MountId_ParentId_NameKey' AND object_id = OBJECT_ID('Nodes'))
+                CREATE UNIQUE INDEX [IX_Nodes_MountId_ParentId_NameKey] ON [Nodes] ([MountId], [ParentId], [NameKey]) WHERE [DeletedAt] IS NULL");
     }
 
     /// <inheritdoc />

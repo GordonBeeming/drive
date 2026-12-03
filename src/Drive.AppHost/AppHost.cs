@@ -36,7 +36,7 @@ var blobs = builder.AddAzureStorage("storage")
 var migrator = builder.AddDotnetProject("migrator", Path.Combine(srcRoot, "Drive.Api.Migrator", "Drive.Api.Migrator.csproj"))
     .WithReference(database)
     .WaitFor(database)
-    .WithArgs("migrate")
+    .WithArgs("migrate", "--cutover")
     .WithEnvironment(DriveEnvironment.BootstrapAdminEmail, DevAdminEmail)
     .WithEnvironment(DriveEnvironment.BootstrapAdminPassword, DevAdminPassword);
 

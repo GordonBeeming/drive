@@ -8,9 +8,9 @@ internal static class MigratorEntry
 {
     private static async Task<int> Main(string[] args)
     {
-        if (args.Length == 0 || args[0] is not (OpsHost.MigrateVerb or OpsHost.SweepVerb))
+        if (args.Length == 0 || args[0] is not (OpsHost.MigrateVerb or OpsHost.CutoverVerb or OpsHost.SweepVerb))
         {
-            await Console.Error.WriteLineAsync($"Usage: Drive.Api.Migrator <{OpsHost.MigrateVerb}|{OpsHost.SweepVerb}>");
+            await Console.Error.WriteLineAsync($"Usage: Drive.Api.Migrator <{OpsHost.MigrateVerb} [{OpsHost.CutoverFlag}]|{OpsHost.CutoverVerb}|{OpsHost.SweepVerb}>");
             return 2;
         }
 
@@ -21,9 +21,13 @@ internal static class MigratorEntry
             cancellation.Cancel();
         };
 
-        using var host = OpsHost.CreateBuilder(args[1..]).Build();
-        return args[0] == OpsHost.MigrateVerb
-            ? await host.Services.GetRequiredService<MigrateCommand>().RunAsync(cancellation.Token)
-            : await host.Services.GetRequiredService<SweepCommand>().RunAsync(cancellation.Token);
+        var cutoverFlag = args.Skip(1).Contains(OpsHost.CutoverFlag);
+        using var host = OpsHost.CreateBuilder(args[1..].Where(a => a != OpsHost.CutoverFlag).ToArray()).Build();
+        return args[0] switch
+        {
+            OpsHost.MigrateVerb => await host.Services.GetRequiredService<MigrateCommand>().RunAsync(cancellation.Token, cutoverFlag),
+            OpsHost.CutoverVerb => await host.Services.GetRequiredService<MigrateCommand>().CutoverAsync(cancellation.Token),
+            _ => await host.Services.GetRequiredService<SweepCommand>().RunAsync(cancellation.Token),
+        };
     }
 }

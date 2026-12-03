@@ -13,6 +13,12 @@ namespace Drive.Api.Migrator;
 /// <summary>
 /// Applies pending migrations, then creates the first admin from configuration if no admin exists.
 /// Safe to run twice: a second run applies nothing and finds the admin already there.
+/// <para>
+/// The change that keys node names runs in two deployments so an API revision that does not know the key keeps working
+/// throughout. <see cref="RunAsync"/> expands the schema and fills keys, leaving every old writer valid. <see cref="CutoverAsync"/>
+/// makes the key unique and drops the old index, and is run only once the revision that writes keys is serving and the old
+/// one is gone.
+/// </para>
 /// </summary>
 public sealed class MigrateCommand(
     DriveDbContext db,
@@ -21,10 +27,21 @@ public sealed class MigrateCommand(
     TimeProvider clock,
     ILogger<MigrateCommand> logger)
 {
-    public async Task<int> RunAsync(CancellationToken ct)
+    /// <summary>How recent a node without a key must be to show that an old writer is still creating nodes.</summary>
+    private static readonly TimeSpan ActiveWriterWindow = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// The migrate verb: every pending migration except the cutover, then the first admin. <paramref name="cutover"/> also
+    /// runs the cutover straight away, for an environment that has no old writer to wait for (a first install, local runs).
+    /// </summary>
+    public async Task<int> RunAsync(CancellationToken ct, bool cutover = false)
     {
         await EnsureSnapshotReadsAsync(ct).ConfigureAwait(false);
         await ApplyMigrationsAsync(ct).ConfigureAwait(false);
+        if (cutover && await CutoverAsync(ct, skipWriterCheck: true).ConfigureAwait(false) != 0)
+        {
+            return 1;
+        }
 
         if (await db.Users.AnyAsync(u => u.IsAdmin, ct).ConfigureAwait(false))
         {
@@ -79,31 +96,83 @@ public sealed class MigrateCommand(
         }
     }
 
-    private const string ExpandSuffix = "_ExpandNameKeyAndLeases";
     private const string CutoverSuffix = "_NodeNameKeyCutover";
 
     /// <summary>
-    /// Applies pending migrations in the order the name-key change needs: schema up to the expand step, then the
-    /// backfill, then everything after it, including the cutover that makes the key unique. The backfill is
-    /// idempotent and resumable, so a run that stops anywhere is finished by running the verb again.
+    /// Applies pending migrations except the cutover, then fills any node name key still empty. The backfill is idempotent
+    /// and resumable (a row with a key is never visited again), so a run that stops anywhere is finished by running the
+    /// verb again, and an API revision that predates the key keeps working because nothing it relies on has changed.
     /// </summary>
     private async Task ApplyMigrationsAsync(CancellationToken ct)
     {
-        var pending = (await db.Database.GetPendingMigrationsAsync(ct).ConfigureAwait(false)).ToList();
-        var migrator = db.GetService<IMigrator>();
+        var all = db.Database.GetMigrations().ToList();
+        var applied = (await db.Database.GetAppliedMigrationsAsync(ct).ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
+        var cutoverId = all.SingleOrDefault(m => m.EndsWith(CutoverSuffix, StringComparison.Ordinal));
+        var pending = all.Where(m => !applied.Contains(m)).ToList();
 
-        if (pending.FirstOrDefault(m => m.EndsWith(ExpandSuffix, StringComparison.Ordinal)) is { } expand)
+        // The cutover is the newest migration, so everything before it is the previous one in order.
+        var target = cutoverId is null ? null : all.TakeWhile(m => m != cutoverId).LastOrDefault();
+        if (target is not null && !applied.Contains(target))
         {
-            await migrator.MigrateAsync(expand, ct).ConfigureAwait(false);
+            await db.GetService<IMigrator>().MigrateAsync(target, ct).ConfigureAwait(false);
+        }
+        else if (cutoverId is null)
+        {
+            await db.Database.MigrateAsync(ct).ConfigureAwait(false);
         }
 
-        if (pending.Any(m => m.EndsWith(CutoverSuffix, StringComparison.Ordinal)))
+        if (cutoverId is not null && !applied.Contains(cutoverId))
         {
             var filled = await NameKeyBackfill.RunAsync(db, 1000, ct).ConfigureAwait(false);
-            logger.LogInformation("Filled {Count} node name key(s) before the cutover.", filled);
+            logger.LogInformation("Filled {Count} node name key(s).", filled);
         }
 
+        logger.LogInformation(
+            "Applied {Count} migration(s): {Migrations}",
+            pending.Count(m => m != cutoverId),
+            string.Join(", ", pending.Where(m => m != cutoverId)));
+    }
+
+    /// <summary>
+    /// The cutover verb: fills keys written since, then makes the key unique and drops the old name index. Refuses
+    /// (exit 1, nothing changed) while a node without a key was created in the last minute, which means a writer that
+    /// does not know the key is still serving; run it again once the old API revision is gone.
+    /// </summary>
+    public async Task<int> CutoverAsync(CancellationToken ct, bool skipWriterCheck = false)
+    {
+        var all = db.Database.GetMigrations().ToList();
+        var applied = (await db.Database.GetAppliedMigrationsAsync(ct).ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
+        var cutoverId = all.SingleOrDefault(m => m.EndsWith(CutoverSuffix, StringComparison.Ordinal));
+        if (cutoverId is null || applied.Contains(cutoverId))
+        {
+            logger.LogInformation("The cutover is already applied; nothing to do.");
+            return 0;
+        }
+
+        if (all.TakeWhile(m => m != cutoverId).Any(m => !applied.Contains(m)))
+        {
+            logger.LogError("Migrations before the cutover are not applied. Run the migrate verb first.");
+            return 1;
+        }
+
+        if (!skipWriterCheck)
+        {
+            var since = clock.GetUtcNow() - ActiveWriterWindow;
+            var recent = await db.Nodes.CountAsync(n => n.NameKey == "" && n.DeletedAt == null && n.CreatedAt > since, ct).ConfigureAwait(false);
+            if (recent > 0)
+            {
+                logger.LogError(
+                    "{Count} node(s) without a name key were created in the last {Seconds} s, so a writer that does not set it is still serving. Nothing was changed; run the cutover again once the old API revision has stopped.",
+                    recent,
+                    (int)ActiveWriterWindow.TotalSeconds);
+                return 1;
+            }
+        }
+
+        var filled = await NameKeyBackfill.RunAsync(db, 1000, ct).ConfigureAwait(false);
+        logger.LogInformation("Filled {Count} node name key(s) before the cutover.", filled);
         await db.Database.MigrateAsync(ct).ConfigureAwait(false);
-        logger.LogInformation("Applied {Count} migration(s): {Migrations}", pending.Count, string.Join(", ", pending));
+        logger.LogInformation("Applied the cutover {Migration}.", cutoverId);
+        return 0;
     }
 }

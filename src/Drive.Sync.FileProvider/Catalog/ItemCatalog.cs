@@ -552,6 +552,29 @@ internal sealed class ItemCatalog : IDisposable
         });
     }
 
+    /// <summary>
+    /// Deletes an item and everything below it, but only when <paramref name="allow"/> agrees about the item as it is
+    /// when the deletion happens. The question and the deletion are one transaction, so a child or a save that arrives
+    /// after the question cannot be removed by an answer that was given before it. Returns null when nothing was deleted.
+    /// </summary>
+    /// <param name="id">The item to delete.</param>
+    /// <param name="tombstone">Whether the system is told about each deletion.</param>
+    /// <param name="allow">Answers, for the item as it is now, whether it may be deleted.</param>
+    /// <param name="afterCheck">Runs between the answer and the deletion; tests use it to let another writer in.</param>
+    public IReadOnlyList<ItemRow>? RemoveSubtreeIf(string id, bool tombstone, Func<ItemRow, bool> allow, Action? afterCheck = null)
+    {
+        return InTransaction(() =>
+        {
+            if (Get(id) is not { } row || !allow(row))
+            {
+                return null;
+            }
+
+            afterCheck?.Invoke();
+            return RemoveSubtree(id, tombstone);
+        });
+    }
+
     private void PruneTombstones()
     {
         var count = ScalarLong("SELECT COUNT(*) FROM tombstones");

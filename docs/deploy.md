@@ -179,7 +179,7 @@ az containerapp job start -g <resourceGroupName> -n <cutoverJobName>
 az containerapp job execution list -g <resourceGroupName> -n <cutoverJobName> -o table
 ```
 
-A failed cutover leaves a working system: the new API serves against the expanded schema. Read the job's output, fix the cause and start the job again.
+A failed cutover leaves a working system: the new API serves against the expanded schema. It also refuses, and changes nothing, while a node without a name key was created in the last minute, which means an old revision is still writing; run it again once that revision has stopped. Read the job's output, fix the cause and start the job again.
 
 ## 8. Check the tunnel container
 

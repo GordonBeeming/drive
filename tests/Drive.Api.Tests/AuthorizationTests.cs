@@ -67,6 +67,9 @@ public sealed class AuthorizationTests(ApiFactory factory) : IClassFixture<ApiFa
         yield return ("list children", HttpMethod.Get, Routes.NodeChildren(w.Folder.Id), null, null);
         yield return ("update node", HttpMethod.Patch, Routes.Node(w.File.Id), new UpdateNodeRequest("hijacked", null), null);
         yield return ("delete node", HttpMethod.Delete, Routes.Node(w.File.Id), null, null);
+        yield return ("checked delete", HttpMethod.Post, Routes.NodeDelete(w.File.Id), new DeleteNodeRequest(false, ExpectedVersion: 0), null);
+        yield return ("renew lease", HttpMethod.Post, Routes.NodeLeaseRenew(w.Leased.Id), new RenewLeaseRequest(1), null);
+        yield return ("batch renew", HttpMethod.Post, Routes.MountLeasesRenew(w.Mount.Id), new BatchRenewRequest([new RenewLeaseEntry(w.Leased.Id, 1)]), null);
         yield return ("changes", HttpMethod.Get, Routes.MountChanges(w.Mount.Id, 0), null, null);
         yield return ("request lease", HttpMethod.Put, Routes.NodeLease(w.Leased.Id), null, null);
         yield return ("release lease", HttpMethod.Delete, Routes.NodeLease(w.Leased.Id), null, null);

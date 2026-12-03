@@ -45,6 +45,11 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
 
     // Files the system holds content for, with the size and modification time last seen. The file system events
     // that would announce an edit arrive seconds late and sometimes not at all, so these are polled.
+    /// <summary>Test seams: let another writer in at the point named, where a stale decision used to be made.</summary>
+    internal Action<string>? AfterPendingRead { get; set; }
+
+    internal Action? BeforeDeleteRemoval { get; set; }
+
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Size, long Ticks)> _tracked = new(StringComparer.Ordinal);
 
     // Folders already read for unreported items, with the modification time they had; files seen but not yet
@@ -537,16 +542,50 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             && Math.Abs((source.Ticks / (double)TimeSpan.TicksPerSecond) - row.Mtime) < 0.002
             && !source.FilePath.StartsWith(_stagingDirectory, StringComparison.Ordinal))
         {
-            _catalog.Update(row.Id, r => r with { HashedSize = source.Size, HashedTicks = source.Ticks });
+            UpdateIfObserved(row, r => r with { HashedSize = source.Size, HashedTicks = source.Ticks });
             return served;
         }
 
         var hash = await ContentHash.OfFileAsync(source.FilePath, ct).ConfigureAwait(false);
-        _catalog.Update(row.Id, r => r with { CurrentHash = hash, HashedSize = source.Size, HashedTicks = source.Ticks });
+        UpdateIfObserved(row, r => r with { CurrentHash = hash, HashedSize = source.Size, HashedTicks = source.Ticks });
         return hash;
     }
 
+    /// <summary>
+    /// Changes a row only while it still holds the content generation the caller read: the same staged copy and the same
+    /// newest hash. A decision made from a row read before a slow step (hashing a file, asking the system to evict) is
+    /// about that generation, and a save the system delivered in the meantime is a newer one that the decision must not
+    /// overwrite. Returns the changed row, or null when the item is gone or has moved on and nothing was changed.
+    /// </summary>
+    private ItemRow? UpdateIfObserved(ItemRow observed, Func<ItemRow, ItemRow> change)
+    {
+        ItemRow? applied = null;
+        _catalog.Update(observed.Id, r =>
+        {
+            if (!HoldsSameContent(r, observed))
+            {
+                return r;
+            }
+
+            applied = change(r);
+            return applied;
+        });
+        return applied;
+    }
+
+    private static bool HoldsSameContent(ItemRow current, ItemRow observed) =>
+        current.StagedKind == observed.StagedKind
+        && string.Equals(current.StagedPath, observed.StagedPath, StringComparison.Ordinal)
+        && string.Equals(current.CurrentHash, observed.CurrentHash, StringComparison.Ordinal);
+
     // ---- IPlatformAdapter ----
+
+    /// <summary>
+    /// The system tells the extension when the user opens a file in an app that registers the use, and not when a program
+    /// reads one (a build, a script), and the access time on the volume only moves while it is older than the
+    /// modification time. A file in daily use by a program would look unused, so the engine must not age-evict this mount.
+    /// </summary>
+    public bool ReportsAccess => false;
 
     /// <inheritdoc />
     public Task MaterializePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken)
@@ -771,13 +810,10 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             }
         }
 
-        if (row.StagedPath is { } staged)
-        {
-            TryDelete(staged);
-        }
-
+        // The system took the bytes while a save could have been delivered. Whatever the row holds now that it did not when
+        // it was read is not this eviction's to clear, and not a placeholder either.
         var changed = false;
-        _catalog.Update(row.Id, r =>
+        var evicted = UpdateIfObserved(row, r =>
         {
             changed = announce || r.Version != placeholder.Version || r.Size != placeholder.Size;
             return r with
@@ -795,6 +831,15 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
                 ChangeSeq = changed ? _catalog.NextSeq() : r.ChangeSeq,
             };
         });
+        if (evicted is null)
+        {
+            throw new ConcurrentEditException(placeholder.Path);
+        }
+
+        if (row.StagedPath is { } staged)
+        {
+            TryDelete(staged);
+        }
 
         if (changed)
         {
@@ -811,12 +856,14 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             return Task.FromResult(true);
         }
 
-        if (row.IsDirectory && _catalog.Children(row.Id, null, 1).Count > 0)
+        var removedRows = _catalog.RemoveSubtreeIf(
+            row.Id, tombstone: true, current => !current.IsDirectory || _catalog.Children(current.Id, null, 1).Count == 0);
+        if (removedRows is null)
         {
             return Task.FromResult(false);
         }
 
-        foreach (var removed in _catalog.RemoveSubtree(row.Id, tombstone: true))
+        foreach (var removed in removedRows)
         {
             DeleteStaged(removed);
         }
