@@ -632,11 +632,13 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         var existing = _catalog.FindChild(parent.Id, name);
         var isDir = spec.Kind == NodeKind.Folder;
 
+        var changedKind = false;
         if (existing is not null && existing.IsDirectory != isDir)
         {
             _log.LogWarning("{Path} changed between file and folder; replacing what the system was shown.", spec.Path);
             _catalog.RemoveSubtree(existing.Id, tombstone: true);
             existing = null;
+            changedKind = true;
         }
 
         if (existing is null)
@@ -653,7 +655,9 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             var seq = _catalog.NextSeq();
             _catalog.Save(new ItemRow
             {
-                Id = engineId is null || taken ? NewProvisionalId() : engineId,
+                // The system is told the old item is gone and shown a new one, because it is not documented to take an item that
+                // keeps its identifier and turns from a file into a folder.
+                Id = engineId is null || taken || changedKind ? NewProvisionalId() : engineId,
                 Parent = parent.Id,
                 Name = name,
                 IsDirectory = isDir,

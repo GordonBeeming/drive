@@ -135,7 +135,17 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 wire.kind = .file
                 wire.hasContents = url != nil
             }
-            let reply = try self.client(ioTimeout: Self.transferTimeout).send(wire, upload: wire.kind == .file ? url : nil)
+            let reply: WireReply
+            do {
+                reply = try self.client(ioTimeout: Self.transferTimeout).send(wire, upload: wire.kind == .file ? url : nil)
+            } catch DaemonClientError.remote(let remote)
+                where remote.code == .invalid && wire.kind == .file && url == nil && options.contains(.mayAlreadyExist) {
+                // A dataless placeholder the system is re-importing and the daemon has no item for: there is nothing to
+                // keep, and answering with no item and no error makes the system remove the placeholder, where an error
+                // would leave it failing again at every retry.
+                completionHandler(nil, [], false, nil)
+                return
+            }
             guard let item = reply.item else { throw DaemonClientError.mismatchedReply }
             completionHandler(DriveItem(item), [], false, nil)
         }

@@ -168,4 +168,20 @@ public sealed class DroppedItemTests : IAsyncLifetime
         await stream.CopyToAsync(read);
         Assert.Equal(found, read.ToArray());
     }
+
+    [Fact]
+    public async Task A_node_that_turns_from_a_file_into_a_folder_reaches_the_system_under_a_new_identifier()
+    {
+        var node = NodeId.New();
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("morph", NodeKind.File, 10, 1, node), CancellationToken.None);
+        var before = (await _client.ListAsync(WireIds.Root)).Single(i => i.Name == "morph");
+        var anchor = await _client.AnchorAsync();
+
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("morph", NodeKind.Folder, 0, 1, node), CancellationToken.None);
+
+        var after = (await _client.ListAsync(WireIds.Root)).Single(i => i.Name == "morph");
+        Assert.NotEqual(before.Id, after.Id);
+        var changes = await _client.ChangesAsync(anchor);
+        Assert.Contains(before.Id, changes.Deleted ?? []);
+    }
 }

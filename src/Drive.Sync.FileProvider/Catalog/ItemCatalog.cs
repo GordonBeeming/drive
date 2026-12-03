@@ -83,7 +83,7 @@ internal sealed class ItemCatalog : IDisposable
         "id, parent, name, is_dir, size, version, content_ver, meta_ver, mtime, clean_hash, cur_hash, hash_size, hash_ticks, "
         + "staged_path, staged_kind, staged_until, change_seq, engine_id";
 
-    private const int SchemaVersion = 1;
+    private const int SchemaVersion = 2;
     private const int MaxTombstones = 50_000;
 
     private readonly SqliteConnection _db;
@@ -122,7 +122,11 @@ internal sealed class ItemCatalog : IDisposable
         }
     }
 
-    public static ItemCatalog Open(string path)
+    public static ItemCatalog Open(string path) => Open(path, null);
+
+    /// <param name="path">The database file.</param>
+    /// <param name="duringCreation">Runs in the middle of creating a new catalog, where a failure must leave nothing behind; tests use it.</param>
+    internal static ItemCatalog Open(string path, Action? duringCreation)
     {
         var builder = new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false };
         var db = new SqliteConnection(builder.ToString());
@@ -130,7 +134,7 @@ internal sealed class ItemCatalog : IDisposable
         var catalog = new ItemCatalog(db);
         try
         {
-            catalog.Initialize();
+            catalog.Initialize(duringCreation);
             return catalog;
         }
         catch
@@ -148,7 +152,7 @@ internal sealed class ItemCatalog : IDisposable
         }
     }
 
-    private void Initialize()
+    private void Initialize(Action? duringCreation)
     {
         lock (_gate)
         {
@@ -168,7 +172,24 @@ internal sealed class ItemCatalog : IDisposable
                 Execute("BEGIN IMMEDIATE");
                 try
                 {
-                    CreateSchemaAndRoot();
+                    CreateSchemaAndRoot(duringCreation);
+                    Execute("COMMIT");
+                }
+                catch
+                {
+                    Execute("ROLLBACK");
+                    throw;
+                }
+            }
+
+            if (version == 1)
+            {
+                // Version 1 had no index on a tombstone's id, which every saved row looks up to cancel a delete of the same id.
+                Execute("BEGIN IMMEDIATE");
+                try
+                {
+                    Execute("CREATE INDEX IF NOT EXISTS ix_tombstones_id ON tombstones (id)");
+                    Execute("PRAGMA user_version = 2");
                     Execute("COMMIT");
                 }
                 catch
@@ -182,7 +203,7 @@ internal sealed class ItemCatalog : IDisposable
         }
     }
 
-    private void CreateSchemaAndRoot()
+    private void CreateSchemaAndRoot(Action? duringCreation)
     {
         Execute(
             """
@@ -212,11 +233,13 @@ internal sealed class ItemCatalog : IDisposable
             CREATE INDEX ix_items_engine ON items (engine_id);
             CREATE TABLE tombstones (id TEXT NOT NULL, seq INTEGER NOT NULL);
             CREATE INDEX ix_tombstones_seq ON tombstones (seq);
+            CREATE INDEX ix_tombstones_id ON tombstones (id);
             """);
-        Execute("PRAGMA user_version = 1");
+        Execute("PRAGMA user_version = " + SchemaVersion.ToString(CultureInfo.InvariantCulture));
         SetMeta("epoch", Guid.NewGuid().ToString("N")[..12]);
         SetMeta("seq", "1");
         SetMeta("floor", "0");
+        duringCreation?.Invoke();
         using var root = _db.CreateCommand();
         root.CommandText = $"INSERT INTO items ({Columns}) VALUES ($id,$parent,$name,1,0,0,'s0',0,0,NULL,NULL,-1,-1,NULL,0,0,1,NULL)";
         root.Parameters.AddWithValue("$id", RootId);

@@ -149,7 +149,10 @@ public struct DaemonClient: Sendable {
             // The destination exists after every successful download, an empty file included: File Provider is handed
             // the URL and a missing file at it is an error, not an empty item.
             if let download, reply.ok {
-                FileManager.default.createFile(atPath: download.path, contents: nil)
+                guard FileManager.default.createFile(atPath: download.path, contents: nil) else {
+                    // Handing the system a path with nothing at it is an error of its own and a confusing one.
+                    throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: download.path])
+                }
                 if reply.payload > 0 {
                     let out = try FileHandle(forWritingTo: download)
                     defer { try? out.close() }
