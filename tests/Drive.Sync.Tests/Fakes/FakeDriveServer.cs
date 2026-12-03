@@ -759,13 +759,6 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
         });
     }
 
-    public async Task DeleteNodeAsync(NodeId nodeId, CancellationToken cancellationToken)
-    {
-        await EnterAsync(nameof(DeleteNodeAsync), cancellationToken);
-        RequireWriter();
-        DeleteChecked(nodeId, null);
-    }
-
     public async Task DeleteNodeAsync(NodeId nodeId, DeleteNodeRequest request, CancellationToken cancellationToken)
     {
         await EnterAsync(nameof(DeleteNodeAsync), cancellationToken);

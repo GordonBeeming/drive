@@ -216,9 +216,6 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             true,
             cancellationToken);
 
-    public Task DeleteNodeAsync(NodeId nodeId, CancellationToken cancellationToken) =>
-        EmptyAsync(HttpMethod.Delete, Routes.Node(nodeId), null, Idempotent(RequestTimeout), cancellationToken);
-
     public Task DeleteNodeAsync(NodeId nodeId, DeleteNodeRequest request, CancellationToken cancellationToken) =>
         EmptyAsync(
             HttpMethod.Post,
