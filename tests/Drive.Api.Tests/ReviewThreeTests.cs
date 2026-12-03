@@ -358,6 +358,8 @@ public sealed class ReviewThreeTests(ApiFactory factory) : IClassFixture<ApiFact
             .ToHashSet();
         foreach (var environment in StartupChecks.Required.Select(r => r.Environment)
             .Concat(StartupChecks.Recommended.Take(1).Select(r => r.Environment))
+            .Append("Drive__Auth__RefreshDerivationKey")
+            .Append("Drive__Auth__PreviousRefreshDerivationKey")
             .Append("Drive__RateLimit__TrustedProxies__0"))
         {
             Assert.True(set.Contains(environment), $"infra/modules/api-app.bicep does not set {environment}");
