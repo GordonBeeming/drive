@@ -479,7 +479,10 @@ public sealed partial class FileProviderAdapter
     {
         var path = _catalog.PathOf(found.Id) ?? string.Empty;
         var row = _catalog.Update(found.Id, r => r with { ChangeSeq = 1 }) ?? found;
-        if (!row.IsDirectory)
+
+        // A report without content keeps what the daemon found: replacing it with the empty payload would install zero
+        // bytes as the newest save while the real ones sit in the folder.
+        if (!row.IsDirectory && request.HasContents != false)
         {
             row = await ReplaceContentsAsync(row, path, payload, request.Mtime, null, ct).ConfigureAwait(false);
         }
@@ -492,6 +495,12 @@ public sealed partial class FileProviderAdapter
     {
         var id = ItemId(request.Item);
         var row = _catalog.Get(id);
+        if (row is null && id != ItemCatalog.RootId && request.Fields?.Contains(WireFields.Contents, StringComparer.Ordinal) == true
+            && !string.IsNullOrEmpty(request.Name) && IsSafeItemId(id))
+        {
+            return await RecreateFromEditAsync(request, id, payload, ct).ConfigureAwait(false);
+        }
+
         if (row is null || id == ItemCatalog.RootId)
         {
             return Fail(request, WireErrorCodes.NotFound, "No such item.");
@@ -556,6 +565,75 @@ public sealed partial class FileProviderAdapter
 
         return ExtensionReply.Of(new WireReply { Id = request.Id, Item = ToWire(row) });
     }
+
+    /// <summary>
+    /// The system delivers a save for an item this device no longer has (another device deleted the file). Answering "no
+    /// such item" makes the system delete its copy, and the bytes in this request are not among the changes it protects.
+    /// The item comes back under the same identifier as a new file made from the delivered content, which is uploaded as
+    /// one: the edit is kept and the deletion is not undone for the rest of the file's history.
+    /// </summary>
+    private async Task<ExtensionReply> RecreateFromEditAsync(WireRequest request, string id, Stream payload, CancellationToken ct)
+    {
+        var parent = _catalog.Get(ItemId(request.Parent)) is { IsDirectory: true } named ? named : _catalog.Get(ItemCatalog.RootId);
+        if (parent is null)
+        {
+            return Fail(request, WireErrorCodes.Unavailable, "The catalog has no root.");
+        }
+
+        var name = request.Name ?? string.Empty;
+        for (var attempt = 1; _catalog.FindChild(parent.Id, name) is not null; attempt++)
+        {
+            name = RecoveredName(request.Name ?? string.Empty, attempt);
+        }
+
+        var staged = Path.Combine(_stagingDirectory, id + ".p");
+        var (hash, length) = await StageAsync(payload, staged, ct).ConfigureAwait(false);
+        var seq = _catalog.NextSeq();
+        var row = new ItemRow
+        {
+            Id = id,
+            Parent = parent.Id,
+            Name = name,
+            IsDirectory = false,
+            Size = length,
+            ContentVersion = ContentVersionOfHash(hash),
+            MetaVersion = seq,
+            Mtime = request.ContentMtime ?? request.Mtime ?? NowMs / 1000.0,
+            CurrentHash = hash,
+            HashedSize = length,
+            HashedTicks = (new FileInfo(staged).LastWriteTimeUtc - DateTime.UnixEpoch).Ticks,
+            StagedPath = staged,
+            StagedKind = StagedKind.Pending,
+            ChangeSeq = seq,
+        };
+
+        try
+        {
+            _catalog.Save(row);
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException)
+        {
+            // Something took the name in the meantime; the system asks again.
+            TryDelete(staged);
+            return Fail(request, WireErrorCodes.Unavailable, "The name was taken while the edit was being kept.");
+        }
+
+        var path = _catalog.PathOf(id) ?? name;
+        _log.LogWarning("The system delivered an edit of {Path}, which this device no longer had; it is kept as a new file.", path);
+        TrackSoon(path);
+        await ReportAsync(new LocalEvent(LocalEventKind.Created, path), ct).ConfigureAwait(false);
+        return ExtensionReply.Of(new WireReply { Id = request.Id, Item = ToWire(row) });
+    }
+
+    private static string RecoveredName(string name, int attempt)
+    {
+        var dot = name.LastIndexOf('.');
+        var suffix = attempt == 1 ? " (kept edit)" : $" (kept edit {attempt})";
+        return dot > 0 ? name[..dot] + suffix + name[dot..] : name + suffix;
+    }
+
+    /// <summary>Identifiers are made by this daemon or the engine; one that is not a plain token is not made into a file name.</summary>
+    private static bool IsSafeItemId(string id) => id.Length is > 0 and <= 64 && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
 
     private void DiscardPrepared(PreparedContents? prepared)
     {

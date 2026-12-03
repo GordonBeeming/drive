@@ -50,6 +50,8 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
 
     internal Action? BeforeDeleteRemoval { get; set; }
 
+    internal Action? AfterHydrateCopy { get; set; }
+
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Size, long Ticks)> _tracked = new(StringComparer.Ordinal);
 
     // Folders already read for unreported items, with the modification time they had; files seen but not yet
@@ -61,6 +63,15 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _downloadAttempts = new(StringComparer.Ordinal);
 
     private string? _domainPath;
+
+    /// <summary>
+    /// Where the domain's folder was the last time this device knew. The domain outlives the daemon, and the engine reads
+    /// the state of files during its catch-up, before the domain is looked up again; without the folder an edit made
+    /// while the daemon was stopped would read as an untouched placeholder.
+    /// </summary>
+    private string? _knownFolder;
+
+    private string? Folder => _domainPath ?? _knownFolder;
     private DomainWatcher? _watcher;
     private bool _disposed;
     private bool _detached;
@@ -80,6 +91,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         _stagingDirectory = Path.Combine(context.StateDirectory, "staging");
         Directory.CreateDirectory(_stagingDirectory);
         _catalog = ItemCatalog.Open(Path.Combine(context.StateDirectory, "fileprovider-catalog.db"));
+        _knownFolder = _catalog.SavedDomainFolder;
     }
 
     private FileProviderOptions _options => _runtime.Options;
@@ -200,6 +212,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             _runtime.Server.Register(_domain, this);
             var path = await _host.AddDomainAsync(_domain, _context.MountName, ct).ConfigureAwait(false);
             _domainPath = Path.TrimEndingDirectorySeparator(path);
+            _catalog.SavedDomainFolder = _domainPath;
             _log.LogInformation("Domain {Domain} is at {Path}.", _domain, _domainPath);
             return _domainPath;
         }
@@ -469,9 +482,9 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         }
 
         Source? disk = null;
-        if (_domainPath is not null)
+        if (Folder is { } folder)
         {
-            var full = LocalFile(_domainPath, path);
+            var full = LocalFile(folder, path);
             if (_fs.Stat(full) is { IsDirectory: false, IsDataless: false } info)
             {
                 disk = new Source(full, info.Size, info.ModifiedTicks);
@@ -679,6 +692,26 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         return changed;
     }
 
+    /// <summary>
+    /// Whether the file holds a save the system delivered and the engine has not committed, or bytes in the folder that
+    /// differ from what the server has.
+    /// </summary>
+    private async Task<bool> HoldsUnuploadedEditsAsync(ItemRow row, string path, CancellationToken ct)
+    {
+        if (row.StagedKind == StagedKind.Pending)
+        {
+            return true;
+        }
+
+        if (SourceOf(row, path) is not { } source)
+        {
+            return false;
+        }
+
+        var hash = await CurrentHashAsync(row, source, ct).ConfigureAwait(false);
+        return row.CleanHash is null || !string.Equals(hash, row.CleanHash, StringComparison.Ordinal);
+    }
+
     private bool HasLocalContent(ItemRow row, string path) => SourceOf(row, path) is not null;
 
     /// <inheritdoc />
@@ -689,6 +722,12 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         if (row.IsDirectory)
         {
             throw new IOException($"'{path}' is a folder.");
+        }
+
+        // The seam: content is never installed over edits that are not recorded as uploaded.
+        if (await HoldsUnuploadedEditsAsync(row, path, cancellationToken).ConfigureAwait(false))
+        {
+            throw new ConcurrentEditException(path);
         }
 
         var final = Path.Combine(_stagingDirectory, row.Id + ".h");
@@ -713,7 +752,13 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         var staged = new FileInfo(final);
         var ticks = (staged.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks;
         var changedVersion = false;
-        var updated = _catalog.Update(row.Id, r =>
+
+        // Tests use this to let a save land while the content was being copied.
+        AfterHydrateCopy?.Invoke();
+
+        // The copy took a while. A save the system delivered meanwhile replaced the generation this hydration started from,
+        // and installing over it would orphan the save and let the engine commit it as an edit of the new version.
+        var updated = UpdateIfObserved(row, r =>
         {
             changedVersion = r.Version != version || r.Size != length;
             return r with
@@ -734,8 +779,19 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
 
         if (updated is null)
         {
-            TryDelete(final);
-            throw new FileNotFoundException($"'{path}' was removed while it downloaded.", path);
+            // The staged file is the hydration's own only when the row did not take another generation's under the same name.
+            if (_catalog.Get(row.Id) is not { } current)
+            {
+                TryDelete(final);
+                throw new FileNotFoundException($"'{path}' was removed while it downloaded.", path);
+            }
+
+            if (!string.Equals(current.StagedPath, final, StringComparison.Ordinal))
+            {
+                TryDelete(final);
+            }
+
+            throw new ConcurrentEditException(path);
         }
 
         if (changedVersion)
@@ -848,19 +904,41 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     }
 
     /// <inheritdoc />
-    public Task<bool> RemoveAsync(string path, CancellationToken cancellationToken)
+    public async Task<bool> RemoveAsync(string path, CancellationToken cancellationToken)
     {
         var row = _catalog.FindByPath(path);
         if (row is null || row.Id == ItemCatalog.RootId)
         {
-            return Task.FromResult(true);
+            return true;
         }
 
-        var removedRows = _catalog.RemoveSubtreeIf(
-            row.Id, tombstone: true, current => !current.IsDirectory || _catalog.Children(current.Id, null, 1).Count == 0);
+        // An edit that is only here (delivered by the system and not uploaded, or saved in the folder) must not go with the
+        // row: the system would then be told the item is gone while it still holds the user's newest bytes, and it deletes
+        // them. The engine keeps a file for which this fails and uploads it as a new one.
+        if (!row.IsDirectory && await HoldsUnuploadedEditsAsync(row, path, cancellationToken).ConfigureAwait(false))
+        {
+            throw new ConcurrentEditException(path);
+        }
+
+        var delivered = false;
+        var removedRows = _catalog.RemoveSubtreeIf(row.Id, tombstone: true, current =>
+        {
+            if (current.StagedKind == StagedKind.Pending)
+            {
+                delivered = true;
+                return false;
+            }
+
+            return !current.IsDirectory || _catalog.Children(current.Id, null, 1).Count == 0;
+        });
+        if (delivered)
+        {
+            throw new ConcurrentEditException(path);
+        }
+
         if (removedRows is null)
         {
-            return Task.FromResult(false);
+            return false;
         }
 
         foreach (var removed in removedRows)
@@ -869,7 +947,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         }
 
         NotifyChanged();
-        return Task.FromResult(true);
+        return true;
     }
 
     /// <inheritdoc />
@@ -1061,10 +1139,10 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             return false;
         }
 
-        var diskHasIt = _domainPath is not null
-            && _fs.Stat(LocalFile(_domainPath, path)) is { IsDirectory: false, IsDataless: false } onDisk
+        var diskHasIt = Folder is { } folderPath
+            && _fs.Stat(LocalFile(folderPath, path)) is { IsDirectory: false, IsDataless: false } onDisk
             && string.Equals(
-                await ContentHash.OfFileAsync(LocalFile(_domainPath, path), cancellationToken).ConfigureAwait(false), hash, StringComparison.Ordinal)
+                await ContentHash.OfFileAsync(LocalFile(folderPath, path), cancellationToken).ConfigureAwait(false), hash, StringComparison.Ordinal)
             && onDisk.Size == source.Size;
         string? discard = null;
         var applied = false;

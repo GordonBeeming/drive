@@ -122,6 +122,11 @@ version would silently replace that version, so the system keeps the edit itself
 modification time) lets the daemon tell a delivery older than a save already in the folder from a newer one. Content equal to what the daemon already has (the folder
 poll saw the edit first, or the system replays a modify) changes nothing, so it is not uploaded twice. Backs `modifyItem`.
 
+Every modify also carries `name` and `parent`, the item's name and folder as the system sees them, whether or not they are listed in
+`fields` (they only rename or move when listed). When the item is gone from the daemon (another device deleted it) and the modify
+carries `contents`, the daemon answers `ok` with the item re-made under the same id as a new file with those contents, never `not_found`:
+the system deletes the local file on `noSuchItem`, and the bytes in this request are not among the changes it protects.
+
 ### `delete`
 
 Request: `item`, `baseContentVersion`, `baseMetaVersion`, `recursive` (the system's own option). The delete is refused with `version_conflict` when either base version is not the item's current one (the extension answers `.deletionRejected`, so the system puts the item back), and a folder that has children is refused with `not_empty` unless `recursive` is true (`.directoryNotEmpty`), so a child the system has not listed yet is not deleted with its parent. `not_found` is an error, which the extension treats as

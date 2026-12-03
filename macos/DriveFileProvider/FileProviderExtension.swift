@@ -157,15 +157,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             wire.baseMetaVersion = Self.string(version.metadataVersion)
             wire.contentMtime = (item.contentModificationDate ?? nil)?.timeIntervalSince1970
             var names: [String] = []
+            // Where the item is as the system sees it, always sent: when the daemon has dropped the item (another device
+            // deleted it) a save for it cannot be answered with "no such item", which makes the system delete the file with
+            // the save in it, so the daemon keeps the save as a new file there. "fields" still says what changed.
+            wire.name = item.filename
+            wire.parent = DriveItem.wireID(for: item.parentItemIdentifier)
             if changedFields.contains(.contents) { names.append("contents") }
-            if changedFields.contains(.filename) {
-                names.append("name")
-                wire.name = item.filename
-            }
-            if changedFields.contains(.parentItemIdentifier) {
-                names.append("parent")
-                wire.parent = DriveItem.wireID(for: item.parentItemIdentifier)
-            }
+            if changedFields.contains(.filename) { names.append("name") }
+            if changedFields.contains(.parentItemIdentifier) { names.append("parent") }
             if changedFields.contains(.contentModificationDate) {
                 names.append("mtime")
                 wire.mtime = (item.contentModificationDate ?? nil)?.timeIntervalSince1970

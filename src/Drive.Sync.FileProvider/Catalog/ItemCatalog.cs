@@ -225,6 +225,19 @@ internal sealed class ItemCatalog : IDisposable
         root.ExecuteNonQuery();
     }
 
+    /// <summary>Where the domain's folder was last seen, kept so a restarted daemon can look at it before the domain is looked up.</summary>
+    public string? SavedDomainFolder
+    {
+        get => GetMeta("domain_folder");
+        set
+        {
+            if (value is not null)
+            {
+                SetMeta("domain_folder", value);
+            }
+        }
+    }
+
     // ---- transactions ----
 
     public T InTransaction<T>(Func<T> work)
