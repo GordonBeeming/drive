@@ -186,9 +186,12 @@ public sealed class FakeDriveApi : IDriveApi, IDisposable
         return Task.FromResult(node);
     }
 
-    public Task DeleteNodeAsync(NodeId nodeId, CancellationToken cancellationToken)
+    public Task DeleteNodeAsync(NodeId nodeId, CancellationToken cancellationToken) => DeleteNodeAsync(nodeId, new DeleteNodeRequest(true), cancellationToken);
+
+    public Task DeleteNodeAsync(NodeId nodeId, DeleteNodeRequest request, CancellationToken cancellationToken)
     {
         Record(nameof(DeleteNodeAsync));
+        LastDelete = request;
         Nodes.Remove(nodeId);
         return Task.CompletedTask;
     }
@@ -295,6 +298,13 @@ public sealed class FakeDriveApi : IDriveApi, IDisposable
     public Task<MountInfo> GetMountAsync(MountId mountId, CancellationToken cancellationToken) => throw new NotSupportedException();
 
     public Task<ChangePage> GetChangesAsync(MountId mountId, long since, int? limit, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    /// <summary>What the CLI sent with the last delete.</summary>
+    public DeleteNodeRequest? LastDelete { get; private set; }
+
+    public Task<RenewLeaseItem> RenewLeaseAsync(NodeId nodeId, RenewLeaseRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task<BatchRenewResponse> RenewLeasesAsync(MountId mountId, BatchRenewRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
 
     public Task<BatchLeaseResponse> RequestLeasesAsync(MountId mountId, BatchLeaseRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
 

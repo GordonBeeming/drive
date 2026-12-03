@@ -180,7 +180,7 @@ public sealed class SafetyTests : IAsyncLifetime
         await TestDevice.EventuallyAsync(() => StatusOf(_a).State == "paused", "the local deletions to be held");
         Assert.Contains("4 files and folders are missing", StatusOf(_a).Error, StringComparison.Ordinal);
 
-        await _server.CreateClient(DeviceId.New()).DeleteNodeAsync(_server.Find(_mount.Id, "other.txt")!.Id, CancellationToken.None);
+        await _server.CreateClient(DeviceId.New()).DeleteSeeingEverythingAsync(_server.Find(_mount.Id, "other.txt")!.Id);
 
         await TestDevice.EventuallyAsync(() => !_a.Exists("other.txt"), "the server's deletion to apply while local ones are held");
         Assert.Equal("paused", StatusOf(_a).State);
@@ -297,7 +297,7 @@ public sealed class SafetyTests : IAsyncLifetime
         await _a.StopDaemonAsync();
         var mine = TestDevice.Random(700, 5);
         File.WriteAllBytes(_a.PathOf("r.txt"), mine);
-        await _server.CreateClient(DeviceId.New()).DeleteNodeAsync(original, CancellationToken.None);
+        await _server.CreateClient(DeviceId.New()).DeleteSeeingEverythingAsync(original);
 
         await _a.RestartAsync();
 
@@ -468,7 +468,7 @@ public sealed class SafetyTests : IAsyncLifetime
         Assert.Equal(expected[hidden], _server.ReadFile(_mount.Id, hidden));
 
         // Once the clash goes away on the server, the other one is shown.
-        await _server.CreateClient(DeviceId.New()).DeleteNodeAsync(_server.Find(_mount.Id, shown)!.Id, CancellationToken.None);
+        await _server.CreateClient(DeviceId.New()).DeleteSeeingEverythingAsync(_server.Find(_mount.Id, shown)!.Id);
         await _a.EventuallyStateAsync(hidden, "placeholder");
         await _a.Daemon.PullAsync(null, _a.PathOf(hidden), true, CancellationToken.None);
         Assert.Equal(expected[hidden], File.ReadAllBytes(Directory.GetFiles(_a.Root, "*.md").Single()));

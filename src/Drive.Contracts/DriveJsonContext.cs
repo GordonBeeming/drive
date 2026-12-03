@@ -47,6 +47,7 @@ namespace Drive.Contracts;
 [JsonSerializable(typeof(VersionInfo))]
 [JsonSerializable(typeof(ChunkRef))]
 [JsonSerializable(typeof(VersionChunkList))]
+[JsonSerializable(typeof(DeleteNodeRequest))]
 // Change feed
 [JsonSerializable(typeof(Change))]
 [JsonSerializable(typeof(ChangePage))]
@@ -55,6 +56,10 @@ namespace Drive.Contracts;
 [JsonSerializable(typeof(BatchLeaseRequest))]
 [JsonSerializable(typeof(BatchLeaseItem))]
 [JsonSerializable(typeof(BatchLeaseResponse))]
+[JsonSerializable(typeof(RenewLeaseRequest))]
+[JsonSerializable(typeof(RenewLeaseItem))]
+[JsonSerializable(typeof(BatchRenewRequest))]
+[JsonSerializable(typeof(BatchRenewResponse))]
 // Upload
 [JsonSerializable(typeof(DeclareIntentRequest))]
 [JsonSerializable(typeof(DeclareIntentResponse))]

@@ -21,8 +21,8 @@ public sealed class RobustnessTests
         await b.StopDaemonAsync();
 
         // The skipped change is the delete: nothing later in the page would reveal that it was missed.
-        await server.CreateClient(DeviceId.New()).DeleteNodeAsync(
-            server.Find(mount.Id, "gone.txt")?.Id ?? throw new InvalidOperationException(), CancellationToken.None);
+        await server.CreateClient(DeviceId.New()).DeleteSeeingEverythingAsync(
+            server.Find(mount.Id, "gone.txt")?.Id ?? throw new InvalidOperationException());
         await server.SeedFileAsync(mount.Id, "new.txt", TestDevice.Random(200, seed: 1));
         server.DropFirstChangeOfNextPage = true;
         await b.StartDaemonAsync();
