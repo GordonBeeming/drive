@@ -47,7 +47,7 @@ Repository environment `release` (signing and tap jobs run in it, so a protectio
 
 | Variable | What it is |
 | --- | --- |
-| `CASK_MIN_MACOS` | Optional. Minimum macOS as a Homebrew symbol name, default `sonoma` |
+| `CASK_MIN_MACOS` | Optional. Minimum macOS as a Homebrew symbol name, default `sequoia`, the app's deployment target (macOS 15) |
 
 One environment per deploy target (`dev`, `uat`, `prod`; the name you pick is what the OIDC subject carries):
 
