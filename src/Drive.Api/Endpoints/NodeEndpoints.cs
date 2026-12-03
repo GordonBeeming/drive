@@ -24,6 +24,7 @@ public static class NodeEndpoints
         app.MapGet(Routes.NodeChildrenTemplate, ListChildrenAsync);
         app.MapPatch(Routes.NodeTemplate, UpdateAsync);
         app.MapDelete(Routes.NodeTemplate, DeleteAsync);
+        app.MapPost(Routes.NodeDeleteTemplate, CheckedDeleteAsync);
     }
 
     private static async Task<IResult> CreateAsync(
@@ -248,6 +249,97 @@ public static class NodeEndpoints
 
         return TypedResults.NoContent();
     }
+
+    private sealed class SubtreeRow
+    {
+        public Guid Id { get; set; }
+
+        public int Kind { get; set; }
+
+        public long Version { get; set; }
+    }
+
+    private static async Task<IResult> CheckedDeleteAsync(
+        NodeId nodeId,
+        DeleteNodeRequest request,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        var (visible, _) = await access.RequireNodeAsync(caller, nodeId.Value, MountRole.Writer, ct, allowDeleted: true)
+            .ConfigureAwait(false);
+        if (visible.ParentId is null)
+        {
+            throw ApiException.Invalid("The root folder cannot be deleted.");
+        }
+
+        if (visible.DeletedAt is not null)
+        {
+            return TypedResults.NoContent();
+        }
+
+        await work.RunAsync(visible.MountId, caller, MountRole.Writer, async txn =>
+        {
+            var node = await txn.Db.Nodes
+                .Where(n => n.Id == nodeId.Value && n.MountId == txn.MountId && n.DeletedAt == null)
+                .Select(n => new { n.Kind, n.CurrentVersionNumber })
+                .SingleOrDefaultAsync(ct)
+                .ConfigureAwait(false);
+            if (node is null)
+            {
+                return false;
+            }
+
+            if (node.Kind == NodeKind.File)
+            {
+                var expected = request.ExpectedVersion ?? throw ApiException.Invalid("ExpectedVersion is required to delete a file.");
+                if (expected != node.CurrentVersionNumber)
+                {
+                    throw new ApiException(ErrorCodes.VersionConflict, "The file changed since its base version.");
+                }
+            }
+            else
+            {
+                var below = await SubtreeBelowAsync(txn, nodeId.Value, ct).ConfigureAwait(false);
+                if (below.Count > 0 && !request.Recursive)
+                {
+                    throw new ApiException(ErrorCodes.NotEmpty, "The folder is not empty.");
+                }
+
+                if (request.Recursive)
+                {
+                    if (request.ExpectedDescendantCount is not { } count || string.IsNullOrEmpty(request.ExpectedSubtreeDigest))
+                    {
+                        throw ApiException.Invalid("ExpectedDescendantCount and ExpectedSubtreeDigest are required for a recursive delete.");
+                    }
+
+                    var digest = SubtreeDigest.Compute(below.Select(r => (NodeId.From(r.Id), r.Kind == (int)NodeKind.File ? r.Version : 0L)));
+                    if (count != below.Count || !string.Equals(digest, request.ExpectedSubtreeDigest, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new ApiException(ErrorCodes.SubtreeChanged, "The folder's contents changed since they were last seen.");
+                    }
+                }
+            }
+
+            await DeleteSubtreeAsync(txn, nodeId.Value, ct).ConfigureAwait(false);
+            txn.Append(new ChangeSpec(ChangeKind.NodeDeleted, caller.Device, nodeId.Value));
+            return true;
+        }, ct).ConfigureAwait(false);
+
+        return TypedResults.NoContent();
+    }
+
+    /// <summary>The live nodes under a folder (not the folder), with what the caller's digest is made of.</summary>
+    private static async Task<List<SubtreeRow>> SubtreeBelowAsync(MountTxn txn, Guid folderId, CancellationToken ct) =>
+        await txn.Db.Database.SqlQuery<SubtreeRow>($"""
+            WITH t AS (
+                SELECT Id, Kind, CurrentVersionNumber FROM Nodes WHERE ParentId = {folderId} AND DeletedAt IS NULL
+                UNION ALL
+                SELECT n.Id, n.Kind, n.CurrentVersionNumber FROM Nodes n JOIN t ON n.ParentId = t.Id WHERE n.DeletedAt IS NULL)
+            SELECT Id, Kind, CurrentVersionNumber AS Version FROM t OPTION (MAXRECURSION 0)
+            """).ToListAsync(ct).ConfigureAwait(false);
 
     /// <summary>
     /// Marks a node and everything under it deleted and drops the leases and open uploads on them, as

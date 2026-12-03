@@ -476,7 +476,7 @@ public static class BatchEndpoints
                     return Fail(ErrorCodes.VersionConflict);
                 }
 
-                var outcome = await leases.GrantOneAsync(txn, set, nodeId, device, ct).ConfigureAwait(false);
+                var outcome = leases.GrantOne(txn, set, nodeId, device);
                 if (outcome.ErrorCode is { } leaseError)
                 {
                     return Fail(leaseError);
