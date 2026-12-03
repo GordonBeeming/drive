@@ -37,7 +37,7 @@ internal sealed partial class MountEngine
     private static readonly TimeSpan QuickCall = TimeSpan.FromSeconds(2);
 
     /// <summary>Items per batch call right now: between 10 and the API's limit, adapted to how fast calls are answered.</summary>
-    private int BatchCap => Math.Clamp(Volatile.Read(ref _batchCap), 10, DriveLimits.BatchIntentsMax);
+    internal int BatchCap => Math.Clamp(Volatile.Read(ref _batchCap), 10, DriveLimits.BatchIntentsMax);
 
     /// <summary>
     /// Runs one write to the mount on its own: the API serialises writes per mount, so sending another while one is in
@@ -48,14 +48,23 @@ internal sealed partial class MountEngine
         // A call for a handful of files, or any single write, is what a person is waiting for: it goes ahead of queued batches.
         await _mountWrites.WaitAsync(urgent || items <= 5, ct).ConfigureAwait(false);
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var timedOut = false;
         try
         {
             return await call().ConfigureAwait(false);
         }
+        catch (Exception ex) when (items > 0 && ex is IConnectionFailure { IsTimeout: true })
+        {
+            // No answer in time: the same batch at the same size would likely time out again, so the retry goes out at
+            // half. A failure to reach the server at all says nothing about size and leaves it as it is.
+            timedOut = true;
+            Volatile.Write(ref _batchCap, Math.Max(10, BatchCap / 2));
+            throw;
+        }
         finally
         {
             var took = System.Diagnostics.Stopwatch.GetElapsedTime(started);
-            if (items > 0)
+            if (items > 0 && !timedOut)
             {
                 var cap = BatchCap;
                 if (took > SlowCall)
