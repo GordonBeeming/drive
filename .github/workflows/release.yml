@@ -124,11 +124,10 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # Re-running a version for the same commit reuses what is already published instead of pushing a
-      # second build under the same tag.
-      # Re-running a version for the same commit reuses what is already published instead of pushing a
       # second build under the same tag. A reused digest must carry a provenance attestation for this
-      # commit, or deploy would refuse it forever; one missing after a push that failed before attesting
-      # is repaired below.
+      # commit, or deploy would refuse it forever. One that has none is attested only when the image itself says
+      # this build made it for this commit and version (see scripts/existing-image-state.sh); an image at the tag
+      # from another commit, or one that cannot show where it came from, fails the job instead of being certified.
       - name: Look for an existing image for this version
         id: existing
         env:
@@ -147,13 +146,12 @@ jobs:
           esac
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
           echo "${REGISTRY_IMAGE}:${VERSION} already exists at ${digest}, reusing it"
-          if gh attestation verify "oci://${REGISTRY_IMAGE}@${digest}" --repo "${REPOSITORY}" \
-            --signer-workflow "${REPOSITORY}/.github/workflows/release.yml" --source-digest "${SHA}" > /dev/null 2>&1; then
-            echo "attested=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No attestation for ${SHA} on ${digest}; it will be created."
-            echo "attested=false" >> "$GITHUB_OUTPUT"
-          fi
+          state="$(IMAGE="${REGISTRY_IMAGE}" DIGEST="${digest}" scripts/existing-image-state.sh)"
+          case "${state}" in
+            attested) echo "attested=true" >> "$GITHUB_OUTPUT" ;;
+            repair) echo "attested=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "unexpected state '${state}'" >&2; exit 1 ;;
+          esac
 
       # Buildx's own provenance is off: the signed attestation below is what consumers verify, and it
       # keeps the pushed tag a plain single-platform manifest. `latest` is a convenience pointer to the
