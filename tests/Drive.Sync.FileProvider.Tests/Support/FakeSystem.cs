@@ -49,6 +49,9 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
     public string? EvictFailure { get; set; }
 
+    /// <summary>Runs while the system is taking a file's bytes, where a save the system delivers can interleave.</summary>
+    public Func<Task>? DuringEvict { get; set; }
+
     /// <summary>Whether a download request is carried out. A test that wants hydrated content to stay staged turns it off.</summary>
     public bool AutoDownload { get; set; } = true;
 
@@ -176,6 +179,11 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
             {
                 failures.Add(new HostItemFailure(id, failure));
                 continue;
+            }
+
+            if (DuringEvict is { } during)
+            {
+                await during();
             }
 
             var path = await PathOfAsync(id);

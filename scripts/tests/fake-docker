@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # Stand-in for `docker buildx imagetools inspect`. FAKE_DOCKER_MODE: ok | missing | error.
 set -euo pipefail
+# Reading an image's labels: FAKE_DOCKER_REVISION and FAKE_DOCKER_VERSION are what the image says it was built from.
+if [[ "$*" == *"{{json .Image}}"* ]]; then
+  [[ "${FAKE_DOCKER_MODE:-ok}" == ok ]] || { echo "ERROR: denied" >&2; exit 1; }
+  printf '{"config":{"Labels":{"org.opencontainers.image.revision":"%s","org.opencontainers.image.version":"%s"}}}\n' "${FAKE_DOCKER_REVISION:-}" "${FAKE_DOCKER_VERSION:-}"
+  exit 0
+fi
 case "${FAKE_DOCKER_MODE:-ok}" in
   ok) echo "sha256:$(printf 'a%.0s' {1..64})" ;;
   missing) echo "ERROR: ghcr.io/o/x:1.0.0: not found" >&2; exit 1 ;;

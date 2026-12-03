@@ -63,4 +63,41 @@ assert_eq "digest: missing exits 3" 3 "$code"
 digest error
 assert_eq "digest: other failure exits 1" 1 "$code"
 
+state() { # env assignments...
+  : > "$FAKE_GH_LOG"
+  out="$(env PATH="$work/bin:$PATH" IMAGE=ghcr.io/o/drive-api DIGEST="sha256:$(printf 'a%.0s' {1..64})" REPOSITORY=o/drive SHA=aaaa VERSION=1.2.3 \
+    "$@" bash "$here/../existing-image-state.sh" 2> "$work/state.err")"
+  code=$?
+  err="$(cat "$work/state.err")"
+}
+
+state FAKE_GH_ATTEST=ok
+assert_eq "existing image, attested for this commit: reuse" attested "$out"
+assert_eq "existing image, attested for this commit: exit 0" 0 "$code"
+
+state FAKE_GH_ATTEST=other-source FAKE_DOCKER_REVISION=aaaa FAKE_DOCKER_VERSION=1.2.3
+assert_eq "existing image attested for another commit: refused" refuse "$out"
+assert_eq "existing image attested for another commit: exit 1" 1 "$code"
+assert_contains "existing image attested for another commit: says why" "$err" "different commit"
+
+state FAKE_GH_ATTEST=none FAKE_DOCKER_REVISION=aaaa FAKE_DOCKER_VERSION=1.2.3
+assert_eq "no attestation, labels name this commit and version: repair" repair "$out"
+assert_eq "no attestation, labels name this commit and version: exit 0" 0 "$code"
+
+state FAKE_GH_ATTEST=none FAKE_DOCKER_REVISION=bbbb FAKE_DOCKER_VERSION=1.2.3
+assert_eq "no attestation, image built from an earlier commit: refused" refuse "$out"
+assert_eq "no attestation, image built from an earlier commit: exit 1" 1 "$code"
+
+state FAKE_GH_ATTEST=none FAKE_DOCKER_REVISION=aaaa FAKE_DOCKER_VERSION=1.2.2
+assert_eq "no attestation, labels name another version: refused" refuse "$out"
+
+state FAKE_GH_ATTEST=none FAKE_DOCKER_REVISION= FAKE_DOCKER_VERSION=
+assert_eq "no attestation, image carries no labels: refused" refuse "$out"
+
+state FAKE_GH_ATTEST=error FAKE_DOCKER_REVISION=bbbb FAKE_DOCKER_VERSION=1.2.3
+assert_eq "verification failing for another reason, wrong labels: refused" refuse "$out"
+
+state FAKE_GH_ATTEST=none FAKE_DOCKER_MODE=error
+assert_eq "no attestation, labels unreadable: refused" refuse "$out"
+
 finish

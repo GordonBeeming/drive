@@ -787,23 +787,39 @@ public sealed partial class FileProviderAdapter
             return Fail(request, WireErrorCodes.NotFound, "No such item.");
         }
 
-        // A delete is for the item as the system last saw it. When this device holds content of that file the system has
-        // not seen (a newer save waiting for upload, or content of another version), the delete is for something
-        // else, and carrying it out would destroy that content and queue the removal of the file on the server.
-        if (StaleBase(request, row))
+        // Both refusals are decided inside the removal's own transaction: a save or a child that arrives after a check made
+        // here would otherwise be deleted by an answer given before it existed.
+        ExtensionReply? refusal = null;
+        string? path = null;
+        var removedRows = _catalog.RemoveSubtreeIf(id, tombstone: false, current =>
         {
-            return Fail(request, WireErrorCodes.VersionConflict, $"'{row.Name}' changed since the delete was made; it is not deleted.");
+            // A delete is for the item as the system last saw it. When this device holds content of that file the system has
+            // not seen (a newer save waiting for upload, or content of another version), the delete is for something
+            // else, and carrying it out would destroy that content and queue the removal of the file on the server.
+            if (StaleBase(request, current))
+            {
+                refusal = Fail(request, WireErrorCodes.VersionConflict, $"'{current.Name}' changed since the delete was made; it is not deleted.");
+                return false;
+            }
+
+            // The system deletes a folder it believes is empty without the recursive option. A child that arrived and has not
+            // been listed to it yet is something it has never seen, and is not deleted with its parent.
+            if (current.IsDirectory && request.Recursive != true && _catalog.Children(id, null, 1).Count > 0)
+            {
+                refusal = Fail(request, WireErrorCodes.NotEmpty, $"'{current.Name}' has items the system has not seen; it is not deleted.");
+                return false;
+            }
+
+            path = _catalog.PathOf(id);
+            return true;
+        }, BeforeDeleteRemoval);
+
+        if (removedRows is null)
+        {
+            return refusal ?? Fail(request, WireErrorCodes.NotFound, "No such item.");
         }
 
-        // The system deletes a folder it believes is empty without the recursive option. A child that arrived and has not
-        // been listed to it yet is something it has never seen, and is not deleted with its parent.
-        if (row.IsDirectory && request.Recursive != true && _catalog.Children(id, null, 1).Count > 0)
-        {
-            return Fail(request, WireErrorCodes.NotEmpty, $"'{row.Name}' has items the system has not seen; it is not deleted.");
-        }
-
-        var path = _catalog.PathOf(id);
-        foreach (var removed in _catalog.RemoveSubtree(id, tombstone: false))
+        foreach (var removed in removedRows)
         {
             DeleteStaged(removed);
         }

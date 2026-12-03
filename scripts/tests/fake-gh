@@ -9,6 +9,17 @@
 set -euo pipefail
 echo "$*" >> "${FAKE_GH_LOG:?}"
 
+# gh attestation verify. FAKE_GH_ATTEST: ok (verifies for any source), other-source (verifies only without --source-digest),
+# none (nothing found), error (fails for another reason).
+if [[ "${1:-}" == attestation ]]; then
+  case "${FAKE_GH_ATTEST:-none}" in
+    ok) exit 0 ;;
+    other-source) [[ "$*" == *"--source-digest"* ]] && { echo "verification failed: source digest mismatch" >&2; exit 1; }; exit 0 ;;
+    none) echo "no attestations found" >&2; exit 1 ;;
+    *) echo "HTTP 502" >&2; exit 1 ;;
+  esac
+fi
+
 args=("$@")
 method=GET
 [[ "${args[1]}" == "-X" ]] && method="${args[2]}"

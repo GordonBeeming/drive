@@ -34,6 +34,15 @@ assert_contains "success: migrator image set on the job" "$calls" "containerapp 
 assert_contains "success: sweep moved to the new image" "$calls" "containerapp job update --resource-group rg-drive --name sweep --image ghcr.io/o/drive-migrator:1.2.3"
 assert_contains "success: API rolled" "$calls" "containerapp update --resource-group rg-drive --name api --image ghcr.io/o/drive-api:1.2.3"
 assert_contains "success: waited for the revision" "$calls" "containerapp revision show"
+assert_contains "success: cutover started with its own argument" "$calls" "containerapp job start --resource-group rg-drive --name migrate --args cutover --query name"
+starts="$(grep 'containerapp job start' <<< "$calls")"
+assert_eq "success: the job is started twice, migrate then cutover" 2 "$(wc -l <<< "$starts" | tr -d ' ')"
+assert_not_contains "success: the first start is the plain migrate" "$(head -1 <<< "$starts")" "--args"
+roll_line="$(grep -n 'containerapp update' <<< "$calls" | head -1 | cut -d: -f1)"
+health_line="$(grep -n 'containerapp revision show' <<< "$calls" | tail -1 | cut -d: -f1)"
+cutover_line="$(grep -n -- '--args cutover' <<< "$calls" | head -1 | cut -d: -f1)"
+assert_eq "success: the cutover comes after the roll and the health wait" 1 "$(( roll_line < health_line && health_line < cutover_line ? 1 : 0 ))"
+assert_contains "success: says it is done" "$out" "deploy: done"
 
 run "Succeeded" REVISION_SUFFIX=d123x1
 assert_contains "suffix: forces a new revision" "$calls" "--image ghcr.io/o/drive-api:1.2.3 --revision-suffix d123x1"
@@ -59,9 +68,25 @@ assert_contains "timeout: says so" "$out" "giving up"
 
 run "Succeeded" FAKE_AZ_REVISION_STATE="Provisioned\tFailed\tNone"
 assert_eq "bad revision: exit 1" 1 "$code"
+assert_not_contains "bad revision: no cutover" "$calls" "--args cutover"
 
 run "Succeeded" FAKE_AZ_REVISION_STATE="Provisioned\tRunning\tUnhealthy"
 assert_eq "never healthy: exit 1 after the timeout" 1 "$code"
+assert_not_contains "never healthy: no cutover" "$calls" "--args cutover"
+
+run "Succeeded Failed" FAKE_AZ_LOG_ROWS=$'2026-01-01T00:00:00Z\tCutover refused'
+assert_eq "cutover failed: exit 3" 3 "$code"
+assert_contains "cutover failed: the API had been rolled" "$calls" "containerapp update --resource-group rg-drive --name api"
+assert_contains "cutover failed: logs queried" "$out" "Cutover refused"
+assert_contains "cutover failed: says the system keeps working" "$out" "serving on the expanded schema"
+
+run "Succeeded Running"
+assert_eq "cutover timed out: exit 3" 3 "$code"
+assert_contains "cutover timed out: says so" "$out" "giving up"
+
+run "Failed"
+assert_eq "migrate failed: exit 1" 1 "$code"
+assert_not_contains "migrate failed: no cutover" "$calls" "--args cutover"
 
 run "Succeeded" "MIGRATE_JOB_NAME=x'; drop"
 assert_eq "bad job name: exit 64" 64 "$code"

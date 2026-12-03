@@ -170,7 +170,7 @@ public sealed class ContractsTests
                 "LoginAsync", "RefreshAsync", "LogoutAsync", "WhoAmIAsync", "CreateUserAsync",
                 "RegisterDeviceAsync", "CreateMountAsync", "ListMountsAsync", "GetMountAsync", "ShareMountAsync",
                 "CreateNodeAsync", "GetNodeAsync", "ListChildrenAsync", "UpdateNodeAsync", "DeleteNodeAsync",
-                "GetChangesAsync", "RequestLeaseAsync", "RequestLeasesAsync", "ReleaseLeaseAsync", "UnlockAsync",
+                "GetChangesAsync", "RequestLeaseAsync", "RequestLeasesAsync", "RenewLeaseAsync", "RenewLeasesAsync", "ReleaseLeaseAsync", "UnlockAsync",
                 "DeclareIntentAsync", "UploadChunksAsync", "CommitUploadAsync", "GetVersionChunksAsync", "OpenChunkAsync",
             },
             methods);

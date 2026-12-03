@@ -168,6 +168,12 @@ az containerapp revision restart -g <resourceGroupName> -n <apiAppName> \
   --revision "$(az containerapp revision list -g <resourceGroupName> -n <apiAppName> --query '[0].name' -o tsv)"
 ```
 
+Then run the cutover, which makes the name key unique and drops the old index. It is a separate step so the API revision that was serving while the first one ran never meets a schema it cannot write to. It refuses (and changes nothing) while a node without a key was created in the last minute, which means an old revision is still serving; run it again once that revision has stopped.
+
+```sh
+az containerapp job start -g <resourceGroupName> -n <migrateJobName> --args cutover
+```
+
 ## 8. Check the tunnel container
 
 ```sh

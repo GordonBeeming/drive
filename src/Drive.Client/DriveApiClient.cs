@@ -219,6 +219,14 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
     public Task DeleteNodeAsync(NodeId nodeId, CancellationToken cancellationToken) =>
         EmptyAsync(HttpMethod.Delete, Routes.Node(nodeId), null, Idempotent(RequestTimeout), cancellationToken);
 
+    public Task DeleteNodeAsync(NodeId nodeId, DeleteNodeRequest request, CancellationToken cancellationToken) =>
+        EmptyAsync(
+            HttpMethod.Post,
+            Routes.NodeDelete(nodeId),
+            Body(request, DriveJsonContext.Default.DeleteNodeRequest),
+            Idempotent(RequestTimeout),
+            cancellationToken);
+
     // Change feed
 
     public Task<ChangePage> GetChangesAsync(MountId mountId, long since, int? limit, CancellationToken cancellationToken) =>
@@ -244,6 +252,26 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             Routes.MountLeasesBatch(mountId),
             Body(request, DriveJsonContext.Default.BatchLeaseRequest),
             DriveJsonContext.Default.BatchLeaseResponse,
+            BatchPolicy,
+            true,
+            cancellationToken);
+
+    public Task<RenewLeaseItem> RenewLeaseAsync(NodeId nodeId, RenewLeaseRequest request, CancellationToken cancellationToken) =>
+        JsonAsync(
+            HttpMethod.Post,
+            Routes.NodeLeaseRenew(nodeId),
+            Body(request, DriveJsonContext.Default.RenewLeaseRequest),
+            DriveJsonContext.Default.RenewLeaseItem,
+            Idempotent(RequestTimeout),
+            true,
+            cancellationToken);
+
+    public Task<BatchRenewResponse> RenewLeasesAsync(MountId mountId, BatchRenewRequest request, CancellationToken cancellationToken) =>
+        JsonAsync(
+            HttpMethod.Post,
+            Routes.MountLeasesRenew(mountId),
+            Body(request, DriveJsonContext.Default.BatchRenewRequest),
+            DriveJsonContext.Default.BatchRenewResponse,
             BatchPolicy,
             true,
             cancellationToken);

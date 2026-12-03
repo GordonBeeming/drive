@@ -127,6 +127,56 @@ public sealed class BlobChunkStore : IChunkStore
         }
     }
 
+    public async IAsyncEnumerable<StoredChunkBlob> ListOlderThanAsync(
+        DateTimeOffset cutoff,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var pages = _container.GetBlobsAsync(BlobTraits.None, BlobStates.None, "chunks/", cancellationToken).AsPages().GetAsyncEnumerator(cancellationToken);
+        try
+        {
+            while (await NextPageAsync(pages, cancellationToken).ConfigureAwait(false) is { } page)
+            {
+                foreach (var blob in page.Values)
+                {
+                    if (blob.Properties.LastModified is { } modified && modified < cutoff && ParseName(blob.Name) is { } found)
+                    {
+                        yield return found;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            await pages.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The next page of the listing, or null at the end (or when the container does not exist, so nothing was ever stored).</summary>
+    private static async Task<Page<BlobItem>?> NextPageAsync(IAsyncEnumerator<Page<BlobItem>> pages, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await pages.MoveNextAsync().ConfigureAwait(false) ? pages.Current : null;
+        }
+        catch (RequestFailedException ex) when (ex.Status == 404)
+        {
+            return null;
+        }
+        catch (Exception ex) when (IsUnavailable(ex, cancellationToken))
+        {
+            throw new ChunkStoreUnavailableException(ex);
+        }
+    }
+
+    /// <summary>Reads <c>chunks/{mountId}/{sha256}</c>; anything else under the prefix is not ours and is left alone.</summary>
+    private static StoredChunkBlob? ParseName(string name)
+    {
+        var parts = name.Split('/');
+        return parts.Length == 3 && parts[0] == "chunks" && Guid.TryParseExact(parts[1], "D", out var mount) && ContentHash.TryFromHex(parts[2], out var hash)
+            ? new StoredChunkBlob(mount, hash)
+            : null;
+    }
+
     private static string BlobName(Guid mountId, ContentHash hash) =>
         $"chunks/{mountId:D}/{hash.Hex}";
 

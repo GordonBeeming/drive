@@ -102,7 +102,7 @@ public static class BatchEndpoints
     {
         var caller = Caller.From(principal);
         await access.RequireMountAsync(caller, mountId.Value, MountRole.Writer, ct).ConfigureAwait(false);
-        var items = request.Items ?? throw ApiException.Invalid("Items is required.");
+        var items = RequireItems(request.Items);
         if (items.Count > DriveLimits.BatchNodesMax)
         {
             throw ApiException.TooMany("Too many nodes in one batch.", DriveLimits.BatchNodesMax);
@@ -212,12 +212,23 @@ public static class BatchEndpoints
         return TypedResults.Ok(new BatchCreateNodesResponse(results));
     }
 
+    /// <summary>
+    /// A null entry has no id to hang a per-item error on, so it is refused for the whole request, before any item is looked at.
+    /// Everything with an id is isolated item by item from there on.
+    /// </summary>
+    private static IReadOnlyList<T> RequireItems<T>(IReadOnlyList<T>? items)
+        where T : class
+    {
+        var list = items ?? throw ApiException.Invalid("Items is required.");
+        return list.Any(i => i is null) ? throw ApiException.Invalid("Items must not contain null entries.") : list;
+    }
+
     // ---- uploads ----
 
     private sealed record Accepted(BatchIntentItem Item, UploadSession Session, IReadOnlyList<ChunkRef> Chunks);
 
     /// <summary>What can be decided about an item without touching the database, worked out before the mount lock is taken.</summary>
-    private sealed record PreparedIntent(
+    internal sealed record PreparedIntent(
         BatchIntentItem Item,
         IReadOnlyList<ChunkRef>? Chunks,
         string? Error,
@@ -255,6 +266,25 @@ public static class BatchEndpoints
         }
     }
 
+    /// <summary>
+    /// The stored sessions whose manifest rows are worth reading: those that could be a replay of an item in this batch.
+    /// A session qualifies only if it is this device's, in this mount, for the item's file, with the item's own id and as
+    /// many chunks as the item lists. Anything else cannot match item by item, so its manifest is never loaded; and because
+    /// each candidate's stored count equals an incoming item's count, the references read are bounded by the references in
+    /// the request, which are capped by <see cref="DriveLimits.BatchChunkRefsMax"/>.
+    /// </summary>
+    internal static List<Guid> ReplayCandidates(IEnumerable<UploadSession> stored, IReadOnlyList<PreparedIntent> prepared, Guid mountId, Guid device)
+    {
+        var wanted = prepared
+            .Where(p => p.Error is null && p.Chunks is not null)
+            .ToLookup(p => p.Item.UploadSessionId.Value);
+        return stored
+            .Where(s => s.MountId == mountId && s.DeviceId == device
+                && wanted[s.Id].Any(p => p.Item.NodeId.Value == s.NodeId && p.Chunks!.Count == s.ChunkCount))
+            .Select(s => s.Id)
+            .ToList();
+    }
+
     private sealed class ChunkProblemRow
     {
         public Guid SessionId { get; set; }
@@ -279,7 +309,7 @@ public static class BatchEndpoints
     {
         var caller = Caller.From(principal);
         await access.RequireMountAsync(caller, mountId.Value, MountRole.Writer, ct).ConfigureAwait(false);
-        var items = request.Items ?? throw ApiException.Invalid("Items is required.");
+        var items = RequireItems(request.Items);
         if (items.Count > DriveLimits.BatchIntentsMax)
         {
             throw ApiException.TooMany("Too many uploads in one batch.", DriveLimits.BatchIntentsMax);
@@ -310,11 +340,7 @@ public static class BatchEndpoints
             var existing = (await db.UploadSessions.Where(s => sessionIds.Contains(s.Id)).ToListAsync(ct).ConfigureAwait(false))
                 .ToDictionary(s => s.Id);
 
-            // Only a session that could be a replay of an item (this mount, this device, this file) has its stored manifest read.
-            var candidates = existing.Values
-                .Where(s => s.MountId == txn.MountId && s.DeviceId == device && nodeIds.Contains(s.NodeId))
-                .Select(s => s.Id)
-                .ToList();
+            var candidates = ReplayCandidates(existing.Values, prepared, txn.MountId, device);
             var manifests = candidates.Count == 0
                 ? new Dictionary<Guid, List<(string Hash, int Size)>>()
                 : (await db.UploadSessionChunks
@@ -476,7 +502,7 @@ public static class BatchEndpoints
                     return Fail(ErrorCodes.VersionConflict);
                 }
 
-                var outcome = await leases.GrantOneAsync(txn, set, nodeId, device, ct).ConfigureAwait(false);
+                var outcome = leases.GrantOne(txn, set, nodeId, device);
                 if (outcome.ErrorCode is { } leaseError)
                 {
                     return Fail(leaseError);
@@ -586,11 +612,11 @@ public static class BatchEndpoints
                 db.UploadSessions.Where(s => s.MountId == mountId.Value && s.DeviceId == device && s.State == UploadState.Open && s.ExpiresAt > now),
                 c => c.SessionId,
                 s => s.Id,
-                (c, _) => new { c.Sha256, c.Size })
-            .Distinct()
+                (c, s) => new { c.Sha256, c.Size, SessionId = s.Id })
             .ToListAsync(ct)
             .ConfigureAwait(false);
         var sizes = listed.GroupBy(c => c.Sha256).ToDictionary(g => g.Key, g => g.Select(c => c.Size).ToHashSet());
+        var named = System.Text.Json.JsonSerializer.Serialize(listed.Select(c => c.SessionId).Distinct());
         foreach (var entry in entries)
         {
             if (!sizes.TryGetValue(entry.Hash.Hex, out var allowed) || !allowed.Contains(entry.Payload.Length))
@@ -601,25 +627,30 @@ public static class BatchEndpoints
 
         var (stored, already) = await UploadEndpoints.StoreEntriesAsync(db, store, mountId.Value, entries, now, ct, loggers.CreateLogger("Drive.Api.Chunks")).ConfigureAwait(false);
 
-        // A pack is progress for the device, so every upload it has open in this mount is extended, not only the ones
-        // that list these chunks: the sessions are found by the (mount, device, state) index and no manifest rows are
-        // read. Session and leases move in one transaction, only while the session is still open and live, and never
-        // backwards, so two packs finishing out of order cannot shorten what the later one set.
+        // A pack is progress for the uploads it carries chunks of, and for no others: an intent the daemon abandoned must
+        // still lapse while it keeps syncing other files. Only a session whose own lease still points at it is extended
+        // (a lease another device took, or that was released, is not), the session and its lease move in one
+        // transaction, only while the session is open and live, and never backwards, so two packs finishing out of order
+        // cannot shorten what the later one set.
         var expires = now.AddHours(DriveLimits.IntentExpiryHours);
         await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
             await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
             await db.Database.ExecuteSqlAsync($"""
-                UPDATE UploadSessions SET ExpiresAt = {expires}
-                WHERE MountId = {mountId.Value} AND DeviceId = {device} AND State = {(int)UploadState.Open}
-                  AND ExpiresAt > {now} AND ExpiresAt < {expires}
+                UPDATE s SET ExpiresAt = {expires}
+                FROM UploadSessions s
+                WHERE s.MountId = {mountId.Value} AND s.DeviceId = {device} AND s.State = {(int)UploadState.Open}
+                  AND s.ExpiresAt > {now} AND s.ExpiresAt < {expires}
+                  AND s.Id IN (SELECT CONVERT(uniqueidentifier, [value]) FROM OPENJSON({named}))
+                  AND EXISTS (SELECT 1 FROM Leases l WHERE l.NodeId = s.NodeId AND l.UploadSessionId = s.Id AND l.DeviceId = {device})
                 """, ct).ConfigureAwait(false);
             await db.Database.ExecuteSqlAsync($"""
                 UPDATE l SET ExpiresAt = s.ExpiresAt
                 FROM UploadSessions s
-                JOIN Leases l ON l.NodeId = s.NodeId AND l.UploadSessionId = s.Id
+                JOIN Leases l ON l.NodeId = s.NodeId AND l.UploadSessionId = s.Id AND l.DeviceId = {device}
                 WHERE s.MountId = {mountId.Value} AND s.DeviceId = {device} AND s.State = {(int)UploadState.Open}
                   AND s.ExpiresAt > {now} AND l.ExpiresAt < s.ExpiresAt
+                  AND s.Id IN (SELECT CONVERT(uniqueidentifier, [value]) FROM OPENJSON({named}))
                 """, ct).ConfigureAwait(false);
             await tx.CommitAsync(ct).ConfigureAwait(false);
         }).ConfigureAwait(false);

@@ -82,7 +82,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
 
         var migrate = BuildOps();
         using var host = migrate.Build();
-        var exit = await host.Services.GetRequiredService<MigrateCommand>().RunAsync(CancellationToken.None);
+        var exit = await host.Services.GetRequiredService<MigrateCommand>().RunAsync(CancellationToken.None, cutover: true);
         Assert.Equal(0, exit);
     }
 

@@ -17,6 +17,8 @@ public static class LeaseEndpoints
         app.MapDelete(Routes.NodeLeaseTemplate, ReleaseAsync);
         app.MapPost(Routes.NodeUnlockTemplate, UnlockAsync);
         app.MapPost(Routes.MountLeasesBatchTemplate, BatchAsync);
+        app.MapPost(Routes.NodeLeaseRenewTemplate, RenewOneAsync);
+        app.MapPost(Routes.MountLeasesRenewTemplate, RenewBatchAsync);
     }
 
     private static async Task<IResult> RequestAsync(
@@ -76,6 +78,65 @@ public static class LeaseEndpoints
 
         return TypedResults.Ok(new BatchLeaseResponse(
             outcomes.Select(o => new BatchLeaseItem(NodeId.From(o.NodeId), o.Lease, o.ErrorCode)).ToList()));
+    }
+
+    private static async Task<IResult> RenewOneAsync(
+        NodeId nodeId,
+        RenewLeaseRequest request,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        LeaseService leases,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        var (node, _) = await access.RequireNodeAsync(caller, nodeId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+
+        var items = await work.RunAsync(
+            node.MountId,
+            caller,
+            MountRole.Writer,
+            txn => leases.RenewAsync(txn, [(nodeId.Value, request.Generation)], caller.Device, ct),
+            ct).ConfigureAwait(false);
+        return TypedResults.Ok(items[0]);
+    }
+
+    private static async Task<IResult> RenewBatchAsync(
+        MountId mountId,
+        BatchRenewRequest request,
+        ClaimsPrincipal principal,
+        MountAccess access,
+        MountWork work,
+        LeaseService leases,
+        CancellationToken ct)
+    {
+        var caller = Caller.From(principal);
+        await access.RequireMountAsync(caller, mountId.Value, MountRole.Writer, ct).ConfigureAwait(false);
+
+        var entries = request.Items ?? throw ApiException.Invalid("Items is required.");
+        if (entries.Count > DriveLimits.LeaseBatchMax)
+        {
+            throw ApiException.TooMany("Too many leases in one batch.", DriveLimits.LeaseBatchMax);
+        }
+
+        if (entries.Any(e => e is null))
+        {
+            throw ApiException.Invalid("Items must not contain null entries.");
+        }
+
+        if (entries.Count == 0)
+        {
+            return TypedResults.Ok(new BatchRenewResponse([]));
+        }
+
+        var asked = entries.Select(e => (e.NodeId.Value, e.Generation)).ToList();
+        var items = await work.RunAsync(
+            mountId.Value,
+            caller,
+            MountRole.Writer,
+            txn => leases.RenewAsync(txn, asked, caller.Device, ct),
+            ct).ConfigureAwait(false);
+        return TypedResults.Ok(new BatchRenewResponse(items));
     }
 
     private static async Task<IResult> ReleaseAsync(

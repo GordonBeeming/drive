@@ -655,9 +655,10 @@ public sealed class DriveApiClientTests
         var handler = new StubHttpHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent)));
         var (client, _) = Create(handler);
 
-        await client.DeleteNodeAsync(NodeId.New(), CancellationToken.None);
+        await client.DeleteNodeAsync(NodeId.New(), new DeleteNodeRequest(false, ExpectedVersion: 3), CancellationToken.None);
 
-        Assert.Equal(HttpMethod.Delete, handler.Requests[0].Method);
+        Assert.Equal(HttpMethod.Post, handler.Requests[0].Method);
+        Assert.EndsWith("/delete", handler.Requests[0].PathAndQuery, StringComparison.Ordinal);
     }
 
     private sealed class TrackingStream(byte[] data) : MemoryStream(data)

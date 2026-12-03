@@ -763,22 +763,75 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
     {
         await EnterAsync(nameof(DeleteNodeAsync), cancellationToken);
         RequireWriter();
+        DeleteChecked(nodeId, null);
+    }
+
+    public async Task DeleteNodeAsync(NodeId nodeId, DeleteNodeRequest request, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(DeleteNodeAsync), cancellationToken);
+        RequireWriter();
+        DeleteChecked(nodeId, request);
+    }
+
+    /// <summary>A delete by a device that has seen everything on the server, for tests where another device removes a node.</summary>
+    public async Task DeleteSeeingEverythingAsync(NodeId nodeId)
+    {
+        await EnterAsync(nameof(DeleteNodeAsync), CancellationToken.None);
+        DeleteChecked(nodeId, null);
+    }
+
+    private void DeleteChecked(NodeId nodeId, DeleteNodeRequest? request)
+    {
         try
         {
             server.WithNode(nodeId, (m, n) =>
             {
-                var doomed = new List<NodeId>();
+                var below = new List<FakeNode>();
                 void Collect(NodeId id)
                 {
-                    doomed.Add(id);
                     foreach (var child in m.Nodes.Values.Where(c => c.ParentId == id).ToList())
                     {
+                        below.Add(child);
                         Collect(child.Id);
                     }
                 }
 
                 Collect(n.Id);
-                foreach (var id in doomed)
+                static long VersionOf(FakeNode node) => node.Versions.Count == 0 ? 0 : node.Versions[^1].Info.Number;
+
+                if (request is not null)
+                {
+                    if (n.Kind == NodeKind.File)
+                    {
+                        if (request.ExpectedVersion is not { } expected)
+                        {
+                            throw FakeDriveServer.Problem(ErrorCodes.InvalidRequest);
+                        }
+
+                        if (expected != VersionOf(n))
+                        {
+                            throw FakeDriveServer.Problem(ErrorCodes.VersionConflict);
+                        }
+                    }
+                    else if (below.Count > 0 && !request.Recursive)
+                    {
+                        throw FakeDriveServer.Problem(ErrorCodes.NotEmpty);
+                    }
+                    else if (request.Recursive)
+                    {
+                        if (request.ExpectedDescendantCount is not { } count || request.ExpectedSubtreeDigest is not { } digest)
+                        {
+                            throw FakeDriveServer.Problem(ErrorCodes.InvalidRequest);
+                        }
+
+                        if (count != below.Count || digest != SubtreeDigest.Compute(below.Select(b => (b.Id, b.Kind == NodeKind.File ? VersionOf(b) : 0L))))
+                        {
+                            throw FakeDriveServer.Problem(ErrorCodes.SubtreeChanged);
+                        }
+                    }
+                }
+
+                foreach (var id in below.Select(b => b.Id).Append(n.Id))
                 {
                     m.Nodes.Remove(id);
                     m.Leases.Remove(id);
@@ -792,6 +845,58 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
         {
             // Deleting what is already gone succeeds.
         }
+    }
+
+    public async Task<RenewLeaseItem> RenewLeaseAsync(NodeId nodeId, RenewLeaseRequest request, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(RenewLeaseAsync), cancellationToken);
+        RequireWriter();
+        return server.WithNode(nodeId, (m, n) => Renew(m, n.Id, request.Generation));
+    }
+
+    public async Task<BatchRenewResponse> RenewLeasesAsync(MountId mountId, BatchRenewRequest request, CancellationToken cancellationToken)
+    {
+        await EnterAsync(nameof(RenewLeasesAsync), cancellationToken);
+        RequireWriter();
+        if (request.Items.Count > DriveLimits.LeaseBatchMax)
+        {
+            throw FakeDriveServer.Problem(ErrorCodes.LimitExceeded);
+        }
+
+        server.Count(s => s.NoteBatch(request.Items.Count));
+        return server.WithMount(mountId, m => new BatchRenewResponse(request.Items.Select(i => Renew(m, i.NodeId, i.Generation)).ToList()));
+    }
+
+    private RenewLeaseItem Renew(FakeMount m, NodeId id, long generation)
+    {
+        if (!m.Nodes.TryGetValue(id, out var node) || node.Kind != NodeKind.File)
+        {
+            return new RenewLeaseItem(id, null, ErrorCodes.NotFound);
+        }
+
+        var current = m.LeaseGenerations.GetValueOrDefault(id);
+        if (!m.Leases.TryGetValue(id, out var lease))
+        {
+            return new RenewLeaseItem(id, null, current == 0 ? ErrorCodes.LeaseNotHeld : ErrorCodes.LeaseLapsed, null, current);
+        }
+
+        if (lease.Device != Device)
+        {
+            return new RenewLeaseItem(id, null, ErrorCodes.LeaseTaken, lease.Device, current);
+        }
+
+        if (current != generation)
+        {
+            return new RenewLeaseItem(id, null, ErrorCodes.LeaseStale, lease.Device, current);
+        }
+
+        if (lease.State == LeaseState.Held)
+        {
+            lease.ExpiresAt = DateTimeOffset.UtcNow + server.LeaseLength;
+        }
+
+        return new RenewLeaseItem(
+            id, new LeaseInfo(id, Device, lease.State, lease.ExpiresAt, node.Versions.Count == 0 ? null : node.Versions[^1].Info, null, current), null, Device, current);
     }
 
     public async Task<ChangePage> GetChangesAsync(MountId mountId, long since, int? limit, CancellationToken cancellationToken)

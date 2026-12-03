@@ -63,7 +63,12 @@ public sealed class ReviewTwoTests(ApiFactory factory) : IClassFixture<ApiFactor
     [Fact]
     public async Task The_tunnel_header_is_ignored_from_a_peer_that_is_not_trusted()
     {
-        await using var f = await StartAsync(new() { ["Drive:RateLimit:AnonymousPermitPerMinute"] = "3" });
+        // A proxy list is configured, and this peer (the in-memory request, 0.0.0.0) is not in it.
+        await using var f = await StartAsync(new()
+        {
+            ["Drive:RateLimit:AnonymousPermitPerMinute"] = "3",
+            ["Drive:RateLimit:TrustedProxies:0"] = "10.0.0.0/24",
+        });
 
         // Every request names a different address, and still shares one bucket.
         for (var i = 0; i < 3; i++)
