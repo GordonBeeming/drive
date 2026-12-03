@@ -72,12 +72,13 @@ Copy `infra/main.bicepparam` to `infra/main.<env>.bicepparam` and replace each `
 | `vnetAddressPrefix` | Optional. Default `10.42.0.0/24`; use another range if it overlaps a network you peer with later. |
 | `enableDefenderForStorage` | `false` by default. |
 | `alertEmail` | Optional. Without it the alerts exist but notify nobody. |
+| `additionalTrustedProxyCidrs` | Optional, empty by default. Ranges the API trusts as the sender of a request besides the apps subnet. Change it only after step 10b. |
 
-The five secrets are read from environment variables, so they never sit in a file. A variable that is unset or empty means "leave the stored secret alone".
+The seven secrets are read from environment variables, so they never sit in a file. A variable that is unset or empty means "leave the stored secret alone".
 
 | Deployment | Variables to set |
 | --- | --- |
-| First deployment of an environment | All five |
+| First deployment of an environment | All seven |
 | Routine deployment (new image tags, SKU change) | None |
 | Rotation | Only the one being rotated; see "Rotating secrets" |
 
@@ -87,15 +88,17 @@ For the first deployment:
 export DRIVE_CLOUDFLARE_TUNNEL_TOKEN='<token from step 3>'
 export DRIVE_JWT_SIGNING_KEY_CURRENT="$(openssl rand -base64 48)"
 export DRIVE_JWT_SIGNING_KEY_PREVIOUS="$DRIVE_JWT_SIGNING_KEY_CURRENT"   # same value on the first deployment
+export DRIVE_REFRESH_DERIVATION_KEY_CURRENT="$(openssl rand -base64 48)"
+export DRIVE_REFRESH_DERIVATION_KEY_PREVIOUS="$DRIVE_REFRESH_DERIVATION_KEY_CURRENT"   # same value on the first deployment
 export DRIVE_BOOTSTRAP_ADMIN_EMAIL='<your email>'
 export DRIVE_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -base64 24)"
 ```
 
 Write down the bootstrap password; it is what you sign in with after the first migration. Check each variable with `printenv` before deploying. Key Vault has no public endpoint, so a deployment is the only way to write these values.
 
-A first deployment with any of the five missing creates no secret for it, and whatever uses that secret can not start. How to tell:
+A first deployment with any of the seven missing creates no secret for it, and whatever uses that secret can not start. How to tell:
 
-- API: the `api` app shows a failed revision, and the system logs say the secret reference could not be resolved (`jwt-signing-key-current` or `jwt-signing-key-previous`).
+- API: the `api` app shows a failed revision, and the system logs say the secret reference could not be resolved (`jwt-signing-key-current`, `jwt-signing-key-previous`, `refresh-derivation-key-current` or `refresh-derivation-key-previous`).
 - Tunnel: the `cloudflared` app fails the same way (`cloudflare-tunnel-token`), and the tunnel stays Down in the Cloudflare dashboard.
 - Jobs: the `migrate` and `sweep` jobs fail to start (`bootstrap-admin-email` or `bootstrap-admin-password`).
 - The vault's contents can not be listed from outside the VNet. A what-if against the environment shows any secret that was never written as a create.
@@ -152,6 +155,8 @@ A good result: no error, and the closing `SELECT` returns five rows. The API ide
 
 ## 7. Run the migration
 
+The migration has two stages, because the API that is running while the schema changes must keep working. `migrate` is safe while the old API runs (expand and backfill). `cutover` runs only once the new API revision serves and the old one has stopped. The deploy workflow does all of this in order; by hand:
+
 ```sh
 az containerapp job start -g <resourceGroupName> -n <migrateJobName>
 az containerapp job execution list -g <resourceGroupName> -n <migrateJobName> -o table
@@ -161,18 +166,22 @@ Repeat the `list` until the newest execution leaves `Running`. A good result is 
 
 If it fails, the job does not retry on its own. Read its output in the workspace (`ContainerAppConsoleLogs`, filtered on the job name), fix the cause, and start it again.
 
-Roll the API once the migration has succeeded so it starts against the new schema:
+Roll the API once the migration has succeeded so it starts against the new schema, and wait until only the new revision is active:
 
 ```sh
 az containerapp revision restart -g <resourceGroupName> -n <apiAppName> \
   --revision "$(az containerapp revision list -g <resourceGroupName> -n <apiAppName> --query '[0].name' -o tsv)"
+az containerapp revision list -g <resourceGroupName> -n <apiAppName> --query "[?properties.active].name" -o tsv
 ```
 
-Then run the cutover, which makes the name key unique and drops the old index. It is a separate step so the API revision that was serving while the first one ran never meets a schema it cannot write to. It refuses (and changes nothing) while a node without a key was created in the last minute, which means an old revision is still serving; run it again once that revision has stopped.
+Then run the cutover and read it the same way:
 
 ```sh
-az containerapp job start -g <resourceGroupName> -n <migrateJobName> --args cutover
+az containerapp job start -g <resourceGroupName> -n <cutoverJobName>
+az containerapp job execution list -g <resourceGroupName> -n <cutoverJobName> -o table
 ```
+
+A failed cutover leaves a working system: the new API serves against the expanded schema. It also refuses, and changes nothing, while a node without a name key was created in the last minute, which means an old revision is still writing; run it again once that revision has stopped. Read the job's output, fix the cause and start the job again.
 
 ## 8. Check the tunnel container
 
@@ -214,13 +223,30 @@ az containerapp job start -g <resourceGroupName> -n <sweepJobName>
 
 The nightly schedule is `sweepCron`, in UTC.
 
+## 10b. First-deployment checklist: the trusted sender range
+
+The API believes the `CF-Connecting-IP` header only when the rightmost `X-Forwarded-For` entry is inside `Drive:RateLimit:TrustedProxies` (the apps subnet, plus `additionalTrustedProxyCidrs`). Check it on the first deployment of each environment, before anything depends on per-client rate limits.
+
+1. Send a request through the tunnel (step 10), then read what the API logged about the sender on its first request after start-up. In Log Analytics, with `<apiAppName>` from the outputs:
+
+   ```kusto
+   ContainerAppConsoleLogs
+   | where ContainerAppName == '<apiAppName>' and Log has 'Rate limit address check'
+   | project TimeGenerated, Log
+   | order by TimeGenerated desc
+   | take 20
+   ```
+
+2. The line reads `Rate limit address check: peer <ip>, rightmost forwarded entry <ip or none>, within the trusted range <True|False>, tunnel header present <True|False>`; the header's value is never logged. The entry should be cloudflared's address, inside the apps subnet. If it matched nothing, set `additionalTrustedProxyCidrs` to the smallest range that contains it, deploy again, and read the log after the next start-up.
+3. An IPv4 address may be logged as `::ffff:a.b.c.d` (IPv4-mapped IPv6); the CIDR is the IPv4 one.
+
 ## 11. The next environment
 
 Repeat steps 2 to 10 with the next `environmentName`, its own app registration, tunnel, parameter file and secrets. Do not start one until the previous environment passed step 10.
 
 ## Rotating secrets
 
-A secret in Key Vault can not be edited from a laptop, because the vault has no public endpoint. Rotation is a redeployment that sets only the variable being rotated, which writes a new secret version through the Azure management plane and leaves the other four alone. Unset the rest first, or use a fresh shell.
+A secret in Key Vault can not be edited from a laptop, because the vault has no public endpoint. Rotation is a redeployment that sets only the variable being rotated, which writes a new secret version through the Azure management plane and leaves the others alone. Unset the rest first, or use a fresh shell.
 
 **JWT signing key.** The API signs with the current key and still accepts tokens signed with the previous one.
 
@@ -235,6 +261,18 @@ A secret in Key Vault can not be edited from a laptop, because the vault has no 
 
 2. Run the deployment from step 5 and restart the API revision as in step 7. Container Apps reads Key Vault references when a revision starts.
 3. After one access token lifetime (15 minutes) plus a margin, deploy again with only `DRIVE_JWT_SIGNING_KEY_PREVIOUS` set to the new current key, so the old key stops being accepted. Restart the API revision again.
+
+**Refresh derivation key.** The API derives refresh tokens from this key, so an attacker with the JWT signing key and row ids cannot compute them. The previous key matters only while a reuse grace window (60 seconds by default) may still be open.
+
+1. Current moves to previous and a new key becomes current, both in the same deployment and nothing else:
+
+   ```sh
+   export DRIVE_REFRESH_DERIVATION_KEY_PREVIOUS="<the key that is current now>"
+   export DRIVE_REFRESH_DERIVATION_KEY_CURRENT="$(openssl rand -base64 48)"
+   ```
+
+2. Run the deployment from step 5 and restart the API revision as in step 7.
+3. After a few minutes, deploy again with only `DRIVE_REFRESH_DERIVATION_KEY_PREVIOUS` set to the new current key, and restart the API revision.
 
 **Tunnel token.**
 
@@ -270,13 +308,19 @@ These need a real deployment to confirm, so check them on the `dev` run.
 
 - **Deny-all NSGs on the apps subnet.** The rules follow [Microsoft's list for workload profiles environments](https://learn.microsoft.com/en-us/azure/container-apps/firewall-integration). Microsoft warns that deny rules can interrupt the platform. If the environment fails to provision or the apps do not start, read the environment's system logs and the NSG rule counters in the workspace to find what was blocked, then add the missing rule by name.
 - **VNet flow logs and Container Apps.** The [VNet flow logs overview](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-overview) lists Azure Container Apps as an incompatible service. The flow log is deployed as asked, but it may record nothing for traffic that starts in the apps subnet. NSG diagnostic logs and the endpoint subnets' flow records still apply.
-- **Job alerts.** The queries read Container Apps console and system logs, because jobs expose no result metrics. The sweep alert looks for the line `Sweep done` (the start of what `SweepCommand` logs when a run finishes) in the console output. The queries match the `JobName` column of both tables; confirm the other column names (`Reason`) against the workspace after the first runs and adjust `infra/modules/alerts.bicep`.
+- **Job alerts.** The queries read Container Apps console logs, because jobs expose no result metrics. The [Azure Monitor table reference](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/tables/containerappconsolelogs) lists `JobName`, `ContainerGroupName` and `Log` for `ContainerAppConsoleLogs` (it has no `ReplicaName`); `ContainerAppSystemLogs` has `JobName`, `ReplicaName` and `Reason`, but [Microsoft documents no `Reason` values](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/tables/containerappsystemlogs). The failure alerts therefore match the line `Job failed` that the migrator prints when a verb exits with an error (`failureMarker` in `infra/modules/alerts.bicep`), and the sweep alert looks for `Sweep done`. Because `isfuzzy=true` silently drops a leg whose column is wrong, run each alert's query by hand in the workspace after the first failed and first successful run and confirm it returns rows. The sweep alert does not fire during the first two days of a new sweep job, so a new environment is not flagged before its first nightly run; the age comes from the job's `systemData.createdAt`, read at deployment time, and if the first deployment rejects that reference, remove the `sweepJobCreatedAt` parameter from the alerts module.
 - **Flow log storage with shared key disabled.** The flow log account allows trusted Microsoft services only. If Network Watcher can not write to it, set `allowSharedKeyAccess` to `true` on that one account.
 
 ## Client address behind the tunnel
 
-The API rate-limits by client address and believes the `CF-Connecting-IP` header only from addresses listed in `Drive:RateLimit:TrustedProxies`. In Azure the request reaches the API through the Container Apps environment's internal ingress, which sits in the apps subnet, with cloudflared in front of it. `main.bicep` therefore trusts the apps subnet range and nothing else.
+The API rate-limits by client address and believes the `CF-Connecting-IP` header only from addresses listed in `Drive:RateLimit:TrustedProxies`. In Azure the request reaches the API through the Container Apps environment's ingress proxy, with cloudflared in front of it.
 
-The alternatives were worse. A shared-secret header would need the tunnel route to add it, which the dashboard route configuration cannot do. Trusting individual addresses breaks whenever the ingress addresses change. The subnet is the only range that contains the peer the API sees, and only workloads of this environment (cloudflared, the API and the jobs) can send from it. Cloudflare overwrites `CF-Connecting-IP` at its edge, so a client cannot supply the header through the tunnel. The one assumption to confirm after the first deployment is that the API's peer address really is inside the apps subnet: log `RemoteIpAddress` once and compare.
+What the documentation says, and what it leaves out. The [ingress page](https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview) says "Only the rightmost IP is provided by Azure Container Apps. Any other values must be validated by the user to prevent IP spoofing." for `X-Forwarded-For`. No Microsoft networking page states the TCP source address an app sees from the ingress proxy in a workload profiles environment with a custom VNet; the [custom virtual network page](https://learn.microsoft.com/en-us/azure/container-apps/custom-virtual-networks) only says such an environment reserves `100.100.0.0/17`, `100.100.128.0/19`, `100.100.160.0/19` and `100.100.192.0/19`. So the API does not rely on the TCP peer. It believes `CF-Connecting-IP` only when the rightmost `X-Forwarded-For` entry, which Container Apps sets, is the address of whatever connected to the ingress, and for tunnel traffic that is the cloudflared replica in the apps subnet. `main.bicep` trusts the apps subnet plus `additionalTrustedProxyCidrs`. Step 10b reads the logged addresses and corrects the list.
 
-Trusting the whole subnet does let any workload in this environment set the header, because its requests also reach the API through the same ingress. Only `drive` workloads run in the environment: cloudflared, the API, and the migrate and sweep jobs, and the jobs never call the API. That is the limit of the guarantee, so do not deploy anything else into this environment; if that ever changes, narrow the list to the ingress addresses instead. The API's peer is the ingress proxy, not cloudflared, which is why the range is the subnet and not cloudflared's own address. The setting names are `Drive__RateLimit__TrustedProxies__0`, `__1` and so on, one per CIDR.
+Trusting the apps subnet lets any workload in this environment set the header, because its requests also reach the API through the same ingress. Only `drive` workloads run in the environment: cloudflared, the API, and the migrate, cutover and sweep jobs, and the jobs never call the API. That is the limit of the guarantee, so do not deploy anything else into this environment. Cloudflare overwrites `CF-Connecting-IP` at its edge, so a client cannot supply the header through the tunnel. The setting names are `Drive__RateLimit__TrustedProxies__0`, `__1` and so on, one per CIDR; the apps subnet is first.
+
+## Upgrading an environment deployed earlier
+
+- The API now references two more Key Vault secrets, `refresh-derivation-key-current` and `refresh-derivation-key-previous`. An environment deployed before this must run one deployment with `set_secrets` and both new variables set (previous equal to current) before, or together with, the API revision that references them; a routine deployment without them gives a revision that can not resolve its secrets.
+- Key Vault reads used to be granted on the vault. A deployment never deletes role assignments, so an environment deployed from an older template still has vault-wide `Key Vault Secrets User` assignments for the API, ops and cloudflared identities. List them with `az role assignment list --scope <vault resource id> --role "Key Vault Secrets User" --query "[?scope=='<vault resource id>']"` and delete the ones whose scope is the vault itself; the per-secret assignments are the ones whose scope ends in `/secrets/<name>`.
+- A per-secret grant exists because the deployment that wrote the secret created it. Never delete and recreate a secret outside a deployment: the new secret has no grant, and the identity fails at the next revision start. Recreate it with a deployment that sets that secret.
