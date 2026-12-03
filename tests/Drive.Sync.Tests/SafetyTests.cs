@@ -644,6 +644,53 @@ public sealed class SafetyTests : IAsyncLifetime
         Assert.All(files, f => Assert.Equal(1, VersionOf(f.Item1)));
     }
 
+    [Theory]
+    [InlineData(6)]
+    [InlineData(130)]
+    public async Task A_running_mount_whose_volume_stops_answering_deletes_nothing(int count)
+    {
+        if (OperatingSystem.IsWindows() || Environment.UserName == "root")
+        {
+            // Root reads every folder whatever its mode; the folder cannot be made unreadable to test it.
+            return;
+        }
+
+        _a = await StartAsync("a");
+        var files = await ManyAsync(count);
+        CountDeletes();
+        var unavailable = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>();
+        _a.Adapters!.Latest!.OnState = (path, state) =>
+        {
+            if (state.Unavailable)
+            {
+                unavailable[path] = 0;
+            }
+        };
+
+        // The folder is still there but nothing in it can be read, as when a volume goes away under a mount point.
+        File.SetUnixFileMode(_a.Root, UnixFileMode.None);
+        try
+        {
+            foreach (var (path, _) in files)
+            {
+                await _a.Adapters.Latest.Sink!.ReportAsync(new LocalEvent(LocalEventKind.Deleted, path), CancellationToken.None);
+            }
+
+            await TestDevice.EventuallyAsync(() => files.All(f => unavailable.ContainsKey(f.Item1)), "the engine to look and find every file unavailable");
+            Assert.Equal(0, Volatile.Read(ref _deletes));
+            Assert.Equal(0, StatusOf(_a).QueueDepth);
+        }
+        finally
+        {
+            File.SetUnixFileMode(_a.Root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        _a.Write(files[1].Item1, TestDevice.Random(32, 7));
+        await TestDevice.EventuallyAsync(() => VersionOf(files[1].Item1) == 2, "syncing to carry on once the folder answers again");
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.All(files, f => Assert.Equal(f.Item1 == files[1].Item1 ? 2 : 1, VersionOf(f.Item1)));
+    }
+
     [Fact]
     public async Task A_restart_after_an_evict_stopped_with_the_file_moved_aside_puts_it_back_and_changes_nothing_on_the_server()
     {

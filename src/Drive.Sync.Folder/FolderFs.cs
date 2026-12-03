@@ -180,12 +180,15 @@ internal sealed partial class FolderFs
         using var folder = Walk(native, root, rel, rel.Split('/'), create: true);
     }
 
-    /// <summary>Creates a new file that must not exist yet, creating its parent folders. Fails if anything is there.</summary>
-    public SafeFileHandle CreateNew(string rel)
+    /// <summary>
+    /// Creates a new file that must not exist yet, creating its parent folders unless <paramref name="createParents"/> is
+    /// false. Fails if anything is there.
+    /// </summary>
+    public SafeFileHandle CreateNew(string rel, bool createParents = true)
     {
         Validate(rel);
         var native = Required;
-        using var parent = OpenParent(native, rel, create: true, out var leaf);
+        using var parent = OpenParent(native, rel, create: createParents, out var leaf);
         BeforeChange?.Invoke(rel);
         var fd = native.OpenAt(Fd(parent), leaf, native.WriteOnly | native.Create | native.Exclusive | native.NoFollow | native.CloseOnExec, 0x1B6);
         if (fd < 0)
@@ -290,16 +293,15 @@ internal sealed partial class FolderFs
             throw native.Error("move", fromRel, errno);
         }
 
+        AfterDisplace?.Invoke(fromRel);
         if (native.TryRenameExclusive(Fd(fromParent), aside, Fd(toParent), toLeaf, out errno, () => Stat(toRel) is not null))
         {
             return;
         }
 
-        if (native.RenameAt(Fd(fromParent), aside, Fd(fromParent), fromLeaf) != 0)
-        {
-            throw native.Error("put back", fromRel);
-        }
-
+        // The destination is a different file. The source goes back where it was, and if something took that name while
+        // it was away, beside it under a visible name: neither is replaced.
+        Restore(native, fromParent, aside, fromLeaf, fromRel);
         throw new IOException($"Cannot move '{fromRel}' to '{toRel}': a different item is already there.");
     }
 
@@ -802,20 +804,49 @@ internal sealed partial class FolderFs
                 return false;
             }
 
-            // This file system cannot refuse an existing destination by itself; check, then move.
-            if (destinationExists())
+            // This file system cannot refuse an existing destination in a rename. A hard link can: it fails when the
+            // name is taken, atomically, so a save that lands at the destination is never replaced. The old name goes
+            // once the new one is in place.
+            if (LinkAtNative(fromFd, from, toFd, to, 0) == 0)
             {
-                errno = EEXIST;
+                if (UnlinkAtNative(fromFd, from, 0) != 0)
+                {
+                    errno = Marshal.GetLastPInvokeError();
+                    UnlinkAtNative(toFd, to, 0);
+                    return false;
+                }
+
+                errno = 0;
+                return true;
+            }
+
+            errno = Marshal.GetLastPInvokeError();
+            if (errno == EEXIST || errno == ENOENT)
+            {
                 return false;
             }
 
-            if (RenameAtNative(fromFd, from, toFd, to) != 0)
+            // No hard links either (a folder, or a file system without them). A folder can only replace an empty
+            // folder, never a file, so check-then-move loses nothing there; a file is refused rather than risked.
+            if (!destinationExists() && IsFolderAt(fromFd, from) && RenameAtNative(fromFd, from, toFd, to) == 0)
             {
-                errno = Marshal.GetLastPInvokeError();
+                errno = 0;
+                return true;
+            }
+
+            errno = destinationExists() ? EEXIST : errno;
+            return false;
+        }
+
+        private bool IsFolderAt(int dirFd, string name)
+        {
+            var fd = OpenAt(dirFd, name, Directory | NoFollow | CloseOnExec, 0);
+            if (fd < 0)
+            {
                 return false;
             }
 
-            errno = 0;
+            using var handle = new SafeFileHandle(fd, ownsHandle: true);
             return true;
         }
 
@@ -852,6 +883,9 @@ internal sealed partial class FolderFs
 
     [LibraryImport(Libc, EntryPoint = "renameat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int RenameAtNative(int fromFd, string from, int toFd, string to);
+
+    [LibraryImport(Libc, EntryPoint = "linkat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int LinkAtNative(int fromFd, string from, int toFd, string to, int flags);
 
     [LibraryImport(Libc, EntryPoint = "renameatx_np", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int RenameAtXNp(int fromFd, string from, int toFd, string to, uint flags);

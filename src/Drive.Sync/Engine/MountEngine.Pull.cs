@@ -62,6 +62,13 @@ internal sealed partial class MountEngine
     {
         var wasPlaceholder = node.State == NodeState.Placeholder;
         var version = lease.Version;
+        if (GrantRevoked(node.NodeId, lease))
+        {
+            // Another device took the file after this grant was handed out (a batch grant waits for its turn): nothing
+            // is fetched under it, and the file stays as it is.
+            _log.LogInformation("Not downloading {Path}: the lease it was granted under has been taken.", path);
+            return;
+        }
 
         // Recorded before the download starts: a revocation of an older grant that arrives meanwhile is then stale,
         // not the loss of the lease this download runs under.
@@ -127,7 +134,7 @@ internal sealed partial class MountEngine
                 }
 
                 var currentPath = PathOf(fresh);
-                if (_revokedWhileBusy.TryRemove(node.NodeId, out _))
+                if (_revokedWhileBusy.TryRemove(node.NodeId, out _) | GrantRevoked(node.NodeId, lease))
                 {
                     // Another device took the file while it downloaded; what arrived is already stale.
                     if (wasPlaceholder)
@@ -139,6 +146,25 @@ internal sealed partial class MountEngine
                 }
 
                 var local = await _adapter.GetStateAsync(currentPath, ct).ConfigureAwait(false);
+                if (local.Unavailable)
+                {
+                    // Not reachable right now: neither installed nor taken for a deletion; the download is tried again.
+                    throw new IOException($"'{currentPath}' cannot be reached right now.");
+                }
+
+                if (!local.Exists)
+                {
+                    // The user deleted or moved the file while it downloaded. Installing it would bring it back and lose
+                    // that deletion; the look at the path decides what happened instead.
+                    if (wasPlaceholder)
+                    {
+                        Store.SetState(MountId, node.NodeId, NodeState.Placeholder);
+                    }
+
+                    QueuePath(currentPath, TimeSpan.Zero);
+                    return;
+                }
+
                 if (local.Exists && local.IsMaterialized && local.IsDirty)
                 {
                     // Someone wrote to the file while it downloaded. Their edit is the only copy of it: keep it,
@@ -194,6 +220,10 @@ internal sealed partial class MountEngine
             DeleteQuietly(temp);
         }
     }
+
+    /// <summary>Whether the feed has said this device lost the lease at or after the generation <paramref name="lease"/> was granted as.</summary>
+    private bool GrantRevoked(NodeId nodeId, LeaseInfo lease) =>
+        lease.Generation > 0 && _revokedUpTo.TryGetValue(nodeId, out var revoked) && revoked >= lease.Generation;
 
     private void DeleteQuietly(string file)
     {

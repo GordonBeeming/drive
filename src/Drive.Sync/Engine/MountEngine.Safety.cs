@@ -428,7 +428,19 @@ internal sealed partial class MountEngine
             Store.ReplaceChunks(MountId, row.NodeId, ToRefs(chunks));
             Store.DeleteQueuedTransfers(MountId, row.NodeId, TransferKind.Upload);
         });
+        AskForAdoptedLease(row.NodeId);
         return true;
+    }
+
+    /// <summary>
+    /// Bytes found on disk were taken as the server's version without the server granting this device anything. The
+    /// lease is marked unknown, so an open asks before it trusts the copy, and the renewal pass is woken to ask now: it
+    /// either takes the lease or, when another device is uploading or has a newer version, gives the copy up.
+    /// </summary>
+    private void AskForAdoptedLease(NodeId nodeId)
+    {
+        Store.SetLeaseUntil(MountId, nodeId, 0);
+        _renewSignal.Set();
     }
 
     /// <summary>

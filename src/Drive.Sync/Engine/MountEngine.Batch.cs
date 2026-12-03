@@ -209,7 +209,7 @@ internal sealed partial class MountEngine
     private void FinishFailed(BatchState state, TransferRow transfer, string reason)
     {
         _log.LogError("Upload of node {Node} failed for good: {Reason}.", transfer.NodeId, reason);
-        Store.Fail(transfer, reason);
+        Store.Fail(transfer, reason, _ctx.NowMs);
         RestoreIdleState(transfer);
         state.Mark(transfer);
     }
@@ -608,7 +608,7 @@ internal sealed partial class MountEngine
             var result = response.Items[i];
             if (result.ErrorCode is null)
             {
-                if (item.HeldLease && result.Lease?.PreviousHolder is { } previous && previous != _ctx.DeviceId)
+                if (item.HeldLease && TakenMeanwhile(item, result.Lease))
                 {
                     // Another device held the file just before this declare took it back: ours was taken while this
                     // edit waited. It is kept as a conflict copy, as an edit made without the lease always is.
@@ -640,6 +640,29 @@ internal sealed partial class MountEngine
 
         var unreadable = await SendChunksAsync(accepted, new HashSet<ContentHash>(response.MissingChunks), state, ct).ConfigureAwait(false);
         await CommitAsync(accepted.Where(i => !unreadable.Contains(i)).ToList(), state, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Whether another device held the file between this device's last grant and the declare that just took it. The
+    /// answer may name the old holder; when it does not, a grant of a different generation than the one this device
+    /// believed it still held (unexpired) says the same. A lease that had lapsed by its own time is not counted: the
+    /// server's sweep takes those back with nobody else involved.
+    /// </summary>
+    private bool TakenMeanwhile(UploadItem item, LeaseInfo? granted)
+    {
+        if (granted is null)
+        {
+            return false;
+        }
+
+        if (granted.PreviousHolder is { } previous && previous != _ctx.DeviceId)
+        {
+            return true;
+        }
+
+        var held = Store.GetLeaseGeneration(MountId, item.Node.NodeId);
+        return granted.Generation > 0 && held > 0 && granted.Generation != held
+            && Store.GetLeaseUntil(MountId, item.Node.NodeId) > _ctx.NowMs;
     }
 
     private async Task GiveUpLostLeaseAsync(UploadItem item, BatchState state, CancellationToken ct)

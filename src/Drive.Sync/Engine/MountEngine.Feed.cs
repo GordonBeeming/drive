@@ -110,7 +110,19 @@ internal sealed partial class MountEngine
     private async Task<long> ReadMountAsync(CancellationToken ct)
     {
         var mount = await Api.GetMountAsync(MountId, ct).ConfigureAwait(false);
+        var wasReader = IsReader;
         _role = mount.Role;
+        if (wasReader && !IsReader)
+        {
+            // Changes refused while this device could only read can go up now.
+            var requeued = Store.RequeueFailed(MountId, _ctx.NowMs);
+            if (requeued > 0)
+            {
+                _log.LogInformation("This device may write to {Mount} again; trying {Count} refused changes again.", MountName, requeued);
+                _workSignal.Set();
+            }
+        }
+
         return mount.HeadSeq;
     }
 
@@ -246,6 +258,13 @@ internal sealed partial class MountEngine
                 break;
 
             case ChangeKind.LeaseRevoked:
+                if (change.TargetDeviceId == _ctx.DeviceId && change.NodeId is { } lost && change.LeaseGeneration is { } lostGeneration)
+                {
+                    // Noted whatever state the file is in: a placeholder whose download already holds a grant ignores the
+                    // notice below, and only this lets the download see that its grant is gone.
+                    _revokedUpTo.AddOrUpdate(lost, lostGeneration, (_, known) => Math.Max(known, lostGeneration));
+                }
+
                 if (change.TargetDeviceId == _ctx.DeviceId && change.NodeId is { } revoked
                     && Store.GetNode(MountId, revoked) is { } revokedRow)
                 {
@@ -379,6 +398,7 @@ internal sealed partial class MountEngine
         if (adoptedChunks is not null)
         {
             Store.ReplaceChunks(MountId, row.NodeId, adoptedChunks);
+            AskForAdoptedLease(row.NodeId);
         }
     }
 
@@ -574,6 +594,7 @@ internal sealed partial class MountEngine
                     Store.ReplaceChunks(MountId, row.NodeId, ToRefs(chunks));
                     Store.DeleteQueuedTransfers(MountId, row.NodeId, TransferKind.Upload);
                 });
+                AskForAdoptedLease(row.NodeId);
                 return;
             }
 

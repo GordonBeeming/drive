@@ -53,7 +53,7 @@ internal sealed partial class MountEngine
                 continue;
             }
 
-            if (_settlingDeletes.Count > 0 && now >= _settlingDueMs)
+            if (_settlingDeletes.Count > 0 && now >= _settlingDueMs && !LookPendingBeforeDeletes(now))
             {
                 try
                 {
@@ -77,7 +77,10 @@ internal sealed partial class MountEngine
 
             if (_settlingDeletes.Count > 0)
             {
-                nextDue = nextDue is { } held ? Math.Min(held, _settlingDueMs) : _settlingDueMs;
+                // While the judgement waits for reported paths, those paths' own due times wake the loop; the
+                // settle time only matters again once the wait runs out.
+                var settleAt = now >= _settlingDueMs ? _settlingDueMs + (4 * (long)_ctx.Options.DeleteSettlePeriod.TotalMilliseconds) : _settlingDueMs;
+                nextDue = nextDue is { } held ? Math.Min(held, settleAt) : settleAt;
             }
 
             lock (_eventLock)
@@ -162,6 +165,27 @@ internal sealed partial class MountEngine
         }
     }
 
+    /// <summary>
+    /// Whether paths already reported are waiting to be looked at, which comes first: one of them may be the next piece
+    /// of the same loss, and judging the deletions without it would let a mass deletion through a piece at a time when
+    /// the machine is slow to deliver or look. Waiting is bounded, so a folder that never stops changing still has its
+    /// deletions judged.
+    /// </summary>
+    private bool LookPendingBeforeDeletes(long now)
+    {
+        var settle = (long)_ctx.Options.DeleteSettlePeriod.TotalMilliseconds;
+        if (now >= _settlingDueMs + (4 * settle))
+        {
+            return false;
+        }
+
+        var soon = now + (long)_ctx.Options.QuietPeriod.TotalMilliseconds;
+        lock (_eventLock)
+        {
+            return _pendingRenames.Count > 0 || _pendingPaths.Values.Any(due => due <= soon);
+        }
+    }
+
     private async Task CommitSettledDeletesAsync(CancellationToken ct)
     {
         var pass = new DeletePass(confirmed: null, fullScan: false);
@@ -195,6 +219,8 @@ internal sealed partial class MountEngine
             {
                 _eventRetries.Remove(path);
             }
+
+            await StepAsync("reconciled:" + path, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -327,6 +353,16 @@ internal sealed partial class MountEngine
                     if (node.State == NodeState.Hot)
                     {
                         Store.SetState(MountId, node.NodeId, NodeState.Dirty);
+                    }
+
+                    if (Store.ListTransfersForNode(MountId, node.NodeId)
+                        .FirstOrDefault(t => t.Kind == TransferKind.Upload && t.State == TransferState.Failed) is { } failed
+                        && local.ModifiedAt.ToUnixTimeMilliseconds() <= failed.NotBeforeMs)
+                    {
+                        // Failed for good with this very content: another look at an unchanged file (an echoed or late
+                        // event, a scan) would take it off the failed list and fail it again a moment later, over and
+                        // over. It stays listed until the file changes or goes, the role changes, or the user retries.
+                        return;
                     }
 
                     Store.Touch(MountId, node.NodeId, _ctx.NowMs);

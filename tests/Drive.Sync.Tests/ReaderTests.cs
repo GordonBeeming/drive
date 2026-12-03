@@ -80,4 +80,47 @@ public sealed class ReaderTests : IAsyncLifetime
         Assert.Equal(local, _reader.Read("edited.txt"));
         Assert.Empty(Directory.GetFiles(_reader.Root, "edited (conflict*"));
     }
+
+    [Fact]
+    public async Task A_refused_change_stays_listed_through_later_looks_at_the_file_and_is_not_tried_again()
+    {
+        // The quiet period is long enough that a change queued again would still be waiting, off the failed list, when
+        // the status is read right after the look.
+        await using var reader = await TestDevice.StartAsync(_server, "slow-reader", role: MountRole.Reader, tweak: o => o.QuietPeriod = TimeSpan.FromSeconds(2));
+        await reader.AttachAsync(_mount);
+        reader.Write("new.txt", TestDevice.Random(100, seed: 7));
+        await TestDevice.EventuallyAsync(
+            () => reader.Daemon.GetStatus(null, null).Mounts[0].Failed.Any(f => f.Path == "new.txt"), "the refused write to be listed");
+        var engine = reader.Daemon.EngineFor(_mount.Id.ToString());
+        var adapter = reader.Adapters?.Latest ?? throw new InvalidOperationException("No adapter.");
+        var listedAfterLook = new List<bool>();
+
+        for (var look = 0; look < 3; look++)
+        {
+            var looked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            engine.Steps = (step, _) =>
+            {
+                if (step == "reconciled:new.txt")
+                {
+                    lock (listedAfterLook)
+                    {
+                        listedAfterLook.Add(reader.Daemon.GetStatus(null, null).Mounts[0].Failed.Any(f => f.Path == "new.txt"));
+                    }
+
+                    looked.TrySetResult();
+                }
+
+                return Task.CompletedTask;
+            };
+            await adapter.Sink!.ReportAsync(new Drive.Sync.Platform.LocalEvent(Drive.Sync.Platform.LocalEventKind.Modified, "new.txt"), CancellationToken.None);
+            await looked.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        }
+
+        engine.Steps = null;
+        Assert.Equal([true, true, true], listedAfterLook);
+        var failed = Assert.Single(reader.Daemon.GetStatus(null, null).Mounts[0].Failed, f => f.Path == "new.txt");
+        Assert.Contains("insufficient_role", failed.Reason, StringComparison.Ordinal);
+        Assert.Equal(1, failed.Attempts);
+        Assert.Equal(0, _server.IntentsDeclared);
+    }
 }

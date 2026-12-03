@@ -434,6 +434,12 @@ public sealed class FolderAdapter : IPlatformAdapter
             }
 
             var current = TakeSnapshot(removeStaging: false);
+            if (!_fs.RootExists())
+            {
+                // It went while the walk ran: what the walk missed is not gone, and the last full snapshot is kept.
+                return Task.CompletedTask;
+            }
+
             Dictionary<string, Entry> previous;
             lock (_snapshotLock)
             {
@@ -663,7 +669,8 @@ public sealed class FolderAdapter : IPlatformAdapter
         {
             long length;
             long mtime;
-            var handle = _fs.CreateNew(staging);
+            // Beside a file that is there: a folder the user deleted meanwhile is not made again for it.
+            var handle = _fs.CreateNew(staging, createParents: false);
             await using (var output = new FileStream(handle, FileAccess.Write, 81920))
             {
                 await content.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
@@ -687,9 +694,9 @@ public sealed class FolderAdapter : IPlatformAdapter
 
             // Replaced only if what is there is still the placeholder or the clean copy that was checked: an editor's
             // save that lands at any moment is moved back, never overwritten.
+            // Nothing there means the user deleted or moved the placeholder: it is not brought back.
             var outcome = ReplaceContent(staging, path, expected, displaced =>
-                displaced is null
-                || (displaced is { IsFolder: false, Length: 0 } d && stamp == d.MTimeTicks)
+                (displaced is { IsFolder: false, Length: 0 } d && stamp == d.MTimeTicks)
                 || (displaced is { IsFolder: false } c && clean is { } k && k.Size == c.Length && k.MTimeTicks == c.MTimeTicks));
             if (outcome == ReplaceOutcome.Refused)
             {
@@ -808,9 +815,15 @@ public sealed class FolderAdapter : IPlatformAdapter
         ArgumentNullException.ThrowIfNull(placeholder);
         var path = placeholder.Path;
         var entry = _fs.Stat(path);
-        if (entry is null || (entry is { IsFolder: false, Length: 0 } && _index.GetPlaceholder(path) is not null))
+        if (entry is null)
         {
-            // Nothing there, or already a placeholder: evicting again is making sure the placeholder is current.
+            // The user deleted or moved it after the engine looked; a placeholder made here would bring it back.
+            return Task.CompletedTask;
+        }
+
+        if (entry is { IsFolder: false, Length: 0 } && _index.GetPlaceholder(path) is not null)
+        {
+            // Already a placeholder: evicting again is making sure it is current.
             return MaterializePlaceholderAsync(placeholder, cancellationToken);
         }
 

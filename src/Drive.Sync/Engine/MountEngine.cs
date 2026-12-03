@@ -42,6 +42,12 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private readonly ConcurrentDictionary<NodeId, long> _hydratingVersion = new();
     private readonly ConcurrentDictionary<NodeId, SemaphoreSlim> _hydrationGates = new();
 
+    /// <summary>
+    /// The highest lease generation per file that the feed has said this device lost. A grant at or below it is gone,
+    /// however recently it was handed out, so a download running under it installs nothing.
+    /// </summary>
+    private readonly ConcurrentDictionary<NodeId, long> _revokedUpTo = new();
+
     /// <summary>How many lease grants this engine has received per file since it started.</summary>
     private readonly ConcurrentDictionary<NodeId, long> _grants = new();
     private readonly ConcurrentDictionary<ContentHash, Task> _sending = new();
