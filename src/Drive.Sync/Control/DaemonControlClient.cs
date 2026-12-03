@@ -102,9 +102,11 @@ public sealed class DaemonControlClient : IAsyncDisposable
 
     /// <summary>
     /// Detaches a mount. Refused while files have edits that were never uploaded, unless <paramref name="force"/> is set.
+    /// Says where anything the platform kept back was put.
     /// </summary>
-    public Task DetachAsync(string mount, CancellationToken cancellationToken, bool force = false) =>
-        SendAsync(new ControlRequest(ControlOps.Detach, mount, Force: force), cancellationToken);
+    public async Task<Platform.DetachResult> DetachAsync(string mount, CancellationToken cancellationToken, bool force = false) =>
+        (await SendAsync(new ControlRequest(ControlOps.Detach, mount, Force: force), cancellationToken).ConfigureAwait(false)).Detach
+            ?? Platform.DetachResult.None;
 
     /// <summary>The rules of an attached mount.</summary>
     public async Task<RuleSet> GetRulesAsync(string mount, CancellationToken cancellationToken) =>

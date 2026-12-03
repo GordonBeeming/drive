@@ -24,6 +24,7 @@ namespace Drive.Cli.Output;
 [JsonSerializable(typeof(StatusReport))]
 [JsonSerializable(typeof(RuleSet))]
 [JsonSerializable(typeof(PutResult))]
+[JsonSerializable(typeof(DetachReport))]
 internal sealed partial class CliJsonContext : JsonSerializerContext
 {
 }

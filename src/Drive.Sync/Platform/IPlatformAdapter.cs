@@ -294,6 +294,15 @@ public interface IPlatformAdapter : IAsyncDisposable
     }
 }
 
+/// <summary>What a detach left for the user to know about.</summary>
+/// <param name="PreservedPath">Where the platform kept changes it had not uploaded when the mount's folder went away
+/// (a File Provider domain removed with its unsynced data preserved), or null when nothing was kept.</param>
+public sealed record DetachResult(string? PreservedPath)
+{
+    /// <summary>A detach that left nothing behind.</summary>
+    public static DetachResult None { get; } = new((string?)null);
+}
+
 /// <summary>
 /// Implemented by an adapter that creates things outside its own state when a mount is attached (a File Provider
 /// domain and the link to it) and has to take them away again when the mount is detached or an attach fails.
@@ -303,9 +312,9 @@ public interface IDetachableAdapter
     /// <summary>
     /// Removes what the adapter made for the mount: never a real folder or file of the user's, only the links and
     /// registrations it created. Called with the engine stopped, before the adapter is disposed; the adapter then
-    /// discards its own state when it is disposed.
+    /// discards its own state when it is disposed. Says where anything the platform kept back was put.
     /// </summary>
-    Task DetachAsync(CancellationToken cancellationToken);
+    Task<DetachResult> DetachAsync(CancellationToken cancellationToken);
 
     /// <summary>
     /// Paths of files with changes that were never uploaded, found by looking at the platform now. A detach is refused
