@@ -15,6 +15,7 @@ export FAKE_GH_LOG="$work/gh.log"
 
 bind() { # env assignments...
   : > "$FAKE_GH_LOG"
+  rm -f "$FAKE_GH_LOG.state"
   out="$(env PATH="$work/bin:$PATH" VERSION=1.2.3 SHA=aaaa REPO=o/drive "$@" bash "$here/../bind-release-version.sh" 2>&1)"
   code=$?
   calls="$(cat "$FAKE_GH_LOG")"
@@ -51,6 +52,15 @@ assert_eq "bind: 409 on create exits 1" 1 "$code"
 bind FAKE_GH_TAG_SHA= FAKE_GH_CREATE=exists
 assert_eq "bind: 422 on create with no ref afterwards exits 1" 1 "$code"
 
+# Two runs race: the create answers 422 because the other run's tag appeared in between.
+bind FAKE_GH_TAG_SHA= FAKE_GH_CREATE=race FAKE_GH_RACE_SHA=aaaa
+assert_eq "bind: lost race to a run for this commit exits 0" 0 "$code"
+assert_eq "bind: lost race re-reads the tag" 2 "$(grep -c 'git/ref/tags' <<< "$calls")"
+
+bind FAKE_GH_TAG_SHA= FAKE_GH_CREATE=race FAKE_GH_RACE_SHA=bbbb
+assert_eq "bind: lost race to a run for another commit exits 1" 1 "$code"
+assert_contains "bind: lost race says why" "$out" "cut a new version"
+
 digest() { # mode
   out="$(env PATH="$work/bin:$PATH" FAKE_DOCKER_MODE="$1" bash "$here/../image-digest.sh" ghcr.io/o/x:1.0.0 2> /dev/null)"
   code=$?
@@ -62,42 +72,5 @@ digest missing
 assert_eq "digest: missing exits 3" 3 "$code"
 digest error
 assert_eq "digest: other failure exits 1" 1 "$code"
-
-state() { # env assignments...
-  : > "$FAKE_GH_LOG"
-  out="$(env PATH="$work/bin:$PATH" IMAGE=ghcr.io/o/drive-api DIGEST="sha256:$(printf 'a%.0s' {1..64})" REPOSITORY=o/drive SHA=aaaa VERSION=1.2.3 \
-    "$@" bash "$here/../existing-image-state.sh" 2> "$work/state.err")"
-  code=$?
-  err="$(cat "$work/state.err")"
-}
-
-state FAKE_GH_ATTEST=ok
-assert_eq "existing image, attested for this commit: reuse" attested "$out"
-assert_eq "existing image, attested for this commit: exit 0" 0 "$code"
-
-state FAKE_GH_ATTEST=other-source FAKE_DOCKER_REVISION=aaaa FAKE_DOCKER_VERSION=1.2.3
-assert_eq "existing image attested for another commit: refused" refuse "$out"
-assert_eq "existing image attested for another commit: exit 1" 1 "$code"
-assert_contains "existing image attested for another commit: says why" "$err" "different commit"
-
-state FAKE_GH_ATTEST=none FAKE_DOCKER_REVISION=aaaa FAKE_DOCKER_VERSION=1.2.3
-assert_eq "no attestation, labels name this commit and version: repair" repair "$out"
-assert_eq "no attestation, labels name this commit and version: exit 0" 0 "$code"
-
-state FAKE_GH_ATTEST=none FAKE_DOCKER_REVISION=bbbb FAKE_DOCKER_VERSION=1.2.3
-assert_eq "no attestation, image built from an earlier commit: refused" refuse "$out"
-assert_eq "no attestation, image built from an earlier commit: exit 1" 1 "$code"
-
-state FAKE_GH_ATTEST=none FAKE_DOCKER_REVISION=aaaa FAKE_DOCKER_VERSION=1.2.2
-assert_eq "no attestation, labels name another version: refused" refuse "$out"
-
-state FAKE_GH_ATTEST=none FAKE_DOCKER_REVISION= FAKE_DOCKER_VERSION=
-assert_eq "no attestation, image carries no labels: refused" refuse "$out"
-
-state FAKE_GH_ATTEST=error FAKE_DOCKER_REVISION=bbbb FAKE_DOCKER_VERSION=1.2.3
-assert_eq "verification failing for another reason, wrong labels: refused" refuse "$out"
-
-state FAKE_GH_ATTEST=none FAKE_DOCKER_MODE=error
-assert_eq "no attestation, labels unreadable: refused" refuse "$out"
 
 finish

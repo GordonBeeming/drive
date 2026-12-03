@@ -60,6 +60,14 @@ param cloudflaredImageDigest string
 @description('Cron expression, in UTC, for the nightly sweep.')
 param sweepCron string = '0 17 * * *'
 
+// The API believes CF-Connecting-IP only when the rightmost X-Forwarded-For entry is inside one of these
+// ranges. Container Apps sets that entry itself, so a caller can not forge it
+// (https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview), and for traffic from the
+// tunnel it is the cloudflared replica, which lives in the apps subnet. The subnet is always trusted;
+// Microsoft does not document the TCP peer address an app sees, so that is not what the API relies on.
+@description('Extra ranges trusted as the sender of the request, besides the apps subnet. Normally empty; widen it only after reading what the API logs on the first deployment.')
+param additionalTrustedProxyCidrs array = []
+
 // ---------------------------------------------------------------------------------------------
 // Data
 // ---------------------------------------------------------------------------------------------
@@ -290,10 +298,9 @@ module api 'modules/api-app.bicep' = {
     sqlServerFqdn: sql.outputs.fqdn
     sqlDatabaseName: sql.outputs.databaseName
     blobEndpoint: storage.outputs.blobEndpoint
-    // The API sees the environment's ingress as its peer, and that ingress lives in the apps subnet.
-    // Only workloads of this environment can reach it, and Cloudflare overwrites CF-Connecting-IP at
-    // its edge, so a client cannot supply the header through the tunnel.
-    trustedProxyCidrs: [network.outputs.appsSubnetPrefix]
+    // Only workloads of this environment can send from these ranges, and Cloudflare overwrites
+    // CF-Connecting-IP at its edge, so a client cannot supply the header through the tunnel.
+    trustedProxyCidrs: concat([network.outputs.appsSubnetPrefix], additionalTrustedProxyCidrs)
   }
 }
 
@@ -342,7 +349,9 @@ module alerts 'modules/alerts.bicep' = {
     workspaceId: monitoring.outputs.workspaceId
     actionGroupId: monitoring.outputs.actionGroupId
     migrateJobName: jobs.outputs.migrateName
+    cutoverJobName: jobs.outputs.cutoverName
     sweepJobName: jobs.outputs.sweepName
+    sweepJobCreatedAt: jobs.outputs.sweepCreatedAt
   }
 }
 
@@ -351,6 +360,7 @@ output apiAppName string = api.outputs.name
 output apiInternalFqdn string = api.outputs.fqdn
 output cloudflaredAppName string = cloudflared.outputs.name
 output migrateJobName string = jobs.outputs.migrateName
+output cutoverJobName string = jobs.outputs.cutoverName
 output sweepJobName string = jobs.outputs.sweepName
 output containerAppsEnvironmentName string = environment.outputs.name
 output keyVaultName string = keyVault.outputs.name
