@@ -387,6 +387,39 @@ internal sealed partial class MountEngine
         await _interactiveSlots.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (Store.GetLeaseGeneration(MountId, node.NodeId) is var generation and > 0)
+            {
+                // The grant this device holds is renewed as itself, never taken back from another device. A refusal
+                // does not fail the open: the copy is the last one this device synced, and the next renewal pass (or
+                // the feed's notice) settles it, evicting a clean copy and keeping an edit as a conflict copy.
+                var renewal = await MountWriteAsync(
+                    () => Api.RenewLeaseAsync(node.NodeId, new RenewLeaseRequest(generation), ct), 0, ct, urgent: true).ConfigureAwait(false);
+                if (renewal.Lease is { } renewed)
+                {
+                    if (renewed.Version is { } newer && newer.Number > node.VersionNumber)
+                    {
+                        await HydrateAsync(node, path, renewed, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        RememberLease(node.NodeId, renewed.ExpiresAt, renewed.Generation);
+                    }
+
+                    return;
+                }
+
+                if (renewal.ErrorCode != ErrorCodes.LeaseNotHeld
+                    && !(renewal.ErrorCode == ErrorCodes.LeaseLapsed && renewal.CurrentGeneration == generation))
+                {
+                    if (renewal.ErrorCode != ErrorCodes.NotFound)
+                    {
+                        Store.SetLeaseUntil(MountId, node.NodeId, 0);
+                    }
+
+                    return;
+                }
+            }
+
             var (lease, taken) = await RequestLeaseInGateAsync(node.NodeId, path, ct).ConfigureAwait(false);
             if (lease.Version is { } version && version.Number > node.VersionNumber)
             {

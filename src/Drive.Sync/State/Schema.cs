@@ -103,5 +103,10 @@ internal static class Schema
         ALTER TABLE nodes ADD COLUMN remote_newer TEXT NULL;
         ALTER TABLE transfers ADD COLUMN failed_generation TEXT NULL;
         """,
+
+        // 6: what a queued delete saw (its version, or the nodes beneath a folder), so the server deletes that and no more.
+        """
+        ALTER TABLE transfers ADD COLUMN evidence TEXT NULL;
+        """,
     ];
 }

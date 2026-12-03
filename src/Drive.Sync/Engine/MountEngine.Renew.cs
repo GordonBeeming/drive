@@ -137,18 +137,63 @@ internal sealed partial class MountEngine
                 return renewed;
             }
 
-            var response = await MountWriteAsync(
-                () => Api.RequestLeasesAsync(MountId, new BatchLeaseRequest(due.Select(r => r.NodeId).ToList()), ct), 0, ct)
-                .ConfigureAwait(false);
-            for (var i = 0; i < due.Count && i < response.Items.Count; i++)
+            // A lease this device holds at a known generation is renewed only as that grant: the renewal never takes the
+            // lease from anyone. A file whose lease this device never recorded (bytes adopted as the server's) asks for
+            // one the ordinary way, and what it holds is judged against the answer.
+            var held = due.Where(r => Store.GetLeaseGeneration(MountId, r.NodeId) > 0).ToList();
+            var unknown = due.Where(r => Store.GetLeaseGeneration(MountId, r.NodeId) == 0).ToList();
+            if (held.Count > 0)
             {
-                var row = due[i];
+                var entries = held.Select(r => new RenewLeaseEntry(r.NodeId, Store.GetLeaseGeneration(MountId, r.NodeId))).ToList();
+                var answer = await MountWriteAsync(() => Api.RenewLeasesAsync(MountId, new BatchRenewRequest(entries), ct), 0, ct)
+                    .ConfigureAwait(false);
+                for (var i = 0; i < held.Count && i < answer.Items.Count; i++)
+                {
+                    var row = held[i];
+                    var item = answer.Items[i];
+                    if (item.Lease is { } lease && (lease.Version is not { } newer || newer.Number <= row.VersionNumber))
+                    {
+                        RememberLease(row.NodeId, lease.ExpiresAt, lease.Generation);
+                        renewed++;
+                    }
+                    else if (item.ErrorCode == ErrorCodes.NotFound)
+                    {
+                        // Gone on the server; the feed's delete will say so. Do not ask again until it does.
+                        Store.SetLeaseUntil(MountId, row.NodeId, long.MaxValue);
+                    }
+                    else if (item.ErrorCode == ErrorCodes.LeaseNotHeld
+                        || (item.ErrorCode == ErrorCodes.LeaseLapsed && item.CurrentGeneration == entries[i].Generation))
+                    {
+                        // Nobody else has held it since this device did: asking for it again takes it from nobody.
+                        unknown.Add(row);
+                    }
+                    else
+                    {
+                        // Taken by another device, held since at another generation, or a newer version exists: what
+                        // is on disk was not held under this lease. A clean copy goes back to a placeholder; an edit is
+                        // kept as a conflict copy.
+                        await LeaseRefusedAsync(row, item.Lease?.Version, horizon, ct).ConfigureAwait(false);
+                    }
+                }
+            }
+
+            if (unknown.Count == 0)
+            {
+                continue;
+            }
+
+            var response = await MountWriteAsync(
+                () => Api.RequestLeasesAsync(MountId, new BatchLeaseRequest(unknown.Select(r => r.NodeId).ToList()), ct), 0, ct)
+                .ConfigureAwait(false);
+            for (var i = 0; i < unknown.Count && i < response.Items.Count; i++)
+            {
+                var row = unknown[i];
                 var item = response.Items[i];
                 if (item.Lease is { } lease && (lease.Version is not { } newer || newer.Number <= row.VersionNumber))
                 {
                     if (LeaseTakenMeanwhile(row.NodeId, lease))
                     {
-                        // Renewing took the lease back from another device; what is on disk is judged before it is owned.
+                        // The grant took the lease back from another device; what is on disk is judged before it is owned.
                         if (await WithTreeLockAsync(() => KeepCopyAfterTakeoverAsync(row.NodeId, lease, ct), ct).ConfigureAwait(false))
                         {
                             renewed++;
@@ -164,27 +209,30 @@ internal sealed partial class MountEngine
 
                 if (item.ErrorCode == ErrorCodes.NotFound)
                 {
-                    // Gone on the server; the feed's delete will say so. Do not ask again until it does.
                     Store.SetLeaseUntil(MountId, row.NodeId, long.MaxValue);
                     continue;
                 }
 
                 // Another device has a newer version, or is uploading one: this copy is no longer the file's.
-                var fresh = Store.GetNode(MountId, row.NodeId);
-                if (fresh is { State: NodeState.Hot })
-                {
-                    await WithTreeLockAsync(
-                        () => HandleLeaseLostAsync(fresh, item.Lease?.Version, ct), ct).ConfigureAwait(false);
-                }
-
-                if (Store.GetNode(MountId, row.NodeId) is { State: NodeState.Hot })
-                {
-                    // Still hot after that (a local edit is being kept): stop asking about it this pass.
-                    Store.SetLeaseUntil(MountId, row.NodeId, horizon + 1);
-                }
+                await LeaseRefusedAsync(row, item.Lease?.Version, horizon, ct).ConfigureAwait(false);
             }
         }
 
         return renewed;
+    }
+
+    private async Task LeaseRefusedAsync(NodeRow row, VersionInfo? newer, long horizon, CancellationToken ct)
+    {
+        var fresh = Store.GetNode(MountId, row.NodeId);
+        if (fresh is { State: NodeState.Hot })
+        {
+            await WithTreeLockAsync(() => HandleLeaseLostAsync(fresh, newer, ct), ct).ConfigureAwait(false);
+        }
+
+        if (Store.GetNode(MountId, row.NodeId) is { State: NodeState.Hot })
+        {
+            // Still hot after that (a local edit is being kept): stop asking about it this pass.
+            Store.SetLeaseUntil(MountId, row.NodeId, horizon + 1);
+        }
     }
 }

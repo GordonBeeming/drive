@@ -23,7 +23,7 @@ internal sealed class StateStore : IDisposable
         "mount_id, node_id, parent_id, name, kind, version_id, version_number, hash, size, state, remote_created, last_access, epoch, aux";
 
     private const string TransferColumns =
-        "id, mount_id, kind, node_id, state, priority, attempts, not_before, payload, error, generation, failed_generation";
+        "id, mount_id, kind, node_id, state, priority, attempts, not_before, payload, error, generation, failed_generation, evidence";
 
     private readonly SqliteConnection _db;
     private readonly object _gate = new();
@@ -761,14 +761,14 @@ internal sealed class StateStore : IDisposable
     /// resets a failed one, bumps the generation of a running one (so it runs once more when it finishes) and keeps
     /// the earlier of the two due times.
     /// </summary>
-    public void Enqueue(MountId mountId, TransferKind kind, NodeId nodeId, int priority, long notBeforeMs, string? payload = null)
+    public void Enqueue(MountId mountId, TransferKind kind, NodeId nodeId, int priority, long notBeforeMs, string? payload = null, string? evidence = null)
     {
         lock (_gate)
         {
             Execute(
                 """
-                INSERT INTO transfers (mount_id, kind, node_id, state, priority, attempts, not_before, payload, error, generation)
-                VALUES (@m, @k, @n, 0, @p, 0, @nb, @pl, NULL, 0)
+                INSERT INTO transfers (mount_id, kind, node_id, state, priority, attempts, not_before, payload, error, generation, evidence)
+                VALUES (@m, @k, @n, 0, @p, 0, @nb, @pl, NULL, 0, @ev)
                 ON CONFLICT(mount_id, node_id, kind) WHERE kind IN (0, 1, 2) DO UPDATE SET
                     state = CASE WHEN state = 1 THEN 1 ELSE 0 END,
                     attempts = CASE WHEN state = 2 THEN 0 ELSE attempts END,
@@ -778,7 +778,7 @@ internal sealed class StateStore : IDisposable
                     payload = COALESCE(@pl, payload),
                     generation = generation + 1
                 """,
-                ("m", mountId), ("k", (long)kind), ("n", nodeId), ("p", (long)priority), ("nb", notBeforeMs), ("pl", payload));
+                ("m", mountId), ("k", (long)kind), ("n", nodeId), ("p", (long)priority), ("nb", notBeforeMs), ("pl", payload), ("ev", evidence));
         }
     }
 
@@ -1060,7 +1060,8 @@ internal sealed class StateStore : IDisposable
         r.IsDBNull(8) ? null : r.GetString(8),
         r.IsDBNull(9) ? null : r.GetString(9),
         r.GetInt64(10),
-        r.IsDBNull(11) ? null : r.GetString(11));
+        r.IsDBNull(11) ? null : r.GetString(11),
+        r.IsDBNull(12) ? null : r.GetString(12));
 
     private static AttachmentRow ReadAttachment(SqliteDataReader r) => new(
         MountId.Parse(r.GetString(0), null),

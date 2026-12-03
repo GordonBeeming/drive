@@ -139,6 +139,10 @@ internal sealed partial class MountEngine
 
     // ---- the feed ----
 
+    // Set when the server refused a delete because it has something this device never saw; the feed loop lists the
+    // tree again, which brings those nodes back.
+    private int _relistWanted;
+
     private async Task FeedLoopAsync(CancellationToken ct)
     {
         var failures = 0;
@@ -146,6 +150,11 @@ internal sealed partial class MountEngine
         {
             try
             {
+                if (Interlocked.Exchange(ref _relistWanted, 0) == 1)
+                {
+                    await RelistWithBackoffAsync(ct).ConfigureAwait(false);
+                }
+
                 var started = Stopwatch.GetTimestamp();
                 var page = await Api.GetChangesAsync(MountId, Cursor, DriveLimits.PageSize, ct).ConfigureAwait(false);
                 await ApplyPageAsync(page, ct).ConfigureAwait(false);

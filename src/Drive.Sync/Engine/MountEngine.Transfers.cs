@@ -300,7 +300,29 @@ internal sealed partial class MountEngine
                                 throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.RootRecheckInterval.TotalMilliseconds);
                             }
 
-                            await Api.DeleteNodeAsync(transfer.NodeId, ct).ConfigureAwait(false);
+                            if (transfer.Evidence is { } evidence
+                                && JsonSerializer.Deserialize(evidence, DriveJsonContext.Default.DeleteNodeRequest) is { } seen)
+                            {
+                                try
+                                {
+                                    await Api.DeleteNodeAsync(transfer.NodeId, seen, ct).ConfigureAwait(false);
+                                }
+                                catch (DriveApiException ex) when (ex.Code is ErrorCodes.VersionConflict or ErrorCodes.NotEmpty
+                                    or ErrorCodes.SubtreeChanged or ErrorCodes.InvalidRequest)
+                                {
+                                    // The server has something this device never saw (a newer version, a file added
+                                    // beneath the folder): nothing was deleted. The tree is listed again, which shows
+                                    // what is there now, and the user decides again.
+                                    _log.LogWarning(ex, "The server refused to delete node {Node}: it changed since this device looked. Listing the tree again.", transfer.NodeId);
+                                    Interlocked.Exchange(ref _relistWanted, 1);
+                                }
+                            }
+                            else
+                            {
+                                // Queued by a build that kept no record of what it saw.
+                                await Api.DeleteNodeAsync(transfer.NodeId, ct).ConfigureAwait(false);
+                            }
+
                             return 0;
                         }, 0, ct).ConfigureAwait(false);
                         break;
