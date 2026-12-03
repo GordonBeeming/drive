@@ -22,8 +22,12 @@ public static class DataSetup
                 }
 
                 sql.CommandTimeout(commandTimeoutSeconds);
+
+                // A batch writes hundreds of rows inside the mount lock; fewer, larger commands shorten how long it is held.
+                sql.MaxBatchSize(500);
             });
             options.UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking);
+            options.AddInterceptors(new CommandCountingInterceptor());
         });
         return services;
     }

@@ -126,6 +126,12 @@ public sealed class Node
     /// <summary>Deleted nodes stay until the sweep purges them, so a repeated delete is a no-op rather than a 404.</summary>
     public DateTimeOffset? DeletedAt { get; set; }
 
+    /// <summary>
+    /// Counts changes of the file's lease holder, starting at 1 for the first lease. It never goes down, even when
+    /// the lease row is deleted and made again, so a device can tell which grant a revocation or a download belongs to.
+    /// </summary>
+    public long LeaseGeneration { get; set; }
+
     public byte[] RowVersion { get; set; } = [];
 }
 
@@ -218,6 +224,15 @@ public sealed class UploadSession
 
     /// <summary>Not a foreign key: the version may be pruned while the session row is still kept.</summary>
     public Guid? CommittedVersionId { get; set; }
+
+    /// <summary>Entries in the stored manifest, kept here so a commit can be budgeted without reading it.</summary>
+    public int ChunkCount { get; set; }
+
+    /// <summary>The device that held the lease when the declaration took it over, if another did. A repeated declaration answers the same.</summary>
+    public Guid? PreviousHolderId { get; set; }
+
+    /// <summary>The file's lease generation as the declaration saw it.</summary>
+    public long LeaseGeneration { get; set; }
 }
 
 public sealed class UploadSessionChunk
@@ -264,6 +279,9 @@ public sealed class ChangeRow
 
     public Guid? TargetDeviceId { get; set; }
 
+    /// <summary>For a lease revocation, the generation of the lease that was revoked.</summary>
+    public long? LeaseGeneration { get; set; }
+
     public DateTimeOffset At { get; set; }
 }
 
@@ -288,6 +306,9 @@ public sealed class RefreshToken
     public DateTimeOffset? UsedAt { get; set; }
 
     public DateTimeOffset? RevokedAt { get; set; }
+
+    /// <summary>The token issued when this one was rotated, so a replay inside the grace can be given the same one.</summary>
+    public Guid? SuccessorId { get; set; }
 }
 
 /// <summary>

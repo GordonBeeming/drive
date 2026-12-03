@@ -19,6 +19,13 @@ public sealed class DriveOptions
     /// <summary>How long a lease lasts before it must be renewed.</summary>
     public int LeaseHours { get; set; } = 24;
 
+    /// <summary>
+    /// How long a write waits for its mount's lock before answering 503 with <c>concurrent_update</c> and a retry hint,
+    /// instead of running into the SQL command timeout and surfacing as no answer at all. A caller's worst case for one
+    /// batch call is this wait plus the hold of its own transaction.
+    /// </summary>
+    public int MountLockWaitSeconds { get; set; } = 10;
+
     /// <summary>How long a change feed request is held open. Never above <see cref="DriveLimits.LongPollSeconds"/>.</summary>
     public int LongPollSeconds { get; set; } = DriveLimits.LongPollSeconds;
 

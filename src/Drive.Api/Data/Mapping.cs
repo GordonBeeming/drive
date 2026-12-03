@@ -53,7 +53,8 @@ public static class Mapping
             : null,
         DeviceId.From(c.OriginDeviceId),
         c.TargetDeviceId is { } t ? DeviceId.From(t) : null,
-        c.At);
+        c.At,
+        c.LeaseGeneration);
 
     public static string[] ToHex(this IEnumerable<ContentHash> hashes) => hashes.Select(h => h.Hex).ToArray();
 }

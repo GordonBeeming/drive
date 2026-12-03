@@ -5,29 +5,20 @@ using Microsoft.EntityFrameworkCore.Migrations;
 namespace Drive.Api.Migrations;
 
 /// <inheritdoc />
-public partial class _20261201183011_NodeNameKeys : Migration
+public partial class _20261202055005_NodeNameKeyCutover : Migration
 {
     /// <inheritdoc />
     protected override void Up(MigrationBuilder migrationBuilder)
     {
-        migrationBuilder.DropIndex(
-            name: "IX_Nodes_MountId_ParentId_Name",
-            table: "Nodes");
+        // The cutover half of an expand-then-contract change. The API revisions that are still running when this is
+        // applied have already been replaced or write keys; what it must not do is make the key unique while any live
+        // node still lacks one. The migrate verb fills keys before it gets here, and runs again if this stops it.
+        migrationBuilder.Sql(@"
+            IF EXISTS (SELECT 1 FROM Nodes WHERE NameKey = N'' AND DeletedAt IS NULL)
+                THROW 51000, 'Node name keys are not backfilled yet. Run the migrate verb again: the cutover waits until no live node lacks a key.', 1;");
 
-        migrationBuilder.AddColumn<string>(
-            name: "NameKey",
-            table: "Nodes",
-            type: "nvarchar(510)",
-            maxLength: 510,
-            nullable: false,
-            defaultValue: "",
-            collation: "Latin1_General_100_BIN2");
-
-        // Rows that predate the key. LOWER is exact for ASCII names; the migrate verb re-keys any other name with the
-        // full folding (NodeNames.Key) right after this migration. Live siblings that fold to one key (the old index
-        // allowed them) keep their first and get the node id appended on the rest, so the unique index can be built
-        // without losing a row; they remain visibly distinct to the clients that already held them.
-        migrationBuilder.Sql("UPDATE Nodes SET NameKey = LOWER(Name)");
+        // Live siblings whose names fold to one key (the old index allowed them) keep their first; the rest get the node
+        // id appended, so the unique index can be built without losing a row.
         migrationBuilder.Sql(@"
             WITH ranked AS (
                 SELECT Id, ROW_NUMBER() OVER (PARTITION BY MountId, ParentId, NameKey ORDER BY CreatedAt, Id) AS rn
@@ -35,6 +26,14 @@ public partial class _20261201183011_NodeNameKeys : Migration
             UPDATE n SET NameKey = n.NameKey + N'#' + CONVERT(nvarchar(36), n.Id)
             FROM Nodes n JOIN ranked r ON r.Id = n.Id
             WHERE r.rn > 1");
+
+        migrationBuilder.DropIndex(
+            name: "IX_Nodes_KeylessNames",
+            table: "Nodes");
+
+        migrationBuilder.DropIndex(
+            name: "IX_Nodes_MountId_ParentId_Name",
+            table: "Nodes");
 
         migrationBuilder.CreateIndex(
             name: "IX_Nodes_MountId_ParentId_NameKey",
@@ -51,9 +50,11 @@ public partial class _20261201183011_NodeNameKeys : Migration
             name: "IX_Nodes_MountId_ParentId_NameKey",
             table: "Nodes");
 
-        migrationBuilder.DropColumn(
-            name: "NameKey",
-            table: "Nodes");
+        migrationBuilder.CreateIndex(
+            name: "IX_Nodes_KeylessNames",
+            table: "Nodes",
+            column: "Id",
+            filter: "[NameKey] = ''");
 
         migrationBuilder.CreateIndex(
             name: "IX_Nodes_MountId_ParentId_Name",

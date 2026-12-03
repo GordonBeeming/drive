@@ -265,9 +265,15 @@ public static class MountEndpoints
             .Where(l => l.MountId == txn.MountId && devices.Contains(l.DeviceId))
             .ToListAsync(ct)
             .ConfigureAwait(false);
+        var leased = leases.Select(l => l.NodeId).ToList();
+        var generations = await txn.Db.Nodes
+            .Where(n => leased.Contains(n.Id))
+            .ToDictionaryAsync(n => n.Id, n => n.LeaseGeneration, ct)
+            .ConfigureAwait(false);
         foreach (var lease in leases)
         {
-            txn.Append(new ChangeSpec(ChangeKind.LeaseRevoked, actingDevice, lease.NodeId, TargetDeviceId: lease.DeviceId));
+            txn.Append(new ChangeSpec(
+                ChangeKind.LeaseRevoked, actingDevice, lease.NodeId, TargetDeviceId: lease.DeviceId, LeaseGeneration: generations.GetValueOrDefault(lease.NodeId)));
             txn.Db.Leases.Remove(lease);
         }
 

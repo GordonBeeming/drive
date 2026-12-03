@@ -68,13 +68,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
     {
         var containers = await Containers.GetAsync();
 
-        await using (var master = new SqlConnection(containers.Sql.GetConnectionString()))
-        {
-            await master.OpenAsync();
-            await using var create = master.CreateCommand();
-            create.CommandText = $"CREATE DATABASE [{DatabaseName}]";
-            await create.ExecuteNonQueryAsync();
-        }
+        await CreateDatabaseAsync(containers.Sql.GetConnectionString(), DatabaseName);
 
         ConnectionString = new SqlConnectionStringBuilder(containers.Sql.GetConnectionString())
         {
@@ -90,6 +84,47 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
         using var host = migrate.Build();
         var exit = await host.Services.GetRequiredService<MigrateCommand>().RunAsync(CancellationToken.None);
         Assert.Equal(0, exit);
+    }
+
+    // SQL Server takes an exclusive lock on its `model` database for every CREATE DATABASE, so concurrent creates
+    // fail with error 1807. Creation is serialised across the whole test run, and still retried in case another
+    // process (another test project against the same container) holds the lock.
+    private static readonly SemaphoreSlim CreateLock = new(1, 1);
+
+    internal static async Task CreateDatabaseAsync(string masterConnectionString, string name)
+    {
+        await CreateLock.WaitAsync();
+        try
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    await using var master = new SqlConnection(masterConnectionString);
+                    await master.OpenAsync();
+                    await using var create = master.CreateCommand();
+                    create.CommandText = $"CREATE DATABASE [{name}]";
+                    await create.ExecuteNonQueryAsync();
+
+                    // As in Azure SQL, where it is the default; the API's locking assumes it.
+                    create.CommandText = $"ALTER DATABASE [{name}] SET READ_COMMITTED_SNAPSHOT ON";
+                    await create.ExecuteNonQueryAsync();
+                    return;
+                }
+                catch (SqlException ex) when (ex.Number == 1807 && attempt < 8)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(200 * attempt));
+                }
+                catch (SqlException ex)
+                {
+                    throw new InvalidOperationException($"The test database '{name}' could not be created (SQL error {ex.Number}): {ex.Message}", ex);
+                }
+            }
+        }
+        finally
+        {
+            CreateLock.Release();
+        }
     }
 
     async Task IAsyncLifetime.InitializeAsync() => await InitializeAsyncCore();

@@ -12,8 +12,8 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 namespace Drive.Api.Migrations;
 
 [DbContext(typeof(DriveDbContext))]
-[Migration("20261201183011_NodeNameKeys")]
-partial class _20261201183011_NodeNameKeys
+[Migration("20261202054239_ExpandNameKeyAndLeases")]
+partial class _20261202054239_ExpandNameKeyAndLeases
 {
     /// <inheritdoc />
     protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -429,6 +429,9 @@ partial class _20261201183011_NodeNameKeys
                 b.Property<int>("Kind")
                     .HasColumnType("int");
 
+                b.Property<long>("LeaseGeneration")
+                    .HasColumnType("bigint");
+
                 b.Property<Guid>("MountId")
                     .HasColumnType("uniqueidentifier");
 
@@ -460,9 +463,13 @@ partial class _20261201183011_NodeNameKeys
 
                 b.HasIndex("CurrentVersionId");
 
+                b.HasIndex("Id")
+                    .HasDatabaseName("IX_Nodes_KeylessNames")
+                    .HasFilter("[NameKey] = ''");
+
                 b.HasIndex("ParentId");
 
-                b.HasIndex("MountId", "ParentId", "NameKey")
+                b.HasIndex("MountId", "ParentId", "Name")
                     .IsUnique()
                     .HasFilter("[DeletedAt] IS NULL");
 
@@ -552,6 +559,9 @@ partial class _20261201183011_NodeNameKeys
                 b.Property<long>("BaseVersion")
                     .HasColumnType("bigint");
 
+                b.Property<int>("ChunkCount")
+                    .HasColumnType("int");
+
                 b.Property<Guid?>("CommittedVersionId")
                     .HasColumnType("uniqueidentifier");
 
@@ -564,10 +574,16 @@ partial class _20261201183011_NodeNameKeys
                 b.Property<DateTimeOffset>("ExpiresAt")
                     .HasColumnType("datetimeoffset");
 
+                b.Property<long>("LeaseGeneration")
+                    .HasColumnType("bigint");
+
                 b.Property<Guid>("MountId")
                     .HasColumnType("uniqueidentifier");
 
                 b.Property<Guid>("NodeId")
+                    .HasColumnType("uniqueidentifier");
+
+                b.Property<Guid?>("PreviousHolderId")
                     .HasColumnType("uniqueidentifier");
 
                 b.Property<string>("Sha256")
