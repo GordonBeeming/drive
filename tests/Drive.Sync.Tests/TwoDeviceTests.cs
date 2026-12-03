@@ -48,6 +48,10 @@ public sealed class TwoDeviceTests : IAsyncLifetime
         // placeholder nothing owns, never a stored node with a missing path), so the engine's answer is what is waited for.
         await TestDevice.EventuallyAsync(() => StateOf(_b, "shared/notes.txt") == "placeholder", "the placeholder on b");
 
+        // The node is created with the declare and its version arrives with the commit, a feed page later.
+        await TestDevice.EventuallyAsync(
+            () => _b.Daemon.GetStatus(null, _b.PathOf("shared/notes.txt")).Path?.Size == content.Length, "the version's size on b");
+
         Assert.True(_b.Exists("shared/notes.txt"));
         Assert.Equal(0, _b.LengthOf("shared/notes.txt"));
         Assert.Equal(content.Length, _b.Daemon.GetStatus(null, _b.PathOf("shared/notes.txt")).Path?.Size);
