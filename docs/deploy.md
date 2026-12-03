@@ -229,13 +229,13 @@ The API believes the `CF-Connecting-IP` header only when the rightmost `X-Forwar
 
    ```kusto
    ContainerAppConsoleLogs
-   | where ContainerAppName == '<apiAppName>' and Log has 'peer'
+   | where ContainerAppName == '<apiAppName>' and Log has 'Rate limit address check'
    | project TimeGenerated, Log
    | order by TimeGenerated desc
    | take 20
    ```
 
-2. The line gives the TCP peer, the rightmost `X-Forwarded-For` entry and whether it matched a trusted range. The entry should be cloudflared's address, inside the apps subnet. If it matched nothing, set `additionalTrustedProxyCidrs` to the smallest range that contains it, deploy again, and read the log after the next start-up.
+2. The line reads `Rate limit address check: peer <ip>, rightmost forwarded entry <ip or none>, within the trusted range <True|False>, tunnel header present <True|False>`; the header's value is never logged. The entry should be cloudflared's address, inside the apps subnet. If it matched nothing, set `additionalTrustedProxyCidrs` to the smallest range that contains it, deploy again, and read the log after the next start-up.
 3. An IPv4 address may be logged as `::ffff:a.b.c.d` (IPv4-mapped IPv6); the CIDR is the IPv4 one.
 
 ## 11. The next environment
