@@ -142,7 +142,11 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
     {
         try
         {
-            var plist = XDocument.Load(options.PlistPath);
+            // A plist begins with Apple's DOCTYPE and its public DTD address. The DOCTYPE is skipped and no resolver is
+            // set, so reading this file can never fetch anything or expand an entity, whatever the file contains.
+            var settings = new System.Xml.XmlReaderSettings { DtdProcessing = System.Xml.DtdProcessing.Ignore, XmlResolver = null };
+            using var reader = System.Xml.XmlReader.Create(options.PlistPath, settings);
+            var plist = XDocument.Load(reader);
             var keys = plist.Descendants("key");
             var arguments = keys.FirstOrDefault(k => k.Value == "ProgramArguments")?.ElementsAfterSelf().FirstOrDefault();
             return arguments?.Elements("string").FirstOrDefault()?.Value;
