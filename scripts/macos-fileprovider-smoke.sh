@@ -149,18 +149,31 @@ echo "   ready; $mount_name is linked at $link"
 
 # SMOKE_ONLY=access prints which time values move when ordinary programs read a materialised file, then stops.
 if [[ "${SMOKE_ONLY:-}" == access ]]; then
-  times() { echo "   $1: atime=$(stat -f %a "$link/probe.txt") mtime=$(stat -f %m "$link/probe.txt") ctime=$(stat -f %c "$link/probe.txt") lastused=$(mdls -raw -name kMDItemLastUsedDate "$link/probe.txt" 2>&1 | head -1) now=$(date +%s)"; }
+  real="$(cd -P "$link" && pwd -P)"
+  probe="$real/probe.txt"
+  cat > "$work/times.swift" <<'SWIFT'
+import Foundation
+let url = URL(fileURLWithPath: CommandLine.arguments[1])
+let keys: Set<URLResourceKey> = [.contentAccessDateKey, .contentModificationDateKey, .attributeModificationDateKey]
+guard let v = try? url.resourceValues(forKeys: keys) else { print("resourceValues failed"); exit(1) }
+func e(_ d: Date?) -> String { d.map { String(Int($0.timeIntervalSince1970)) } ?? "nil" }
+print("contentAccess=\(e(v.contentAccessDate)) contentMod=\(e(v.contentModificationDate))")
+SWIFT
+  swiftc -O -o "$work/times" "$work/times.swift" 2>&1 | head -3
+  times() {
+    echo "   $1: atime=$(stat -f %a "$probe") mtime=$(stat -f %m "$probe") $("$work/times" "$probe") lastused=$(mdls -raw -name kMDItemLastUsedDate "$probe" 2>&1 | head -1) now=$(date +%s)"
+  }
   ctl "seed probe.txt 3000 11" > /dev/null
-  wait_until 90 test -e "$link/probe.txt"
+  wait_until 90 test "$(stat -f %z "$probe" 2>/dev/null)" = 3000
   times "placeholder"
-  run_t 120 cat "$link/probe.txt" > /dev/null; times "after first cat (hydrated)"
+  run_t 120 cat "$probe" > /dev/null; times "after first cat (hydrated)"
   sleep 20; times "20 s later, untouched"
-  run_t 60 cat "$link/probe.txt" > /dev/null; times "right after a second cat"
-  sleep 20; run_t 60 cp "$link/probe.txt" "$work/probe.copy"; times "right after cp"
-  sleep 20; run_t 60 head -c 10 "$link/probe.txt" > /dev/null; times "right after head"
+  run_t 60 cat "$probe" > /dev/null; times "right after a second cat"
+  sleep 20; run_t 60 cp "$probe" "$work/probe.copy"; times "right after cp"
+  sleep 20; run_t 60 head -c 10 "$probe" > /dev/null; times "right after head"
   sleep 30; times "30 s later"
   if [[ "${SMOKE_PROBE_APP:-}" == 1 ]]; then
-    open -g -a TextEdit "$link/probe.txt"; sleep 10; times "after TextEdit opened it"; osascript -e 'tell application "TextEdit" to quit' 2>/dev/null
+    open -g -a TextEdit "$probe"; sleep 10; times "after TextEdit opened it"; osascript -e 'tell application "TextEdit" to quit' 2>/dev/null
     sleep 5; times "after TextEdit quit"
   fi
   echo "   requests the extension sent while the file was read and opened:"
@@ -279,6 +292,20 @@ if wait_until "$wait_secs" server_absent newfile.txt; then
   check delete "$rc" "delete reached the server within $s s"; latencies+=("delete -> server: <= $s s")
 else
   check delete 1 "delete did not reach the server within $wait_secs s"
+fi
+
+echo "== 6b. deleting a folder does not take a child the system has not listed yet"
+ctl "seed keepdir/old.txt 500 21" > /dev/null
+wait_until 90 test -e "$link/keepdir/old.txt"
+# The new child is added after the folder was listed and removed straight away, in one command, so the system has no
+# chance to list it first. If it did list it the folder is not empty from its side and the check does not apply.
+ctl "seed keepdir/late.txt 700 22" > /dev/null
+if rm "$link/keepdir/old.txt" 2>/dev/null && rmdir "$link/keepdir" 2>/dev/null; then
+  # Watches for 30 s for a delete that wrongly reached the server; reaching the timeout is the pass.
+  rc=0; wait_until 30 server_absent keepdir/late.txt && rc=1
+  check delete-keeps-unlisted-child "$rc" "keepdir/late.txt is still on the server 30 s after its parent folder was deleted here"
+else
+  echo "SKIP delete-keeps-unlisted-child: the system listed late.txt before the folder was removed, so the folder was not empty"
 fi
 
 echo "== 7. opening one file in a tree with a .git marker hydrates the tree"
