@@ -4,10 +4,30 @@
 #   FAKE_GH_TAG_TYPE      commit (default) or tag (annotated: the ref points at a tag object)
 #   FAKE_GH_TAG_OBJECT    commit the annotated tag object points at
 #   FAKE_GH_ERROR         makes the ref lookup fail with a 403
-#   FAKE_GH_CREATE        created (default), exists (422 Reference already exists), empty (409)
+#   FAKE_GH_CREATE        created (default), exists (422 Reference already exists), empty (409),
+#                         race (422, and from then on the ref exists at FAKE_GH_RACE_SHA: another run won)
+#   FAKE_GH_COMPARE       status compare/<default>...<sha> answers (default behind); ERROR makes the call fail
+#   FAKE_GH_VERIFY_REF    the only --source-ref `gh attestation verify` accepts; unset or "none" refuses every ref
+#   FAKE_GH_VERIFY_MSG    what a refused verify prints
+#   FAKE_GH_ATTESTATIONS  how many attestations repos/<r>/attestations/<digest> lists; 404 or ERROR fail the call
 # commits/<ref> answers 422 for a missing tag, as the real endpoint does, to prove it is not used.
 set -euo pipefail
 echo "$*" >> "${FAKE_GH_LOG:?}"
+state="${FAKE_GH_LOG}.state"
+
+if [[ "$1" == attestation ]]; then
+  ref=""
+  argv=("$@")
+  for ((i = 0; i < ${#argv[@]} - 1; i++)); do
+    [[ "${argv[$i]}" == "--source-ref" ]] && ref="${argv[$((i + 1))]}"
+  done
+  if [[ -n "${FAKE_GH_VERIFY_REF:-}" && "${FAKE_GH_VERIFY_REF}" == "$ref" ]]; then
+    echo "Loaded digest and attestation; verification succeeded"
+    exit 0
+  fi
+  echo "${FAKE_GH_VERIFY_MSG:-Error: verification failed}" >&2
+  exit 1
+fi
 
 args=("$@")
 method=GET
@@ -26,17 +46,31 @@ case "$method $path" in
   "POST "*/git/refs)
     case "${FAKE_GH_CREATE:-created}" in
       created) exit 0 ;;
+      race) : > "$state"; echo "gh: Reference already exists (HTTP 422)" >&2; exit 1 ;;
       exists) echo "gh: Reference already exists (HTTP 422)" >&2; exit 1 ;;
       empty) echo "gh: Git Repository is empty. (HTTP 409)" >&2; exit 1 ;;
     esac
     ;;
   "GET "*/git/ref/tags/*)
     if [[ -n "${FAKE_GH_ERROR:-}" ]]; then echo "gh: Forbidden (HTTP 403)" >&2; exit 1; fi
-    if [[ -z "${FAKE_GH_TAG_SHA:-}" ]]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
-    emit "{\"ref\":\"refs/tags/v1.2.3\",\"object\":{\"type\":\"${FAKE_GH_TAG_TYPE:-commit}\",\"sha\":\"$FAKE_GH_TAG_SHA\"}}"
+    if [[ -z "${FAKE_GH_TAG_SHA:-}" && ! -f "$state" ]]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+    sha="${FAKE_GH_TAG_SHA:-}"
+    [[ -f "$state" ]] && sha="${FAKE_GH_RACE_SHA:?}"
+    emit "{\"ref\":\"refs/tags/v1.2.3\",\"object\":{\"type\":\"${FAKE_GH_TAG_TYPE:-commit}\",\"sha\":\"$sha\"}}"
     ;;
   "GET "*/git/tags/*)
     emit "{\"object\":{\"type\":\"commit\",\"sha\":\"${FAKE_GH_TAG_OBJECT:?}\"}}"
+    ;;
+  "GET "*/compare/*)
+    if [[ "${FAKE_GH_COMPARE:-behind}" == ERROR ]]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+    emit "{\"status\":\"${FAKE_GH_COMPARE:-behind}\"}"
+    ;;
+  "GET "*/attestations/*)
+    case "${FAKE_GH_ATTESTATIONS:-0}" in
+      404) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+      ERROR) echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1 ;;
+      *) emit "{\"attestations\":$(jq -nc --argjson n "${FAKE_GH_ATTESTATIONS:-0}" '[range($n) | {bundle: {}}]')}" ;;
+    esac
     ;;
   "GET "*/commits/*)
     echo "gh: Validation Failed (HTTP 422)" >&2

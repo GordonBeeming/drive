@@ -4,9 +4,10 @@
 #   FAKE_AZ_JOB_STATUSES        space separated statuses returned by successive `job execution show` calls (last one repeats)
 #   FAKE_AZ_REVISION_STATE      tab separated "prov running health" returned by `revision show`
 #   FAKE_AZ_LOG_ROWS            what `monitor log-analytics query` prints
-#   FAKE_AZ_DEPLOY_OUTPUTS      JSON for `deployment sub show`; NOTFOUND or ERROR simulate a missing deployment or a failed call
-#   FAKE_AZ_API_IMAGE           image of the API app; FAIL makes the lookup fail
-#   FAKE_AZ_SWEEP_IMAGE         image of the sweep job; FAIL makes the lookup fail
+#   FAKE_AZ_API_IMAGE           image of the API app; FAIL makes the lookup fail, NOTFOUND says the app does not exist
+#   FAKE_AZ_SWEEP_IMAGE         image of the sweep job; FAIL and NOTFOUND as above
+#   FAKE_AZ_CUTOVER_STATUSES    like FAKE_AZ_JOB_STATUSES, for executions of the cutover job (default: Succeeded)
+#   FAKE_AZ_WORKSPACE_ID        customer id `monitoring log-analytics workspace show` prints
 set -euo pipefail
 
 echo "$*" >> "${FAKE_AZ_LOG:?}"
@@ -28,6 +29,7 @@ case "$1 $2 $3" in
   "containerapp show "*)
     if [[ "$*" == *"containers[0].image"* ]]; then
       [[ "${FAKE_AZ_API_IMAGE:-}" != FAIL ]] || { echo "ERROR: boom" >&2; exit 1; }
+      [[ "${FAKE_AZ_API_IMAGE:-}" != NOTFOUND ]] || { echo "ERROR: (ResourceNotFound) The Resource 'Microsoft.App/containerApps/x' under resource group 'rg' was not found." >&2; exit 3; }
       echo "${FAKE_AZ_API_IMAGE:-}"
     else
       echo "api--rev1"
@@ -35,14 +37,8 @@ case "$1 $2 $3" in
     ;;
   "containerapp job show")
     [[ "${FAKE_AZ_SWEEP_IMAGE:-}" != FAIL ]] || { echo "ERROR: boom" >&2; exit 1; }
+    [[ "${FAKE_AZ_SWEEP_IMAGE:-}" != NOTFOUND ]] || { echo "ERROR: (ResourceGroupNotFound) Resource group 'rg' could not be found." >&2; exit 3; }
     echo "${FAKE_AZ_SWEEP_IMAGE:-}"
-    ;;
-  "deployment sub show")
-    case "${FAKE_AZ_DEPLOY_OUTPUTS:-NOTFOUND}" in
-      NOTFOUND) echo "ERROR: (DeploymentNotFound) Deployment 'x' could not be found." >&2; exit 3 ;;
-      ERROR) echo "ERROR: AuthorizationFailed" >&2; exit 1 ;;
-      *) echo "$FAKE_AZ_DEPLOY_OUTPUTS" ;;
-    esac
     ;;
   "containerapp revision "*) printf '%b\n' "${FAKE_AZ_REVISION_STATE:-Provisioned\tRunning\tHealthy}" ;;
   "monitor log-analytics query") printf '%s\n' "${FAKE_AZ_LOG_ROWS:-}" ;;

@@ -69,14 +69,7 @@ jobs:
           REPO: ${{ github.repository }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          status="$(gh api "repos/${REPO}/compare/${DEFAULT_BRANCH}...${SHA}" --jq .status)"
-          # behind: the commit is an ancestor of the default branch. identical: it is the tip.
-          if [[ "${status}" != "behind" && "${status}" != "identical" ]]; then
-            echo "Commit ${SHA} is not on ${DEFAULT_BRANCH} (compare status: ${status})." >&2
-            exit 1
-          fi
+        run: scripts/require-default-branch.sh
 
       # A version belongs to one commit. This refuses a dispatch whose tag exists elsewhere and creates
       # the tag before anything is published, so a re-run can never publish different bytes under it.
@@ -123,37 +116,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Re-running a version for the same commit reuses what is already published instead of pushing a
-      # second build under the same tag.
-      # Re-running a version for the same commit reuses what is already published instead of pushing a
-      # second build under the same tag. A reused digest must carry a provenance attestation for this
-      # commit, or deploy would refuse it forever; one missing after a push that failed before attesting
-      # is repaired below.
+      # Re-running a version for the same commit reuses an image that already verifies for it. An image
+      # under the tag that has no attestation at all is built over by this run: this job never attests
+      # bytes it did not build, and deploy refuses anything unattested, so the old digest was never
+      # deployable. An image with attestations that do not match, or a lookup that fails, stops the run.
       - name: Look for an existing image for this version
         id: existing
         env:
           VERSION: ${{ needs.version.outputs.version }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOSITORY: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          rc=0
-          digest="$(scripts/image-digest.sh "${REGISTRY_IMAGE}:${VERSION}")" || rc=$?
-          case "${rc}" in
-            0) ;;
-            3) echo "digest=" >> "$GITHUB_OUTPUT"; exit 0 ;;
-            *) exit 1 ;;
-          esac
-          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-          echo "${REGISTRY_IMAGE}:${VERSION} already exists at ${digest}, reusing it"
-          if gh attestation verify "oci://${REGISTRY_IMAGE}@${digest}" --repo "${REPOSITORY}" \
-            --signer-workflow "${REPOSITORY}/.github/workflows/release.yml" --source-digest "${SHA}" > /dev/null 2>&1; then
-            echo "attested=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No attestation for ${SHA} on ${digest}; it will be created."
-            echo "attested=false" >> "$GITHUB_OUTPUT"
-          fi
+          COMMIT: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: scripts/existing-image.sh
 
       # Buildx's own provenance is off: the signed attestation below is what consumers verify, and it
       # keeps the pushed tag a plain single-platform manifest. `latest` is a convenience pointer to the
@@ -179,11 +154,12 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,scope=${{ matrix.image }},mode=max
 
-      - if: steps.existing.outputs.digest == '' || steps.existing.outputs.attested == 'false'
+      # Only the digest this run just pushed is attested.
+      - if: steps.build.outcome == 'success'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.REGISTRY_IMAGE }}
-          subject-digest: ${{ steps.build.outputs.digest || steps.existing.outputs.digest }}
+          subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
       # Whatever path got here, the digest that deploy will resolve must verify, and name this commit.
@@ -191,12 +167,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOSITORY: ${{ github.repository }}
-          SHA: ${{ github.sha }}
+          COMMIT: ${{ github.sha }}
+          VERSION: ${{ needs.version.outputs.version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           DIGEST: ${{ steps.build.outputs.digest || steps.existing.outputs.digest }}
-        run: |
-          set -euo pipefail
-          gh attestation verify "oci://${REGISTRY_IMAGE}@${DIGEST}" --repo "${REPOSITORY}" \
-            --signer-workflow "${REPOSITORY}/.github/workflows/release.yml" --source-digest "${SHA}"
+        run: scripts/verify-image-attestation.sh "${REGISTRY_IMAGE}@${DIGEST}"
 
       - name: Record the digest
         env:

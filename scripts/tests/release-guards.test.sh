@@ -15,6 +15,7 @@ export FAKE_GH_LOG="$work/gh.log"
 
 bind() { # env assignments...
   : > "$FAKE_GH_LOG"
+  rm -f "$FAKE_GH_LOG.state"
   out="$(env PATH="$work/bin:$PATH" VERSION=1.2.3 SHA=aaaa REPO=o/drive "$@" bash "$here/../bind-release-version.sh" 2>&1)"
   code=$?
   calls="$(cat "$FAKE_GH_LOG")"
@@ -50,6 +51,15 @@ assert_eq "bind: 409 on create exits 1" 1 "$code"
 
 bind FAKE_GH_TAG_SHA= FAKE_GH_CREATE=exists
 assert_eq "bind: 422 on create with no ref afterwards exits 1" 1 "$code"
+
+# Two runs race: the create answers 422 because the other run's tag appeared in between.
+bind FAKE_GH_TAG_SHA= FAKE_GH_CREATE=race FAKE_GH_RACE_SHA=aaaa
+assert_eq "bind: lost race to a run for this commit exits 0" 0 "$code"
+assert_eq "bind: lost race re-reads the tag" 2 "$(grep -c 'git/ref/tags' <<< "$calls")"
+
+bind FAKE_GH_TAG_SHA= FAKE_GH_CREATE=race FAKE_GH_RACE_SHA=bbbb
+assert_eq "bind: lost race to a run for another commit exits 1" 1 "$code"
+assert_contains "bind: lost race says why" "$out" "cut a new version"
 
 digest() { # mode
   out="$(env PATH="$work/bin:$PATH" FAKE_DOCKER_MODE="$1" bash "$here/../image-digest.sh" ghcr.io/o/x:1.0.0 2> /dev/null)"
