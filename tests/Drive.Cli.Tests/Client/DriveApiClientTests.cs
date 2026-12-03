@@ -366,6 +366,8 @@ public sealed class DriveApiClientTests
         Assert.IsAssignableFrom<IConnectionFailure>(timeout);
         Assert.Equal(timeout.Message, ((IConnectionFailure)timeout).Reason);
         Assert.Contains("connection refused", ((IConnectionFailure)drop).Reason);
+        Assert.True(((IConnectionFailure)timeout).IsTimeout);
+        Assert.False(((IConnectionFailure)drop).IsTimeout);
         Assert.IsNotAssignableFrom<IConnectionFailure>(answer);
     }
 

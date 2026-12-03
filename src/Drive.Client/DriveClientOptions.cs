@@ -21,7 +21,10 @@ public sealed class DriveClientOptions
     /// Limit for the batch calls (create, lease, declare, commit). A batch of hundreds of items can legitimately
     /// take longer than an ordinary call: the server takes one write per mount at a time, so a batch can wait for
     /// the mount lock (the server answers 503 with Retry-After when that wait runs out) before it works. This sits
-    /// well above that wait. A batch is never retried inside the client; the engine owns backoff and batch size.
+    /// well above that wait. Inside the client a batch is retried only when that is safe: after a 503 that carries Retry-After, and
+    /// after a failure that happened before the request was sent. A batch that timed out is not repeated (it may have been
+    /// applied) and surfaces as a <see cref="DriveConnectionException"/> with <c>IsTimeout</c> set; the engine owns backoff and
+    /// batch size from there.
     /// </summary>
     public TimeSpan BatchTimeout { get; set; } = TimeSpan.FromMinutes(3);
 
