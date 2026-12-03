@@ -9,6 +9,7 @@ param workspaceId string
 param actionGroupId string
 
 param migrateJobName string
+param cutoverJobName string
 param sweepJobName string
 
 // The queries match job names and these log lines because Container Apps does not expose job
@@ -20,20 +21,31 @@ param sweepSuccessMarker string = 'Sweep done'
 @description('Reasons the platform records when a job execution fails or times out.')
 param failureReasons array = ['BackoffLimitExceeded', 'DeadlineExceeded', 'Failed']
 
-// isfuzzy keeps the rule valid in a workspace that has not received a row for these tables yet.
+// Both tables have a JobName column (checked against the Azure Monitor table reference), so these
+// filters are valid. isfuzzy keeps the rule valid in a workspace that has not received a row for a table
+// yet, but it also drops a leg whose column is wrong without saying so: if a column is ever renamed,
+// the alert goes quiet, so confirm the queries return rows after the first run.
+//
+// A new environment has no successful sweep until the first nightly run, which would raise this alert
+// straight after the first deployment. The query therefore reports a success until the job is older
+// than the alert window, which gives the schedule at least one full run before silence counts.
+@description('When the sweep job was created, as an ISO 8601 time. Taken from the job itself, so it does not move on later deployments.')
+param sweepJobCreatedAt string
+
 var sweepQuery = join([
   'union isfuzzy=true'
   '  (ContainerAppConsoleLogs | where Log has \'${sweepSuccessMarker}\' and JobName == \'${sweepJobName}\'),'
   '  (datatable(TimeGenerated: datetime, Log: string)[])'
   '| where TimeGenerated > ago(48h)'
-  '| summarize SuccessCount = countif(Log has \'${sweepSuccessMarker}\')'
+  '| summarize Successes = countif(Log has \'${sweepSuccessMarker}\')'
+  '| project SuccessCount = iff(now() < datetime(${sweepJobCreatedAt}) + 2d, 1, Successes)'
 ], '\n')
 
 var quotedReasons = join(map(failureReasons, r => '\'${r}\''), ', ')
 
 var migrateQuery = join([
   'union isfuzzy=true'
-  '  (ContainerAppSystemLogs | where Reason in (${quotedReasons}) and JobName == \'${migrateJobName}\'),'
+  '  (ContainerAppSystemLogs | where Reason in (${quotedReasons}) and JobName in (\'${migrateJobName}\', \'${cutoverJobName}\')),'
   '  (datatable(TimeGenerated: datetime, Reason: string)[])'
   '| where TimeGenerated > ago(15m)'
   '| summarize FailureCount = countif(isnotempty(Reason))'

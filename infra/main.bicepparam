@@ -7,8 +7,9 @@ param location = 'australiaeast'
 // param uniqueSuffix = 'abc12'
 
 param imageOwner = '<GITHUB_OWNER>'
-param apiImageTag = '<API_IMAGE_TAG>'
-param migratorImageTag = '<MIGRATOR_IMAGE_TAG>'
+// Images are pinned by digest: docker buildx imagetools inspect ghcr.io/<owner>/drive-api:<version>
+param apiImageDigest = 'sha256:0000000000000000000000000000000000000000000000000000000000000000'
+param migratorImageDigest = 'sha256:0000000000000000000000000000000000000000000000000000000000000000'
 // Look it up with: docker buildx imagetools inspect cloudflare/cloudflared:<version>
 param cloudflaredImageDigest = 'sha256:0000000000000000000000000000000000000000000000000000000000000000'
 
@@ -19,6 +20,10 @@ param sqlDatabaseSku = 'S1'
 
 param enableDefenderForStorage = false
 param alertEmail = ''
+
+// Optional: ranges the API trusts as the ingress proxy besides the apps subnet. After the first
+// deployment, correct this from the peer address the API logs (docs/deploy.md, first-deployment checklist).
+// param trustedProxyPlatformCidrs = ['100.100.0.0/17', '100.100.128.0/19', '100.100.160.0/19', '100.100.192.0/19']
 
 // Secrets come from environment variables so none of them is ever written to a file. A variable that
 // is unset or empty means "leave the stored secret alone": routine deployments set none, the first

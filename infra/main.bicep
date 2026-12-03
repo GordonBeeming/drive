@@ -60,6 +60,21 @@ param cloudflaredImageDigest string
 @description('Cron expression, in UTC, for the nightly sweep.')
 param sweepCron string = '0 17 * * *'
 
+// The API believes CF-Connecting-IP only when the TCP peer is inside one of these ranges. The apps
+// subnet is always trusted. Microsoft documents that a workload profiles environment reserves the
+// 100.100.x.x ranges below for its own pod and service networks
+// (https://learn.microsoft.com/en-us/azure/container-apps/custom-virtual-networks), which is where the
+// ingress proxy is most likely to reach the container from. Microsoft does not state the source address
+// an app sees, so docs/deploy.md has a first-deployment step that reads the logged peer and narrows or
+// corrects this list.
+@description('Platform-internal ranges trusted as the ingress proxy, in addition to the apps subnet. Correct it from the peer address the API logs on the first deployment.')
+param trustedProxyPlatformCidrs array = [
+  '100.100.0.0/17'
+  '100.100.128.0/19'
+  '100.100.160.0/19'
+  '100.100.192.0/19'
+]
+
 // ---------------------------------------------------------------------------------------------
 // Data
 // ---------------------------------------------------------------------------------------------
@@ -290,10 +305,9 @@ module api 'modules/api-app.bicep' = {
     sqlServerFqdn: sql.outputs.fqdn
     sqlDatabaseName: sql.outputs.databaseName
     blobEndpoint: storage.outputs.blobEndpoint
-    // The API sees the environment's ingress as its peer, and that ingress lives in the apps subnet.
-    // Only workloads of this environment can reach it, and Cloudflare overwrites CF-Connecting-IP at
-    // its edge, so a client cannot supply the header through the tunnel.
-    trustedProxyCidrs: [network.outputs.appsSubnetPrefix]
+    // Only workloads of this environment can send from these ranges, and Cloudflare overwrites
+    // CF-Connecting-IP at its edge, so a client cannot supply the header through the tunnel.
+    trustedProxyCidrs: concat([network.outputs.appsSubnetPrefix], trustedProxyPlatformCidrs)
   }
 }
 
@@ -342,7 +356,9 @@ module alerts 'modules/alerts.bicep' = {
     workspaceId: monitoring.outputs.workspaceId
     actionGroupId: monitoring.outputs.actionGroupId
     migrateJobName: jobs.outputs.migrateName
+    cutoverJobName: jobs.outputs.cutoverName
     sweepJobName: jobs.outputs.sweepName
+    sweepJobCreatedAt: jobs.outputs.sweepCreatedAt
   }
 }
 
@@ -351,6 +367,7 @@ output apiAppName string = api.outputs.name
 output apiInternalFqdn string = api.outputs.fqdn
 output cloudflaredAppName string = cloudflared.outputs.name
 output migrateJobName string = jobs.outputs.migrateName
+output cutoverJobName string = jobs.outputs.cutoverName
 output sweepJobName string = jobs.outputs.sweepName
 output containerAppsEnvironmentName string = environment.outputs.name
 output keyVaultName string = keyVault.outputs.name

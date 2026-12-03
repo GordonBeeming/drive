@@ -17,6 +17,12 @@ param blobEndpoint string
 @description('Cron expression (UTC) for the nightly sweep.')
 param sweepCron string
 
+@description('Arguments of the stage that is safe while the previous API revision still runs (expand and backfill).')
+param migrateArgs array = ['migrate']
+
+@description('Arguments of the stage that must run only once no previous API revision is left (cutover).')
+param cutoverArgs array = ['cutover']
+
 var secretSettings = [
   { setting: 'DRIVE_BOOTSTRAP_ADMIN_EMAIL', secret: 'bootstrap-admin-email' }
   { setting: 'DRIVE_BOOTSTRAP_ADMIN_PASSWORD', secret: 'bootstrap-admin-password' }
@@ -71,7 +77,46 @@ resource migrate 'Microsoft.App/jobs@2025-01-01' = {
         {
           name: 'migrate'
           image: image
-          args: ['migrate']
+          args: migrateArgs
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+          env: envVars
+        }
+      ]
+    }
+  }
+}
+
+resource cutover 'Microsoft.App/jobs@2025-01-01' = {
+  name: 'job-drive-cutover-${environmentName}'
+  location: location
+  tags: tags
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${identityId}': {} }
+  }
+  properties: {
+    environmentId: containerAppsEnvironmentId
+    workloadProfileName: 'Consumption'
+    configuration: {
+      triggerType: 'Manual'
+      replicaTimeout: 900
+      // The cutover is resumable, but a person looks at why it failed before it runs again.
+      replicaRetryLimit: 0
+      manualTriggerConfig: {
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      secrets: secrets
+    }
+    template: {
+      containers: [
+        {
+          name: 'cutover'
+          image: image
+          args: cutoverArgs
           resources: {
             cpu: json('0.5')
             memory: '1Gi'
@@ -124,4 +169,6 @@ resource sweep 'Microsoft.App/jobs@2025-01-01' = {
 }
 
 output migrateName string = migrate.name
+output cutoverName string = cutover.name
 output sweepName string = sweep.name
+output sweepCreatedAt string = sweep.systemData.createdAt
