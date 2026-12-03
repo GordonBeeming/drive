@@ -112,6 +112,14 @@ param jwtSigningKeyCurrent string = ''
 param jwtSigningKeyPrevious string = ''
 
 @secure()
+@description('Key the API derives refresh tokens from. Empty leaves the stored secret as it is.')
+param refreshDerivationKeyCurrent string = ''
+
+@secure()
+@description('The derivation key before the last change. On the first deployment use the same value as the current key. Empty leaves the stored secret as it is.')
+param refreshDerivationKeyPrevious string = ''
+
+@secure()
 @description('Email of the first admin the migrator creates when the database has no users. Empty leaves the stored secret as it is.')
 param bootstrapAdminEmail string = ''
 
@@ -219,13 +227,15 @@ module keyVault 'modules/key-vault.bicep' = {
     keyVaultDnsZoneId: privateDns.outputs.keyVaultZoneId
     // Each identity reads only the secrets its workload references.
     secretReaders: [
-      { principalId: identities.outputs.api.principalId, secretNames: ['jwt-signing-key-current', 'jwt-signing-key-previous'] }
+      { principalId: identities.outputs.api.principalId, secretNames: ['jwt-signing-key-current', 'jwt-signing-key-previous', 'refresh-derivation-key-current', 'refresh-derivation-key-previous'] }
       { principalId: identities.outputs.ops.principalId, secretNames: ['bootstrap-admin-email', 'bootstrap-admin-password'] }
       { principalId: identities.outputs.cloudflared.principalId, secretNames: ['cloudflare-tunnel-token'] }
     ]
     cloudflareTunnelToken: cloudflareTunnelToken
     jwtSigningKeyCurrent: jwtSigningKeyCurrent
     jwtSigningKeyPrevious: jwtSigningKeyPrevious
+    refreshDerivationKeyCurrent: refreshDerivationKeyCurrent
+    refreshDerivationKeyPrevious: refreshDerivationKeyPrevious
     bootstrapAdminEmail: bootstrapAdminEmail
     bootstrapAdminPassword: bootstrapAdminPassword
   }
