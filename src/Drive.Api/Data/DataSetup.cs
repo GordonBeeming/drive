@@ -23,8 +23,8 @@ public static class DataSetup
 
                 sql.CommandTimeout(commandTimeoutSeconds);
 
-                // A batch writes hundreds of rows inside the mount lock; fewer, larger commands shorten how long it is held.
-                sql.MaxBatchSize(500);
+                // No MaxBatchSize override: measured against SQL Server, 500 made a 500-item commit about four times slower
+                // than the provider default.
             });
             options.UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking);
             options.AddInterceptors(new CommandCountingInterceptor());
