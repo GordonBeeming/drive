@@ -12,7 +12,7 @@ namespace Drive.Api.Data;
 public sealed record LeaseOutcome(Guid NodeId, LeaseInfo? Lease, string? ErrorCode);
 
 /// <summary>The part of a node a lease decision needs.</summary>
-public sealed record NodeLite(Guid Id, NodeKind Kind, Guid? CurrentVersionId, long CurrentVersionNumber);
+public sealed record NodeLite(Guid Id, NodeKind Kind, Guid? CurrentVersionId, long CurrentVersionNumber, long LeaseGeneration);
 
 /// <summary>Nodes, leases and versions loaded once so a batch decides every item from memory.</summary>
 public sealed class LeaseWorkset
@@ -22,6 +22,12 @@ public sealed class LeaseWorkset
     public Dictionary<Guid, Lease> Leases { get; } = [];
 
     public Dictionary<Guid, FileVersion> Versions { get; } = [];
+
+    /// <summary>Nodes whose lease generation moved, to be written in one statement by <see cref="LeaseService.FlushAsync"/>.</summary>
+    public Dictionary<Guid, long> GenerationChanges { get; } = [];
+
+    /// <summary>Sessions of leases taken over after they lapsed, to be expired in one statement.</summary>
+    public HashSet<Guid> SessionsToExpire { get; } = [];
 }
 
 /// <summary>
@@ -36,7 +42,7 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
         var set = new LeaseWorkset();
         foreach (var n in await txn.Db.Nodes
             .Where(n => ids.Contains(n.Id) && n.MountId == txn.MountId && n.DeletedAt == null)
-            .Select(n => new NodeLite(n.Id, n.Kind, n.CurrentVersionId, n.CurrentVersionNumber))
+            .Select(n => new NodeLite(n.Id, n.Kind, n.CurrentVersionId, n.CurrentVersionNumber, n.LeaseGeneration))
             .ToListAsync(ct).ConfigureAwait(false))
         {
             set.Nodes[n.Id] = n;
@@ -69,7 +75,37 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
             results.Add(await GrantOneAsync(txn, set, nodeId, deviceId, ct).ConfigureAwait(false));
         }
 
+        await FlushAsync(txn, set, ct).ConfigureAwait(false);
         return results;
+    }
+
+    /// <summary>
+    /// Writes what the grants of a batch decided in two statements, however many files it covered: the new lease
+    /// generations, and the expiry of the sessions that belonged to leases taken over after they lapsed.
+    /// </summary>
+    public async Task FlushAsync(MountTxn txn, LeaseWorkset set, CancellationToken ct)
+    {
+        if (set.GenerationChanges.Count > 0)
+        {
+            var json = System.Text.Json.JsonSerializer.Serialize(set.GenerationChanges.Select(c => new { id = c.Key, g = c.Value }));
+            await txn.Db.Database.ExecuteSqlAsync($"""
+                UPDATE n SET LeaseGeneration = j.g
+                FROM Nodes n
+                JOIN OPENJSON({json}) WITH (id uniqueidentifier '$.id', g bigint '$.g') AS j ON n.Id = j.id
+                """, ct).ConfigureAwait(false);
+            set.GenerationChanges.Clear();
+        }
+
+        if (set.SessionsToExpire.Count > 0)
+        {
+            var json = System.Text.Json.JsonSerializer.Serialize(set.SessionsToExpire);
+            await txn.Db.Database.ExecuteSqlAsync($"""
+                UPDATE UploadSessions SET State = {(int)UploadState.Expired}
+                WHERE State = {(int)UploadState.Open}
+                  AND Id IN (SELECT CONVERT(uniqueidentifier, [value]) FROM OPENJSON({json}))
+                """, ct).ConfigureAwait(false);
+            set.SessionsToExpire.Clear();
+        }
     }
 
     /// <summary>Grants, renews or takes the lease on one node of the workset, writing a <c>LeaseRevoked</c> when it is taken.</summary>
@@ -89,8 +125,10 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
         Guid? previous = null;
         set.Leases.TryGetValue(nodeId, out var lease);
 
+        long generation = Math.Max(node.LeaseGeneration, 1);
         if (lease is null)
         {
+            generation = node.LeaseGeneration + 1;
             lease = new Lease
             {
                 NodeId = nodeId,
@@ -102,12 +140,13 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
             };
             txn.Db.Leases.Add(lease);
             set.Leases[nodeId] = lease;
+            Bump(set, node, generation);
         }
         else if (lease.DeviceId == deviceId)
         {
             if (lease.State == LeaseState.Declared && lease.ExpiresAt <= txn.Now)
             {
-                await ExpireSessionAsync(txn, lease, ct).ConfigureAwait(false);
+                Expire(set, lease);
                 lease.State = LeaseState.Held;
                 lease.UploadSessionId = null;
             }
@@ -126,16 +165,18 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
 
             // The old holder is told even if its lease had lapsed: it may still hold local edits.
             previous = lease.DeviceId;
-            await ExpireSessionAsync(txn, lease, ct).ConfigureAwait(false);
+            Expire(set, lease);
+            generation = node.LeaseGeneration + 1;
+            Bump(set, node, generation);
             lease.DeviceId = deviceId;
             lease.State = LeaseState.Held;
             lease.UploadSessionId = null;
             lease.ExpiresAt = expires;
             lease.CreatedAt = txn.Now;
-            txn.Append(new ChangeSpec(ChangeKind.LeaseRevoked, deviceId, nodeId, TargetDeviceId: previous));
+            txn.Append(new ChangeSpec(ChangeKind.LeaseRevoked, deviceId, nodeId, TargetDeviceId: previous, LeaseGeneration: node.LeaseGeneration));
         }
 
-        return new LeaseOutcome(nodeId, ToInfo(set, node, lease, previous), null);
+        return new LeaseOutcome(nodeId, ToInfo(set, set.Nodes[nodeId], lease, previous), null);
     }
 
     public static LeaseInfo ToInfo(LeaseWorkset set, NodeLite node, Lease lease, Guid? previous) =>
@@ -145,16 +186,20 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
             lease.State,
             lease.ExpiresAt,
             node.CurrentVersionId is { } vid && set.Versions.TryGetValue(vid, out var v) ? v.ToInfo() : null,
-            previous is { } p ? DeviceId.From(p) : null);
+            previous is { } p ? DeviceId.From(p) : null,
+            node.LeaseGeneration);
 
-    private static async Task ExpireSessionAsync(MountTxn txn, Lease lease, CancellationToken ct)
+    private static void Bump(LeaseWorkset set, NodeLite node, long generation)
+    {
+        set.Nodes[node.Id] = node with { LeaseGeneration = generation };
+        set.GenerationChanges[node.Id] = generation;
+    }
+
+    private static void Expire(LeaseWorkset set, Lease lease)
     {
         if (lease.UploadSessionId is { } sessionId)
         {
-            await txn.Db.UploadSessions
-                .Where(s => s.Id == sessionId && s.State == UploadState.Open)
-                .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, UploadState.Expired), ct)
-                .ConfigureAwait(false);
+            set.SessionsToExpire.Add(sessionId);
         }
     }
 }

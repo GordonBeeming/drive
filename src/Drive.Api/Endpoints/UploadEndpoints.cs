@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -92,6 +93,8 @@ public static class UploadEndpoints
                 State = UploadState.Open,
                 CreatedAt = txn.Now,
                 ExpiresAt = expires,
+                ChunkCount = chunks.Count,
+                LeaseGeneration = node.LeaseGeneration,
             };
             txn.Db.UploadSessions.Add(session);
             await txn.Db.SaveChangesAsync(ct).ConfigureAwait(false);
@@ -185,24 +188,34 @@ public static class UploadEndpoints
         return true;
     }
 
-    /// <summary>Hashes the mount already stores at a different size than a manifest gives them.</summary>
-    internal static async Task<HashSet<string>> MisSizedChunksAsync(
+    private sealed class MisSizedRow
+    {
+        public string Hash { get; set; } = string.Empty;
+
+        public int Size { get; set; }
+    }
+
+    /// <summary>
+    /// The (hash, size) pairs of a manifest that the mount already stores at a different size. The pair is kept
+    /// whole, so one file's wrong length for a shared chunk cannot reject another file that declares the right one.
+    /// </summary>
+    internal static async Task<HashSet<(string Hash, int Size)>> MisSizedChunksAsync(
         DriveDbContext db, Guid mountId, IEnumerable<ChunkRef> chunks, CancellationToken ct)
     {
-        var distinct = chunks.DistinctBy(c => (c.Hash, c.Size)).ToList();
+        var distinct = chunks.Where(c => c is not null).DistinctBy(c => (c.Hash, c.Size)).ToList();
         if (distinct.Count == 0)
         {
             return [];
         }
 
         var json = JsonSerializer.Serialize(distinct.Select(c => new { h = c.Hash.Hex, z = c.Size }));
-        var rows = await db.Database.SqlQuery<string>($"""
-            SELECT DISTINCT c.Sha256 AS Value
+        var rows = await db.Database.SqlQuery<MisSizedRow>($"""
+            SELECT DISTINCT j.h AS Hash, j.z AS Size
             FROM Chunks c
             JOIN OPENJSON({json}) WITH (h char(64) '$.h', z int '$.z') j ON c.Sha256 = j.h
             WHERE c.MountId = {mountId} AND c.Size <> j.z
             """).ToListAsync(ct).ConfigureAwait(false);
-        return rows.ToHashSet(StringComparer.Ordinal);
+        return rows.Select(r => (r.Hash, r.Size)).ToHashSet();
     }
 
     internal static IReadOnlyList<ChunkRef> ValidateIntent(DeclareIntentRequest request)
@@ -222,7 +235,7 @@ public static class UploadEndpoints
         var sizes = new Dictionary<ContentHash, int>();
         foreach (var chunk in chunks)
         {
-            if (!chunk.Hash.HasValue || chunk.Size < 1)
+            if (chunk is null || !chunk.Hash.HasValue || chunk.Size < 1)
             {
                 throw ApiException.Invalid("Every chunk needs a hash and a positive size.");
             }
@@ -295,6 +308,7 @@ public static class UploadEndpoints
         DriveDbContext db,
         IChunkStore store,
         TimeProvider clock,
+        ILoggerFactory loggers,
         CancellationToken ct)
     {
         var caller = Caller.From(principal);
@@ -325,26 +339,36 @@ public static class UploadEndpoints
             }
         }
 
-        var (stored, already) = await StoreEntriesAsync(db, store, session.MountId, entries, now, ct).ConfigureAwait(false);
+        var (stored, already) = await StoreEntriesAsync(db, store, session.MountId, entries, now, ct, loggers.CreateLogger("Drive.Api.Chunks")).ConfigureAwait(false);
 
-        // Progress keeps the intent, and the lease it holds, alive.
+        // Progress keeps the intent, and the lease it holds, alive. The session and the lease it is bound to move in one
+        // transaction, only while the session is still open and live and never backwards, so a pack that straddles
+        // expiry cannot extend a lease whose session the sweep has already expired.
         var expires = now.AddHours(DriveLimits.IntentExpiryHours);
-        await db.UploadSessions
-            .Where(s => s.Id == session.Id && s.State == UploadState.Open)
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.ExpiresAt, expires), ct)
-            .ConfigureAwait(false);
-        await db.Leases
-            .Where(l => l.UploadSessionId == session.Id)
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.ExpiresAt, expires), ct)
-            .ConfigureAwait(false);
+        await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await db.Database.ExecuteSqlAsync($"""
+                UPDATE UploadSessions SET ExpiresAt = {expires}
+                WHERE Id = {session.Id} AND State = {(int)UploadState.Open} AND ExpiresAt > {now} AND ExpiresAt < {expires}
+                """, ct).ConfigureAwait(false);
+            await db.Database.ExecuteSqlAsync($"""
+                UPDATE l SET ExpiresAt = s.ExpiresAt
+                FROM Leases l JOIN UploadSessions s ON s.Id = l.UploadSessionId
+                WHERE s.Id = {session.Id} AND s.State = {(int)UploadState.Open} AND s.ExpiresAt > {now} AND l.ExpiresAt < s.ExpiresAt
+                """, ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }).ConfigureAwait(false);
 
         var missing = await MissingAsync(db, session.Id, session.MountId, ct).ConfigureAwait(false);
         return TypedResults.Ok(new ChunkUploadResponse(stored, already, missing));
     }
 
     /// <summary>
-    /// Writes each chunk the mount does not have yet, blob first and row second, and reports what was stored and
-    /// what was already there. Two uploads racing for one chunk both end with it present; only one counts it stored.
+    /// Writes each chunk the mount does not have yet and reports what was stored and what was already there. All the
+    /// blobs go first, a few at a time; only when every put has succeeded are the rows inserted, in one statement.
+    /// A failed pack therefore leaves blobs without rows, which a retry overwrites and the sweep tolerates, and never
+    /// a row without its blob. Two uploads racing for one chunk both end with it present; only one counts it stored.
     /// </summary>
     internal static async Task<(List<ContentHash> Stored, List<ContentHash> Already)> StoreEntriesAsync(
         DriveDbContext db,
@@ -352,7 +376,8 @@ public static class UploadEndpoints
         Guid mountId,
         IReadOnlyList<ChunkPackEntry> entries,
         DateTimeOffset now,
-        CancellationToken ct)
+        CancellationToken ct,
+        ILogger? log = null)
     {
         var hashes = entries.Select(e => e.Hash.Hex).ToList();
         var present = (await db.Chunks
@@ -361,27 +386,81 @@ public static class UploadEndpoints
             .ToListAsync(ct)
             .ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
 
-        var stored = new List<ContentHash>();
-        var already = new List<ContentHash>();
-        foreach (var entry in entries)
+        var already = entries.Where(e => present.Contains(e.Hash.Hex)).Select(e => e.Hash).ToList();
+        var missing = entries.Where(e => !present.Contains(e.Hash.Hex)).ToList();
+        if (missing.Count == 0)
         {
-            if (present.Contains(entry.Hash.Hex))
-            {
-                already.Add(entry.Hash);
-                continue;
-            }
+            return ([], already);
+        }
 
-            await store.PutAsync(mountId, entry.Hash, entry.Payload, ct).ConfigureAwait(false);
-            var inserted = await db.Database.ExecuteSqlAsync($"""
-                INSERT INTO Chunks (MountId, Sha256, Size, CreatedAt)
-                SELECT {mountId}, {entry.Hash.Hex}, {entry.Payload.Length}, {now}
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM Chunks WITH (UPDLOCK, HOLDLOCK) WHERE MountId = {mountId} AND Sha256 = {entry.Hash.Hex})
-                """, ct).ConfigureAwait(false);
-            (inserted == 1 ? stored : already).Add(entry.Hash);
+        var blobTime = Stopwatch.StartNew();
+        await Parallel.ForEachAsync(
+            missing,
+            new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = ct },
+            async (entry, token) => await store.PutAsync(mountId, entry.Hash, entry.Payload, token).ConfigureAwait(false)).ConfigureAwait(false);
+        var blobMs = blobTime.ElapsedMilliseconds;
+
+        var rowTime = Stopwatch.StartNew();
+        var inserted = await InsertChunkRowsAsync(db, mountId, missing, now, ct).ConfigureAwait(false);
+        log?.LogDebug(
+            "Stored {Count} chunk(s) for mount {MountId}: blobs {BlobMs} ms, rows {RowMs} ms",
+            missing.Count,
+            mountId,
+            blobMs,
+            rowTime.ElapsedMilliseconds);
+
+        var stored = new List<ContentHash>();
+        foreach (var entry in missing)
+        {
+            (inserted.Contains(entry.Hash.Hex) ? stored : already).Add(entry.Hash);
         }
 
         return (stored, already);
+    }
+
+    /// <summary>Inserts the rows that are not there yet and returns the hashes this call inserted, in key order so racing packs lock in one order.</summary>
+    private static async Task<HashSet<string>> InsertChunkRowsAsync(
+        DriveDbContext db, Guid mountId, IReadOnlyList<ChunkPackEntry> entries, DateTimeOffset now, CancellationToken ct)
+    {
+        var json = JsonSerializer.Serialize(entries.Select(e => new { h = e.Hash.Hex, z = e.Payload.Length }));
+        await db.Database.OpenConnectionAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var command = db.Database.GetDbConnection().CreateCommand();
+            command.CommandText = """
+                INSERT INTO Chunks (MountId, Sha256, Size, CreatedAt)
+                OUTPUT inserted.Sha256
+                SELECT @mount, j.h, j.z, @now
+                FROM OPENJSON(@json) WITH (h char(64) '$.h', z int '$.z') AS j
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM Chunks WITH (UPDLOCK, HOLDLOCK) WHERE MountId = @mount AND Sha256 = j.h)
+                ORDER BY j.h
+                """;
+            AddParameter(command, "@mount", mountId, System.Data.DbType.Guid);
+            AddParameter(command, "@now", now, System.Data.DbType.DateTimeOffset);
+            AddParameter(command, "@json", json, System.Data.DbType.String);
+            var inserted = new HashSet<string>(StringComparer.Ordinal);
+            await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                inserted.Add(reader.GetString(0));
+            }
+
+            return inserted;
+        }
+        finally
+        {
+            await db.Database.CloseConnectionAsync().ConfigureAwait(false);
+        }
+    }
+
+    private static void AddParameter(System.Data.Common.DbCommand command, string name, object value, System.Data.DbType type)
+    {
+        var parameter = command.CreateParameter();
+        parameter.ParameterName = name;
+        parameter.DbType = type;
+        parameter.Value = value;
+        command.Parameters.Add(parameter);
     }
 
     /// <summary>Reads a whole chunk pack from the request, enforcing the type and the 8 MiB cap, before anything is stored.</summary>

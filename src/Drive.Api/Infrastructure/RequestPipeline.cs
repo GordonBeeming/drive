@@ -66,6 +66,7 @@ public sealed class RequestScopeMiddleware(RequestDelegate next, ILogger<Request
         {
             ["UserId"] = context.User.FindFirst("sub")?.Value,
             ["DeviceId"] = context.User.FindFirst(Caller.DeviceClaim)?.Value,
+            ["RequestId"] = context.TraceIdentifier,
         };
 
         foreach (var name in RouteIds)

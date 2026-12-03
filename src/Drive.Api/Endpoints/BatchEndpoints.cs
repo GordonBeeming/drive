@@ -72,6 +72,26 @@ public static class BatchEndpoints
 
     // ---- nodes ----
 
+    private sealed record PreparedNode(CreateNodeRequest Item, string? Name, string? Key, string? Error);
+
+    private static PreparedNode PrepareNode(CreateNodeRequest item)
+    {
+        try
+        {
+            var name = NodeNames.Validate(item.Name);
+            if (!Enum.IsDefined(item.Kind))
+            {
+                throw ApiException.Invalid("The kind is not valid.");
+            }
+
+            return new PreparedNode(item, name, NodeNames.Key(name), null);
+        }
+        catch (ApiException ex)
+        {
+            return new PreparedNode(item, null, null, ErrorOf(ex));
+        }
+    }
+
     private static async Task<IResult> CreateNodesAsync(
         MountId mountId,
         BatchCreateNodesRequest request,
@@ -88,6 +108,9 @@ public static class BatchEndpoints
             throw ApiException.TooMany("Too many nodes in one batch.", DriveLimits.BatchNodesMax);
         }
 
+        // Name checks and folding need no database, so they run before the mount lock is taken.
+        var prepared = items.Select(i => PrepareNode(i)).ToList();
+
         var device = caller.Device;
         var results = await work.RunAsync(mountId.Value, caller, MountRole.Writer, async txn =>
         {
@@ -100,7 +123,7 @@ public static class BatchEndpoints
                 .ToDictionaryAsync(n => n.Id, n => n.Kind, ct)
                 .ConfigureAwait(false);
             var taken = await TakenNamesAsync(
-                db, txn.MountId, items.Where(i => !string.IsNullOrEmpty(i.Name)).Select(i => (i.ParentId.Value, NodeNames.Key(i.Name))), ct).ConfigureAwait(false);
+                db, txn.MountId, prepared.Where(p => p.Key is not null).Select(p => (p.Item.ParentId.Value, p.Key!)), ct).ConfigureAwait(false);
             var versionIds = known.Values.Where(k => k.CurrentVersionId != null).Select(k => k.CurrentVersionId!.Value).ToList();
             var versions = await db.FileVersions
                 .Where(v => versionIds.Contains(v.Id))
@@ -109,29 +132,23 @@ public static class BatchEndpoints
 
             var created = new Dictionary<Guid, Node>();
             var output = new List<BatchCreateNodeItem>(items.Count);
-            foreach (var item in items)
+            foreach (var plan in prepared)
             {
-                output.Add(Apply(item));
+                output.Add(Apply(plan));
             }
 
             return output;
 
-            BatchCreateNodeItem Apply(CreateNodeRequest item)
+            BatchCreateNodeItem Apply(PreparedNode plan)
             {
+                var item = plan.Item;
                 var id = item.Id.Value;
-                string name;
-                try
+                if (plan.Error is { } refused)
                 {
-                    name = NodeNames.Validate(item.Name);
-                    if (!Enum.IsDefined(item.Kind))
-                    {
-                        throw ApiException.Invalid("The kind is not valid.");
-                    }
+                    return new BatchCreateNodeItem(item.Id, null, refused);
                 }
-                catch (ApiException ex)
-                {
-                    return new BatchCreateNodeItem(item.Id, null, ErrorOf(ex));
-                }
+
+                var name = plan.Name!;
 
                 NodeKind? parentKind = created.TryGetValue(item.ParentId.Value, out var inBatch)
                     ? inBatch.Kind
@@ -169,7 +186,7 @@ public static class BatchEndpoints
                         null);
                 }
 
-                if (!taken.Add((item.ParentId.Value, NodeNames.Key(name))))
+                if (!taken.Add((item.ParentId.Value, plan.Key!)))
                 {
                     return new BatchCreateNodeItem(item.Id, null, ErrorCodes.NameConflict);
                 }
@@ -180,7 +197,7 @@ public static class BatchEndpoints
                     MountId = txn.MountId,
                     ParentId = item.ParentId.Value,
                     Name = name,
-                    NameKey = NodeNames.Key(name),
+                    NameKey = plan.Key!,
                     Kind = item.Kind,
                     CreatedAt = txn.Now,
                     UpdatedAt = txn.Now,
@@ -198,6 +215,58 @@ public static class BatchEndpoints
     // ---- uploads ----
 
     private sealed record Accepted(BatchIntentItem Item, UploadSession Session, IReadOnlyList<ChunkRef> Chunks);
+
+    /// <summary>What can be decided about an item without touching the database, worked out before the mount lock is taken.</summary>
+    private sealed record PreparedIntent(
+        BatchIntentItem Item,
+        IReadOnlyList<ChunkRef>? Chunks,
+        string? Error,
+        string? CreateName,
+        string? CreateKey,
+        string? CreateError);
+
+    private static PreparedIntent Prepare(BatchIntentItem item)
+    {
+        IReadOnlyList<ChunkRef>? chunks = null;
+        string? error = null;
+        try
+        {
+            chunks = UploadEndpoints.ValidateIntent(
+                new DeclareIntentRequest(item.UploadSessionId, item.BaseVersion, item.Hash, item.Size, item.Chunks));
+        }
+        catch (ApiException ex)
+        {
+            error = ErrorOf(ex);
+        }
+
+        if (item.Create is not { } create)
+        {
+            return new PreparedIntent(item, chunks, error, null, null, null);
+        }
+
+        try
+        {
+            var name = NodeNames.Validate(create.Name);
+            return new PreparedIntent(item, chunks, error, name, NodeNames.Key(name), null);
+        }
+        catch (ApiException ex)
+        {
+            return new PreparedIntent(item, chunks, error, null, null, ErrorOf(ex));
+        }
+    }
+
+    private sealed class ChunkProblemRow
+    {
+        public Guid SessionId { get; set; }
+
+        public string Sha256 { get; set; } = string.Empty;
+
+        public int First { get; set; }
+
+        public bool Missing { get; set; }
+
+        public bool Mismatch { get; set; }
+    }
 
     private static async Task<IResult> DeclareIntentsAsync(
         MountId mountId,
@@ -219,12 +288,15 @@ public static class BatchEndpoints
         long refs = 0;
         foreach (var item in items)
         {
-            refs += item.Chunks?.Count ?? 0;
+            refs += item?.Chunks?.Count ?? 0;
             if (refs > DriveLimits.BatchChunkRefsMax)
             {
                 throw ApiException.TooMany("Too many chunks in one batch.", DriveLimits.BatchChunkRefsMax);
             }
         }
+
+        // Validation and name folding are pure work; they are done before the mount lock is taken, not under it.
+        var prepared = items.Select(i => Prepare(i)).ToList();
 
         var device = caller.Device;
         var response = await work.RunAsync(mountId.Value, caller, MountRole.Writer, async txn =>
@@ -237,21 +309,28 @@ public static class BatchEndpoints
             var set = await leases.LoadAsync(txn, nodeIds, ct).ConfigureAwait(false);
             var existing = (await db.UploadSessions.Where(s => sessionIds.Contains(s.Id)).ToListAsync(ct).ConfigureAwait(false))
                 .ToDictionary(s => s.Id);
-            var manifests = existing.Count == 0
+
+            // Only a session that could be a replay of an item (this mount, this device, this file) has its stored manifest read.
+            var candidates = existing.Values
+                .Where(s => s.MountId == txn.MountId && s.DeviceId == device && nodeIds.Contains(s.NodeId))
+                .Select(s => s.Id)
+                .ToList();
+            var manifests = candidates.Count == 0
                 ? new Dictionary<Guid, List<(string Hash, int Size)>>()
                 : (await db.UploadSessionChunks
-                    .Where(c => existing.Keys.Contains(c.SessionId))
+                    .Where(c => candidates.Contains(c.SessionId))
                     .OrderBy(c => c.SessionId).ThenBy(c => c.Ordinal)
                     .Select(c => new { c.SessionId, c.Sha256, c.Size })
                     .ToListAsync(ct)
                     .ConfigureAwait(false))
                     .GroupBy(c => c.SessionId)
                     .ToDictionary(g => g.Key, g => g.Select(c => (c.Sha256, c.Size)).ToList());
-            var misSized = await UploadEndpoints.MisSizedChunksAsync(db, txn.MountId, items.SelectMany(i => i.Chunks ?? []), ct).ConfigureAwait(false);
+            var misSized = await UploadEndpoints.MisSizedChunksAsync(
+                db, txn.MountId, prepared.Where(p => p.Error is null).SelectMany(p => p.Chunks!), ct).ConfigureAwait(false);
             var newSessionIds = new HashSet<Guid>();
 
-            var creates = items.Where(i => i.Create is not null && !set.Nodes.ContainsKey(i.NodeId.Value)).ToList();
-            var parentIds = creates.Select(i => i.Create!.ParentId.Value).Distinct().ToList();
+            var creates = prepared.Where(p => p.Item.Create is not null && p.CreateKey is not null && !set.Nodes.ContainsKey(p.Item.NodeId.Value)).ToList();
+            var parentIds = creates.Select(p => p.Item.Create!.ParentId.Value).Distinct().ToList();
             Dictionary<Guid, NodeKind> parents = parentIds.Count == 0
                 ? []
                 : await db.Nodes
@@ -260,8 +339,7 @@ public static class BatchEndpoints
                     .ToDictionaryAsync(n => n.Id, n => n.Kind, ct)
                     .ConfigureAwait(false);
             var taken = await TakenNamesAsync(
-                db, txn.MountId, creates.Where(i => !string.IsNullOrEmpty(i.Create!.Name)).Select(i => (i.Create!.ParentId.Value, NodeNames.Key(i.Create.Name))), ct)
-                .ConfigureAwait(false);
+                db, txn.MountId, creates.Select(p => (p.Item.Create!.ParentId.Value, p.CreateKey!)), ct).ConfigureAwait(false);
 
             var created = new Dictionary<Guid, Node>();
             var usedNodes = new HashSet<Guid>();
@@ -269,27 +347,23 @@ public static class BatchEndpoints
             var replayedOpen = new List<Guid>();
             var results = new List<BatchIntentResult>(items.Count);
 
-            foreach (var item in items)
+            foreach (var plan in prepared)
             {
-                results.Add(await ApplyAsync(item).ConfigureAwait(false));
+                results.Add(await ApplyAsync(plan).ConfigureAwait(false));
             }
 
-            async Task<BatchIntentResult> ApplyAsync(BatchIntentItem item)
+            async Task<BatchIntentResult> ApplyAsync(PreparedIntent plan)
             {
+                var item = plan.Item;
                 BatchIntentResult Fail(string code) => new(item.UploadSessionId, item.NodeId, null, null, code);
 
-                IReadOnlyList<ChunkRef> chunks;
-                try
+                if (plan.Error is { } invalid)
                 {
-                    chunks = UploadEndpoints.ValidateIntent(
-                        new DeclareIntentRequest(item.UploadSessionId, item.BaseVersion, item.Hash, item.Size, item.Chunks));
-                }
-                catch (ApiException ex)
-                {
-                    return Fail(ErrorOf(ex));
+                    return Fail(invalid);
                 }
 
-                if (chunks.Any(c => misSized.Contains(c.Hash.Hex)))
+                var chunks = plan.Chunks!;
+                if (chunks.Any(c => misSized.Contains((c.Hash.Hex, c.Size))))
                 {
                     return Fail(ErrorCodes.InvalidRequest);
                 }
@@ -298,9 +372,10 @@ public static class BatchEndpoints
 
                 if (existing.TryGetValue(item.UploadSessionId.Value, out var session))
                 {
+                    // An upload with no chunks has no manifest rows; a missing manifest is an empty one.
+                    var stored = manifests.TryGetValue(session.Id, out var rows) ? rows : [];
                     var same = session.NodeId == nodeId && session.MountId == txn.MountId && session.DeviceId == device
                         && session.Sha256 == item.Hash.Hex && session.Size == item.Size && session.BaseVersion == item.BaseVersion
-                        && manifests.TryGetValue(session.Id, out var stored)
                         && UploadEndpoints.ManifestEquals(stored, chunks);
                     if (!same)
                     {
@@ -310,9 +385,19 @@ public static class BatchEndpoints
                     if (session.State == UploadState.Open && session.ExpiresAt > txn.Now)
                     {
                         replayedOpen.Add(session.Id);
-                        var held = set.Leases.TryGetValue(nodeId, out var l) && set.Nodes.TryGetValue(nodeId, out var n)
-                            ? LeaseService.ToInfo(set, n, l, null)
+
+                        // The answer is the one the declaration first gave: who held the lease, and which generation of it this is.
+                        var version = set.Nodes.TryGetValue(nodeId, out var n) && n.CurrentVersionId is { } vid && set.Versions.TryGetValue(vid, out var v)
+                            ? v.ToInfo()
                             : null;
+                        var held = new LeaseInfo(
+                            NodeId.From(nodeId),
+                            DeviceId.From(session.DeviceId),
+                            LeaseState.Declared,
+                            session.ExpiresAt,
+                            version,
+                            session.PreviousHolderId is { } previous ? DeviceId.From(previous) : null,
+                            session.LeaseGeneration);
                         return new BatchIntentResult(item.UploadSessionId, item.NodeId, session.ExpiresAt, held, null);
                     }
 
@@ -344,14 +429,9 @@ public static class BatchEndpoints
                         return Fail(ErrorCodes.VersionConflict);
                     }
 
-                    string name;
-                    try
+                    if (plan.CreateError is { } nameError)
                     {
-                        name = NodeNames.Validate(create.Name);
-                    }
-                    catch (ApiException ex)
-                    {
-                        return Fail(ErrorOf(ex));
+                        return Fail(nameError);
                     }
 
                     NodeKind? parentKind = created.TryGetValue(create.ParentId.Value, out var inBatch)
@@ -367,7 +447,7 @@ public static class BatchEndpoints
                         return Fail(ErrorCodes.InvalidRequest);
                     }
 
-                    if (!taken.Add((create.ParentId.Value, NodeNames.Key(name))))
+                    if (!taken.Add((create.ParentId.Value, plan.CreateKey!)))
                     {
                         return Fail(ErrorCodes.NameConflict);
                     }
@@ -377,16 +457,16 @@ public static class BatchEndpoints
                         Id = nodeId,
                         MountId = txn.MountId,
                         ParentId = create.ParentId.Value,
-                        Name = name,
-                        NameKey = NodeNames.Key(name),
+                        Name = plan.CreateName!,
+                        NameKey = plan.CreateKey!,
                         Kind = NodeKind.File,
                         CreatedAt = txn.Now,
                         UpdatedAt = txn.Now,
                     };
                     db.Nodes.Add(node);
                     created[nodeId] = node;
-                    set.Nodes[nodeId] = new NodeLite(nodeId, NodeKind.File, null, 0);
-                    txn.Append(new ChangeSpec(ChangeKind.NodeCreated, device, nodeId, create.ParentId.Value, name, NodeKind.File));
+                    set.Nodes[nodeId] = new NodeLite(nodeId, NodeKind.File, null, 0, 0);
+                    txn.Append(new ChangeSpec(ChangeKind.NodeCreated, device, nodeId, create.ParentId.Value, plan.CreateName!, NodeKind.File));
                 }
 
                 // Nothing may change before an item is known to be acceptable: a refused item must not move the
@@ -402,6 +482,7 @@ public static class BatchEndpoints
                     return Fail(leaseError);
                 }
 
+                var granted = outcome.Lease!;
                 var expires = txn.Now.AddHours(DriveLimits.IntentExpiryHours);
                 var fresh = new UploadSession
                 {
@@ -415,6 +496,9 @@ public static class BatchEndpoints
                     State = UploadState.Open,
                     CreatedAt = txn.Now,
                     ExpiresAt = expires,
+                    ChunkCount = chunks.Count,
+                    PreviousHolderId = granted.PreviousHolder?.Value,
+                    LeaseGeneration = granted.Generation,
                 };
                 db.UploadSessions.Add(fresh);
                 var lease = set.Leases[nodeId];
@@ -425,7 +509,7 @@ public static class BatchEndpoints
                 newSessionIds.Add(item.UploadSessionId.Value);
                 accepted.Add(new Accepted(item, fresh, chunks));
                 return new BatchIntentResult(
-                    item.UploadSessionId, item.NodeId, expires, LeaseService.ToInfo(set, set.Nodes[nodeId], lease, null), null);
+                    item.UploadSessionId, item.NodeId, expires, granted with { State = LeaseState.Declared, ExpiresAt = expires }, null);
             }
 
             if (accepted.Count > 0)
@@ -440,6 +524,7 @@ public static class BatchEndpoints
             }
 
             await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            await leases.FlushAsync(txn, set, ct).ConfigureAwait(false);
 
             var rows = accepted.SelectMany(a => a.Chunks.Select((c, i) => new { s = a.Session.Id, o = i, h = c.Hash.Hex, z = c.Size })).ToList();
             if (rows.Count > 0)
@@ -481,6 +566,7 @@ public static class BatchEndpoints
         DriveDbContext db,
         IChunkStore store,
         TimeProvider clock,
+        ILoggerFactory loggers,
         CancellationToken ct)
     {
         var caller = Caller.From(principal);
@@ -513,29 +599,27 @@ public static class BatchEndpoints
             }
         }
 
-        var (stored, already) = await UploadEndpoints.StoreEntriesAsync(db, store, mountId.Value, entries, now, ct).ConfigureAwait(false);
+        var (stored, already) = await UploadEndpoints.StoreEntriesAsync(db, store, mountId.Value, entries, now, ct, loggers.CreateLogger("Drive.Api.Chunks")).ConfigureAwait(false);
 
-        // Progress keeps the uploads that list these chunks, and the leases they hold, alive. Both move in one
-        // transaction, so the sweep cannot expire a session between its row and its lease being extended.
+        // A pack is progress for the device, so every upload it has open in this mount is extended, not only the ones
+        // that list these chunks: the sessions are found by the (mount, device, state) index and no manifest rows are
+        // read. Session and leases move in one transaction, only while the session is still open and live, and never
+        // backwards, so two packs finishing out of order cannot shorten what the later one set.
         var expires = now.AddHours(DriveLimits.IntentExpiryHours);
-        var hashesJson = JsonSerializer.Serialize(hashes);
         await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
             await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
             await db.Database.ExecuteSqlAsync($"""
-                UPDATE s SET ExpiresAt = {expires}
-                FROM UploadSessions s
-                WHERE s.MountId = {mountId.Value} AND s.DeviceId = {device} AND s.State = {(int)UploadState.Open} AND s.ExpiresAt > {now}
-                  AND EXISTS (SELECT 1 FROM UploadSessionChunks u WHERE u.SessionId = s.Id
-                              AND u.Sha256 IN (SELECT [value] FROM OPENJSON({hashesJson})))
+                UPDATE UploadSessions SET ExpiresAt = {expires}
+                WHERE MountId = {mountId.Value} AND DeviceId = {device} AND State = {(int)UploadState.Open}
+                  AND ExpiresAt > {now} AND ExpiresAt < {expires}
                 """, ct).ConfigureAwait(false);
             await db.Database.ExecuteSqlAsync($"""
-                UPDATE l SET ExpiresAt = {expires}
-                FROM Leases l
-                JOIN UploadSessions s ON s.Id = l.UploadSessionId
-                WHERE s.MountId = {mountId.Value} AND s.DeviceId = {device} AND s.State = {(int)UploadState.Open} AND s.ExpiresAt = {expires}
-                  AND EXISTS (SELECT 1 FROM UploadSessionChunks u WHERE u.SessionId = s.Id
-                              AND u.Sha256 IN (SELECT [value] FROM OPENJSON({hashesJson})))
+                UPDATE l SET ExpiresAt = s.ExpiresAt
+                FROM UploadSessions s
+                JOIN Leases l ON l.NodeId = s.NodeId AND l.UploadSessionId = s.Id
+                WHERE s.MountId = {mountId.Value} AND s.DeviceId = {device} AND s.State = {(int)UploadState.Open}
+                  AND s.ExpiresAt > {now} AND l.ExpiresAt < s.ExpiresAt
                 """, ct).ConfigureAwait(false);
             await tx.CommitAsync(ct).ConfigureAwait(false);
         }).ConfigureAwait(false);
@@ -583,33 +667,50 @@ public static class BatchEndpoints
             var committedVersions = (await db.FileVersions.Where(v => committedIds.Contains(v.Id)).ToListAsync(ct).ConfigureAwait(false))
                 .ToDictionary(v => v.Id);
 
-            var openIds = sessions.Values.Where(s => s.State == UploadState.Open).Select(s => s.Id).ToList();
-            var missingBySession = new Dictionary<Guid, List<ContentHash>>();
-            if (openIds.Count > 0)
+            // A commit reads each stored manifest once. The stored reference count bounds how much one call may touch,
+            // in request order; what does not fit is told to come again in a later batch.
+            long budget = DriveLimits.BatchChunkRefsMax;
+            var deferred = new HashSet<Guid>();
+            var openIds = new List<Guid>();
+            foreach (var id in sessionIds)
             {
-                var openJson = JsonSerializer.Serialize(openIds);
-                var rows = await db.Database.SqlQuery<MissingRow>($"""
-                    SELECT usc.SessionId AS SessionId, usc.Sha256 AS Sha256, MIN(usc.Ordinal) AS First
-                    FROM UploadSessionChunks usc
-                    WHERE usc.SessionId IN (SELECT CONVERT(uniqueidentifier, [value]) FROM OPENJSON({openJson}))
-                      AND NOT EXISTS (SELECT 1 FROM Chunks c WHERE c.MountId = {txn.MountId} AND c.Sha256 = usc.Sha256)
-                    GROUP BY usc.SessionId, usc.Sha256
-                    """).ToListAsync(ct).ConfigureAwait(false);
-                foreach (var g in rows.GroupBy(r => r.SessionId))
+                if (sessions.TryGetValue(id, out var open) && open.State == UploadState.Open)
                 {
-                    missingBySession[g.Key] = g.OrderBy(r => r.First).Select(r => ContentHash.FromHex(r.Sha256)).ToList();
+                    if (open.ChunkCount > budget)
+                    {
+                        deferred.Add(id);
+                        continue;
+                    }
+
+                    budget -= open.ChunkCount;
+                    openIds.Add(id);
                 }
             }
 
-            var misSizedSessions = openIds.Count == 0
-                ? []
-                : (await db.UploadSessionChunks
-                    .Where(u => openIds.Contains(u.SessionId)
-                        && db.Chunks.Any(c => c.MountId == txn.MountId && c.Sha256 == u.Sha256 && c.Size != u.Size))
-                    .Select(u => u.SessionId)
-                    .Distinct()
-                    .ToListAsync(ct)
-                    .ConfigureAwait(false)).ToHashSet();
+            // Presence and size are decided by one pass over the staged manifest rows joined to the mount's chunks.
+            var problems = new Dictionary<Guid, (List<ContentHash> Missing, bool Mismatch)>();
+            if (openIds.Count > 0)
+            {
+                var openJson = JsonSerializer.Serialize(openIds);
+                var rows = await db.Database.SqlQuery<ChunkProblemRow>($"""
+                    SELECT usc.SessionId AS SessionId, usc.Sha256 AS Sha256, MIN(usc.Ordinal) AS First,
+                           CAST(MAX(CASE WHEN c.Id IS NULL THEN 1 ELSE 0 END) AS bit) AS Missing,
+                           CAST(MAX(CASE WHEN c.Id IS NOT NULL AND c.Size <> usc.Size THEN 1 ELSE 0 END) AS bit) AS Mismatch
+                    FROM UploadSessionChunks usc
+                    LEFT JOIN Chunks c ON c.MountId = {txn.MountId} AND c.Sha256 = usc.Sha256
+                    WHERE usc.SessionId IN (SELECT CONVERT(uniqueidentifier, [value]) FROM OPENJSON({openJson}))
+                    GROUP BY usc.SessionId, usc.Sha256
+                    HAVING MAX(CASE WHEN c.Id IS NULL THEN 1 ELSE 0 END) = 1
+                        OR MAX(CASE WHEN c.Id IS NOT NULL AND c.Size <> usc.Size THEN 1 ELSE 0 END) = 1
+                    """).ToListAsync(ct).ConfigureAwait(false);
+                foreach (var g in rows.GroupBy(r => r.SessionId))
+                {
+                    problems[g.Key] = (
+                        g.Where(r => r.Missing).OrderBy(r => r.First).Select(r => ContentHash.FromHex(r.Sha256)).ToList(),
+                        g.Any(r => r.Mismatch));
+                }
+            }
+
             var committed = new List<(UploadSession Session, Node Node, FileVersion Version, Lease Lease)>();
             var outcome = new Dictionary<Guid, BatchCommitItem>();
             foreach (var id in sessionIds)
@@ -638,6 +739,12 @@ public static class BatchEndpoints
                     continue;
                 }
 
+                if (deferred.Contains(id))
+                {
+                    outcome[id] = Fail(ErrorCodes.LimitExceeded);
+                    continue;
+                }
+
                 if (!nodes.TryGetValue(session.NodeId, out var node))
                 {
                     outcome[id] = Fail(ErrorCodes.NotFound);
@@ -656,15 +763,9 @@ public static class BatchEndpoints
                     continue;
                 }
 
-                if (missingBySession.TryGetValue(id, out var missing) && missing.Count > 0)
+                if (problems.TryGetValue(id, out var found))
                 {
-                    outcome[id] = Fail(ErrorCodes.ChunksMissing, missing);
-                    continue;
-                }
-
-                if (misSizedSessions.Contains(id))
-                {
-                    outcome[id] = Fail(ErrorCodes.InvalidRequest);
+                    outcome[id] = found.Missing.Count > 0 ? Fail(ErrorCodes.ChunksMissing, found.Missing) : Fail(ErrorCodes.InvalidRequest);
                     continue;
                 }
 
@@ -726,14 +827,5 @@ public static class BatchEndpoints
         }, ct).ConfigureAwait(false);
 
         return TypedResults.Ok(new BatchCommitResponse(items));
-    }
-
-    private sealed class MissingRow
-    {
-        public Guid SessionId { get; set; }
-
-        public string Sha256 { get; set; } = string.Empty;
-
-        public int First { get; set; }
     }
 }

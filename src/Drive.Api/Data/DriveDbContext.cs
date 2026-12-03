@@ -19,6 +19,9 @@ public sealed class DriveDbContext(DbContextOptions<DriveDbContext> options)
     /// <summary>Column collation for names and hashes: ordinal, so file names compare exactly as bytes do.</summary>
     public const string OrdinalCollation = "Latin1_General_100_BIN2";
 
+    /// <summary>SQL commands this context has run; read by the logging around a mount write.</summary>
+    public int CommandCount { get; set; }
+
     public DbSet<Device> Devices => Set<Device>();
 
     public DbSet<DeviceCursor> DeviceCursors => Set<DeviceCursor>();
@@ -166,6 +169,7 @@ public sealed class DriveDbContext(DbContextOptions<DriveDbContext> options)
             e.Property(s => s.State).HasConversion<int>();
             e.HasIndex(s => s.ExpiresAt);
             e.HasIndex(s => new { s.NodeId, s.State });
+            e.HasIndex(s => new { s.MountId, s.DeviceId, s.State });
             e.HasOne<Node>().WithMany().HasForeignKey(s => s.NodeId).OnDelete(DeleteBehavior.Restrict);
         });
 

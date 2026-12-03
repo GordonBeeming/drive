@@ -164,8 +164,14 @@ public sealed class SweepCommand(
                     .ConfigureAwait(false);
                 if (lapsed.Count > 0)
                 {
+                    var lapsedNodes = lapsed.Select(l => l.NodeId).ToList();
+                    var generations = await db.Nodes
+                        .Where(n => lapsedNodes.Contains(n.Id))
+                        .ToDictionaryAsync(n => n.Id, n => n.LeaseGeneration, ct)
+                        .ConfigureAwait(false);
                     var specs = lapsed
-                        .Select(l => new ChangeSpec(ChangeKind.LeaseRevoked, Guid.Empty, l.NodeId, TargetDeviceId: l.DeviceId))
+                        .Select(l => new ChangeSpec(
+                            ChangeKind.LeaseRevoked, Guid.Empty, l.NodeId, TargetDeviceId: l.DeviceId, LeaseGeneration: generations.GetValueOrDefault(l.NodeId)))
                         .ToList();
                     await ChangeWriter.AppendAsync(db, mountId, head, now, specs, ct).ConfigureAwait(false);
                     db.Leases.RemoveRange(lapsed);

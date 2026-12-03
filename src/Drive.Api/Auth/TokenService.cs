@@ -24,10 +24,12 @@ public sealed class TokenService(
     private static readonly JsonWebTokenHandler Handler = new();
 
     /// <summary>Issues an access token and a new refresh token. A null family starts a new login.</summary>
-    public async Task<TokenResponse> IssueAsync(AppUser user, Guid? deviceId, Guid? familyId, CancellationToken ct)
+    public async Task<TokenResponse> IssueAsync(AppUser user, Guid? deviceId, Guid? familyId, CancellationToken ct) =>
+        (await IssueCoreAsync(user, deviceId, familyId, ct).ConfigureAwait(false)).Response;
+
+    private (string Jwt, DateTimeOffset Expires) CreateAccess(AppUser user, Guid? deviceId, DateTimeOffset now)
     {
         var auth = options.Value.Auth;
-        var now = clock.GetUtcNow();
         var expires = now.AddMinutes(auth.AccessTokenMinutes);
 
         var claims = new List<Claim>
@@ -56,10 +58,22 @@ public sealed class TokenService(
             SigningCredentials = new SigningCredentials(keys.Current, SecurityAlgorithms.HmacSha256),
         });
 
-        var refresh = NewRefreshToken();
+        return (accessToken, expires);
+    }
+
+    private async Task<(TokenResponse Response, Guid RefreshId)> IssueCoreAsync(AppUser user, Guid? deviceId, Guid? familyId, CancellationToken ct)
+    {
+        var auth = options.Value.Auth;
+        var now = clock.GetUtcNow();
+        var (accessToken, expires) = CreateAccess(user, deviceId, now);
+
+        // The refresh token is derived from its id with a server secret, so a successor that was issued but never
+        // received can be handed out again without the token ever being stored: only its hash is.
+        var refreshId = Guid.CreateVersion7();
+        var refresh = Derive(refreshId);
         db.RefreshTokens.Add(new RefreshToken
         {
-            Id = Guid.CreateVersion7(),
+            Id = refreshId,
             UserId = user.Id,
             DeviceId = deviceId,
             FamilyId = familyId ?? Guid.CreateVersion7(),
@@ -69,13 +83,15 @@ public sealed class TokenService(
         });
         await db.SaveChangesAsync(ct).ConfigureAwait(false);
 
-        return new TokenResponse(
-            accessToken,
-            refresh,
-            expires,
-            (int)(expires - now).TotalSeconds,
-            UserId.From(user.Id),
-            deviceId is { } d ? DeviceId.From(d) : null);
+        return (
+            new TokenResponse(
+                accessToken,
+                refresh,
+                expires,
+                (int)(expires - now).TotalSeconds,
+                UserId.From(user.Id),
+                deviceId is { } d ? DeviceId.From(d) : null),
+            refreshId);
     }
 
     /// <summary>
@@ -113,7 +129,8 @@ public sealed class TokenService(
 
             // A rotated token shown again straight away is most likely a lost response (the device slept or lost
             // its connection after the server rotated), or a second process of the same device racing the first.
-            // Within the grace it gets a fresh token and keeps its sign-in; later reuse means the token leaked.
+            // Within the grace it gets the successor it was given the first time, so the family stays one chain;
+            // later reuse means the token leaked and the family is revoked.
             var grace = TimeSpan.FromSeconds(options.Value.Auth.RefreshReuseGraceSeconds);
             if (token.UsedAt is { } usedAt && now - usedAt > grace)
             {
@@ -130,19 +147,37 @@ public sealed class TokenService(
                 return null;
             }
 
-            if (token.UsedAt is null)
+            if (token.UsedAt is not null)
+            {
+                var same = await SameSuccessorAsync(token, user, now, ct).ConfigureAwait(false);
+                if (same is not null)
+                {
+                    await tx.CommitAsync(ct).ConfigureAwait(false);
+                    return same;
+                }
+            }
+            else
             {
                 await db.RefreshTokens
                     .Where(t => t.Id == token.Id)
                     .ExecuteUpdateAsync(s => s.SetProperty(t => t.UsedAt, now), ct)
                     .ConfigureAwait(false);
             }
+
             if (token.DeviceId is { } deviceId)
             {
                 await TouchDeviceAsync(deviceId, now, ct).ConfigureAwait(false);
             }
 
-            var response = await IssueAsync(user, token.DeviceId, token.FamilyId, ct).ConfigureAwait(false);
+            var (response, successorId) = await IssueCoreAsync(user, token.DeviceId, token.FamilyId, ct).ConfigureAwait(false);
+            if (token.SuccessorId is null)
+            {
+                await db.RefreshTokens
+                    .Where(t => t.Id == token.Id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(t => t.SuccessorId, (Guid?)successorId), ct)
+                    .ConfigureAwait(false);
+            }
+
             await tx.CommitAsync(ct).ConfigureAwait(false);
             return response;
         }).ConfigureAwait(false);
@@ -175,6 +210,43 @@ public sealed class TokenService(
 
     private static string FamilyLock(Guid familyId) => $"refresh-family:{familyId:N}";
 
+    /// <summary>
+    /// The newest live token of the chain a rotated token led to, as a response with a fresh access token, or null if
+    /// that cannot be reproduced (the chain is gone or revoked, or the signing key changed since it was issued).
+    /// </summary>
+    private async Task<TokenResponse?> SameSuccessorAsync(RefreshToken rotated, AppUser user, DateTimeOffset now, CancellationToken ct)
+    {
+        var current = rotated;
+        for (var hop = 0; hop < 5 && current.SuccessorId is { } next; hop++)
+        {
+            current = await db.RefreshTokens.AsNoTracking().SingleOrDefaultAsync(t => t.Id == next, ct).ConfigureAwait(false) ?? current;
+            if (current.Id != next)
+            {
+                return null;
+            }
+        }
+
+        if (ReferenceEquals(current, rotated) || current.RevokedAt is not null || current.ExpiresAt <= now)
+        {
+            return null;
+        }
+
+        var derived = Derive(current.Id);
+        if (!string.Equals(Hash(derived), current.TokenHash, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var (jwt, expires) = CreateAccess(user, current.DeviceId, now);
+        return new TokenResponse(
+            jwt,
+            derived,
+            expires,
+            (int)(expires - now).TotalSeconds,
+            UserId.From(user.Id),
+            current.DeviceId is { } d ? DeviceId.From(d) : null);
+    }
+
     public Task TouchDeviceAsync(Guid deviceId, DateTimeOffset now, CancellationToken ct) =>
         db.Devices.Where(d => d.Id == deviceId).ExecuteUpdateAsync(s => s.SetProperty(d => d.LastSeenAt, now), ct);
 
@@ -183,7 +255,16 @@ public sealed class TokenService(
             .Where(t => t.FamilyId == familyId && t.RevokedAt == null)
             .ExecuteUpdateAsync(s => s.SetProperty(t => t.RevokedAt, now), ct);
 
-    private static string NewRefreshToken() => Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
+    /// <summary>
+    /// The refresh token for a row: its id and a keyed hash of it. Unguessable without the signing key, and the same
+    /// every time it is derived, so a replay inside the grace can return the successor it first returned.
+    /// </summary>
+    private string Derive(Guid id)
+    {
+        var bytes = id.ToByteArray();
+        var mac = HMACSHA256.HashData(keys.Current.Key, bytes);
+        return Base64Url.EncodeToString(bytes) + "." + Base64Url.EncodeToString(mac);
+    }
 
     private static string Hash(string token) =>
         Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(token)));
