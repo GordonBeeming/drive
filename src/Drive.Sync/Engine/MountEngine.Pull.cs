@@ -283,6 +283,14 @@ internal sealed partial class MountEngine
             if (node.State == NodeState.Hot)
             {
                 var onDisk = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+                if (!onDisk.Exists && !onDisk.Unavailable)
+                {
+                    // Deleted or moved since the engine last looked: an open must not be told it has content. The look
+                    // at the path decides which it was.
+                    QueuePath(path, TimeSpan.Zero);
+                    throw new SyncRequestException(ControlErrors.PathNotFound, $"'{path}' is no longer there.");
+                }
+
                 if (onDisk.Exists && !onDisk.IsMaterialized)
                 {
                     // The platform dropped the content by itself (the user, or low disk space); what the engine

@@ -219,4 +219,23 @@ public sealed class OpenAndEvictTests
 
         Assert.Equal(device.Id, server.LeaseHolder(mount.Id, "q.txt"));
     }
+
+    [Fact]
+    public async Task Opening_a_hot_file_that_was_deleted_meanwhile_is_not_answered_as_local()
+    {
+        var server = new FakeDriveServer();
+        var mount = server.CreateMount("open");
+        await server.SeedFileAsync(mount.Id, "gone.txt", TestDevice.Random(1000, seed: 8));
+        await using var device = await TestDevice.StartAsync(server, "b", tweak: o => o.QuietPeriod = TimeSpan.FromSeconds(5));
+        await device.AttachAsync(mount);
+        await device.Daemon.PullAsync(null, device.PathOf("gone.txt"), true, CancellationToken.None);
+        Assert.Equal("hot", device.StateOf("gone.txt"));
+
+        File.Delete(device.PathOf("gone.txt"));
+        var refused = await Assert.ThrowsAsync<Drive.Sync.Engine.SyncRequestException>(
+            () => device.Daemon.PullAsync(null, device.PathOf("gone.txt"), true, CancellationToken.None));
+
+        Assert.Equal(Drive.Sync.Control.ControlErrors.PathNotFound, refused.Code);
+        await TestDevice.EventuallyAsync(() => server.Find(mount.Id, "gone.txt") is null, "the deletion to reach the server");
+    }
 }
