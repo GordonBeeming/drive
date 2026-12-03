@@ -33,6 +33,8 @@ codesign --verify --deep --strict --verbose=2 "$app"
 xcrun stapler validate "$app"
 spctl --assess --type execute --verbose=2 "$app"
 
+"$(dirname "${BASH_SOURCE[0]}")/macos-check-entitlements.sh" "$app"
+
 cli="$app/Contents/Helpers/drive"
 archs="$(lipo -archs "$cli")"
 for want in arm64 x86_64; do

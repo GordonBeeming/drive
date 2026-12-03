@@ -64,11 +64,12 @@ final class DriveEnumerator: NSObject, NSFileProviderEnumerator {
                 request.since = String(data: anchor.rawValue, encoding: .utf8)
                 let reply = try DaemonClient.fromAppGroup(domain: domain).send(request)
                 let updated = (reply.items ?? []).filter { workingSet || DriveItem.identifier(forWire: $0.parent) == container }
-                if !updated.isEmpty { observer.didUpdate(updated.map(DriveItem.init)) }
+                // Deletes first: an id that was removed and made again in the same page must end up present.
                 let deleted = reply.deleted ?? []
                 if !deleted.isEmpty {
                     observer.didDeleteItems(withIdentifiers: deleted.map { NSFileProviderItemIdentifier($0) })
                 }
+                if !updated.isEmpty { observer.didUpdate(updated.map(DriveItem.init)) }
                 guard let next = reply.anchor else {
                     observer.finishEnumeratingWithError(NSFileProviderError(.cannotSynchronize))
                     return

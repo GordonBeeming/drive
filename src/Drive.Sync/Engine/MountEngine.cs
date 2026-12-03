@@ -33,6 +33,9 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private readonly object _busyLock = new();
     private readonly HashSet<NodeId> _busy = [];
     private readonly ConcurrentDictionary<NodeId, byte> _revokedWhileBusy = new();
+
+    /// <summary>The version number each running hydration is fetching, so the feed's notice of that very version is not taken for a newer one.</summary>
+    private readonly ConcurrentDictionary<NodeId, long> _hydratingVersion = new();
     private readonly ConcurrentDictionary<NodeId, SemaphoreSlim> _hydrationGates = new();
     private readonly ConcurrentDictionary<ContentHash, Task> _sending = new();
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -46,6 +49,13 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private volatile string? _error;
     private volatile MountRole _role = MountRole.Owner;
     private volatile bool _signedOut;
+
+    // The API runs every write to a mount one at a time, holding the mount's row for the whole transaction, so two
+    // batches sent at once make the second wait inside the server until its own 30 second command timeout. The engine
+    // therefore sends one write at a time per mount and waits its turn here, where a wait costs nothing. How many items
+    // go in one call follows how long the last one took, so a busy server gets calls it can answer in seconds.
+    private readonly WriteGate _mountWrites = new();
+    private int _batchCap = 200;
     private Task _treeChain = Task.CompletedTask;
 
     // Set while the adapter's view of the mount was reset: missing paths are put back, never deleted.
@@ -64,6 +74,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
         _log = ctx.LoggerFactory.CreateLogger($"Drive.Sync.Mount.{attachment.MountName}");
         _slots = new SemaphoreSlim(ctx.Options.TransferConcurrency);
         _downloader = new ChunkDownloader(ctx.Api, ctx.Options.DownloadParallelism);
+        ctx.Store.UseNameKeys(MountId, adapter.NameKey);
     }
 
     public MountId MountId { get; }
@@ -175,6 +186,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     {
         try
         {
+            Store.BackfillNameKeys(MountId);
             Store.RecoverAfterRestart(MountId);
 
             // Nothing is read from the local tree until the adapter vouches for it: a missing or replaced root would
@@ -185,7 +197,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             await RetryForeverAsync("resume conflicts", ResumeConflictsAsync, ct).ConfigureAwait(false);
             await RetryForeverAsync("catch up", EnsureBootstrappedAsync, ct).ConfigureAwait(false);
             await _adapter.StartAsync(this, ct).ConfigureAwait(false);
-            await RetryForeverAsync("scan local tree", token => ReconcileTreeAsync(allowBulk: false, token), ct).ConfigureAwait(false);
+            await RetryForeverAsync("scan local tree", token => ReconcileTreeAsync(confirmed: null, token), ct).ConfigureAwait(false);
             if (_viewReset)
             {
                 await _adapter.EstablishRootAsync(ct).ConfigureAwait(false);
@@ -202,10 +214,11 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             _ready.TrySetResult();
 
             await Task.WhenAll(
-                Task.Run(() => FeedLoopAsync(ct), ct),
-                Task.Run(() => EventLoopAsync(ct), ct),
-                Task.Run(() => DispatchLoopAsync(ct), ct),
-                Task.Run(() => MaintenanceLoopAsync(ct), ct)).ConfigureAwait(false);
+                Task.Run(() => SuperviseAsync("change feed", FeedLoopAsync, ct), ct),
+                Task.Run(() => SuperviseAsync("local changes", EventLoopAsync, ct), ct),
+                Task.Run(() => SuperviseAsync("transfers", DispatchLoopAsync, ct), ct),
+                Task.Run(() => SuperviseAsync("cold files", MaintenanceLoopAsync, ct), ct),
+                Task.Run(() => SuperviseAsync("lease renewal", RenewLoopAsync, ct), ct)).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -263,6 +276,52 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Runs one of the mount's long-lived loops and starts it again, with backoff, if it ever fails. A loop that dies
+    /// quietly would leave the mount looking healthy while a part of it stood still, so the failure is put in the
+    /// mount's status the moment it happens and cleared when the loop is running again.
+    /// </summary>
+    private async Task SuperviseAsync(string name, Func<CancellationToken, Task> loop, CancellationToken ct)
+    {
+        var failures = 0;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await loop(ct).ConfigureAwait(false);
+                return;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                var delay = Backoff.Delay(failures++, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap);
+                _log.LogError(ex, "The {Loop} loop failed; restarting it in {Delay}.", name, delay);
+                _error = $"{name}: {Failure.Describe(ex)}";
+                if (_state == "ready")
+                {
+                    _state = "degraded";
+                }
+
+                try
+                {
+                    await Task.Delay(delay, _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (_state == "degraded")
+                {
+                    _state = "ready";
+                }
+            }
+        }
+    }
+
     /// <summary>Runs a startup step, retrying with backoff while the server is unreachable.</summary>
     private async Task RetryForeverAsync(string what, Func<CancellationToken, Task> step, CancellationToken ct)
     {
@@ -289,6 +348,15 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
 
     public RuleSet SetRules(RuleSet update)
     {
+        try
+        {
+            update.Validate();
+        }
+        catch (ArgumentOutOfRangeException ex)
+        {
+            throw new SyncRequestException(Drive.Sync.Control.ControlErrors.BadRequest, ex.Message);
+        }
+
         var merged = _ruleSet.Merge(update);
         Store.SetRules(MountId, merged);
         _ruleSet = merged;

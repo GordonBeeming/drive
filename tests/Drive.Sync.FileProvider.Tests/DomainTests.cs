@@ -125,6 +125,8 @@ public sealed class DomainTests : IAsyncLifetime
         Assert.False(_factory.LastAdapter?.StateWasReset);
     }
 
+    private static readonly TimeSpan SettleForNegativeCheck = TimeSpan.FromMilliseconds(100);
+
     [Fact]
     public async Task A_mount_restarted_without_its_catalog_is_a_reset_view_and_deletes_nothing()
     {
@@ -144,13 +146,22 @@ public sealed class DomainTests : IAsyncLifetime
             _system, _system);
         _daemon = new SyncDaemon(
             _server.CreateClient(_device), _factory,
-            new DriveSyncOptions { StateDirectory = Path.Combine(_root, "s"), DeviceName = "mac", DeviceId = _device });
+            new DriveSyncOptions { StateDirectory = Path.Combine(_root, "s"), DeviceName = "mac", DeviceId = _device, DeleteSettlePeriod = SettleForNegativeCheck });
 
         await _daemon.StartAsync(CancellationToken.None);
         await _daemon.WaitUntilReadyAsync(CancellationToken.None);
 
         Assert.True(_factory.LastAdapter?.StateWasReset);
-        Assert.Equal(LocalRootStatus.Reset, (await _factory.LastAdapter!.CheckRootAsync(CancellationToken.None)).Status);
+
+        // A deletion would be decided once the settle period had passed with nothing new missing; the check below looks
+        // well after that, so "nothing was deleted" is not just "not yet".
+        await Task.Delay(SettleForNegativeCheck * 10);
+
+        // Rebuilt from the server: the view is this mount's again, and nothing was queued for deletion on the way.
+        Assert.Equal(LocalRootStatus.Ready, (await _factory.LastAdapter!.CheckRootAsync(CancellationToken.None)).Status);
+        var status = _daemon.GetStatus(mount.Id.ToString(), null).Mounts[0];
+        Assert.Equal(0, status.QueueDepth);
+        Assert.Equal("ready", status.State);
         Assert.NotNull(_server.Find(mount.Id, "keep.txt"));
         Assert.NotNull(_server.Find(mount.Id, "dir/also.txt"));
         Assert.Equal("placeholder", _daemon.GetStatus(mount.Id.ToString(), "keep.txt").Path?.State);

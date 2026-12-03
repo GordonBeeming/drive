@@ -133,6 +133,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 throw DaemonClientError.remote(WireError(code: .invalid, message: "symlinks are not supported"))
             } else {
                 wire.kind = .file
+                wire.hasContents = url != nil
             }
             let reply = try self.client(ioTimeout: Self.transferTimeout).send(wire, upload: wire.kind == .file ? url : nil)
             guard let item = reply.item else { throw DaemonClientError.mismatchedReply }
@@ -171,6 +172,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             }
             wire.fields = names
             let upload = changedFields.contains(.contents) ? newContents : nil
+            if changedFields.contains(.contents) && upload == nil {
+                // A content change with nothing to read: sending the request would replace the file with an empty one.
+                throw DaemonClientError.remote(WireError(code: .invalid, message: "the system gave no content for a content change"))
+            }
             let reply = try self.client(ioTimeout: Self.transferTimeout).send(wire, upload: upload)
             guard let updated = reply.item else { throw DaemonClientError.mismatchedReply }
             completionHandler(DriveItem(updated), [], false, nil)
@@ -189,10 +194,15 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             wire.item = DriveItem.wireID(for: identifier)
             wire.baseContentVersion = Self.string(version.contentVersion)
             wire.baseMetaVersion = Self.string(version.metadataVersion)
+            wire.recursive = options.contains(.recursive)
             do {
                 _ = try self.client().send(wire)
             } catch DaemonClientError.remote(let remote) where remote.code == .notFound {
                 // Deleting something already gone is success; the system may replay a delete.
+            } catch DaemonClientError.remote(let remote) where remote.code == .versionConflict {
+                // The delete was for a version the daemon no longer has. Rejecting it makes the system put the item
+                // back from the extension's latest metadata instead of deleting content it never saw.
+                throw NSFileProviderError(.deletionRejected, userInfo: [NSLocalizedDescriptionKey: remote.message])
             }
             completionHandler(nil)
         }

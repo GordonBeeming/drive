@@ -3,6 +3,7 @@ using System.Text.Json;
 using Drive.Cli.Tests.Support;
 using Drive.Client;
 using Drive.Client.Storage;
+using Drive.Cli;
 using Drive.Contracts;
 using Drive.Contracts.Auth;
 using Drive.Contracts.Errors;
@@ -179,7 +180,7 @@ public sealed class CrossProcessRefreshTests
         var ex = await Assert.ThrowsAsync<DriveApiException>(() => client.ListMountsAsync(CancellationToken.None));
 
         Assert.Equal(ErrorCodes.Unauthorized, ex.Code);
-        Assert.Contains(states, s => s.State == SessionState.Expired && s.Detail == "The refresh token was revoked.");
+        Assert.Contains(states, s => s.State == SessionState.Expired && s.Detail?.Contains("revoked", StringComparison.Ordinal) == true);
     }
 
     [Fact]
@@ -234,5 +235,173 @@ public sealed class CrossProcessRefreshTests
         {
             first.Clear();
         }
+    }
+
+    [Fact]
+    public async Task Logout_during_an_in_flight_refresh_ends_signed_out_and_the_refresh_does_not_write_back()
+    {
+        using var cli = new CliHarness();
+        var path = Path.Combine(cli.Paths.StateDirectory, "tokens.json");
+        new FileTokenStore(path).Save(Stale);
+        var server = new RotatingServer { RefreshLatency = TimeSpan.FromMilliseconds(500) };
+        var daemon = NewClient(server.Handler(), new FileTokenStore(path), new ManualClock(Samples.Now));
+
+        var refreshing = Task.Run(async () =>
+        {
+            try
+            {
+                await daemon.ListMountsAsync(CancellationToken.None);
+            }
+            catch (DriveApiException)
+            {
+                // Signing out under it may well fail this call; what matters is what the store ends up holding.
+            }
+        });
+        await Task.Delay(150);
+
+        var code = await Commands.AuthCommands.LogoutAsync(cli.ContextWith(new FileTokenStore(path)), CancellationToken.None);
+        await refreshing;
+
+        Assert.Equal(0, code);
+        Assert.Null(new FileTokenStore(path).Load());
+    }
+
+    [Fact]
+    public async Task Login_during_an_in_flight_refresh_ends_with_the_new_logins_tokens()
+    {
+        using var cli = new CliHarness(apiUrlInConfig: null, signedIn: false);
+        var path = Path.Combine(cli.Paths.StateDirectory, "tokens.json");
+        new FileTokenStore(path).Save(Stale);
+        var server = new RotatingServer { RefreshLatency = TimeSpan.FromMilliseconds(500) };
+        var daemon = NewClient(server.Handler(), new FileTokenStore(path), new ManualClock(Samples.Now));
+
+        var refreshing = Task.Run(async () =>
+        {
+            try
+            {
+                await daemon.ListMountsAsync(CancellationToken.None);
+            }
+            catch (DriveApiException)
+            {
+                // The new login may displace the session this call was refreshing; the store is what is checked.
+            }
+        });
+        await Task.Delay(150);
+
+        cli.Console.WithSecrets("pw");
+        var context = cli.ContextWith(new FileTokenStore(path));
+        await LoginFlow.SignInAsync(context, new Uri("http://localhost:5000"), "me@example.com", "pw", "test-mac", CancellationToken.None);
+        await refreshing;
+
+        Assert.Equal("device-access", new FileTokenStore(path).Load()?.AccessToken);
+    }
+
+    [Fact]
+    public async Task A_refresh_never_stores_its_result_over_tokens_that_replaced_the_ones_it_started_from()
+    {
+        // A store with no cross-process lock: the only protection left is checking before saving.
+        var store = new InMemoryTokenStore(Stale);
+        var replacement = new StoredTokens("a-login", "r-login", Samples.Now.AddMinutes(10));
+        var handler = new StubHttpHandler(async (request, _, _) =>
+        {
+            if (request.PathAndQuery == "/v1/auth/refresh")
+            {
+                store.Save(replacement);
+                return await StubHttpHandler.Json(HttpStatusCode.OK, Samples.Tokens("a-old-family", "r-old-family"), DriveJsonContext.Default.TokenResponse);
+            }
+
+            return request.Authorization == "Bearer a-login"
+                ? await StubHttpHandler.Json(HttpStatusCode.OK, new MountList([]), DriveJsonContext.Default.MountList)
+                : await StubHttpHandler.Problem(ErrorCodes.Unauthorized);
+        });
+        var client = NewClient(handler, store, new ManualClock(Samples.Now));
+
+        await client.ListMountsAsync(CancellationToken.None);
+
+        Assert.Equal(replacement, store.Load());
+    }
+
+    [Fact]
+    public async Task A_refresh_that_finishes_after_the_store_was_cleared_stores_nothing()
+    {
+        var store = new InMemoryTokenStore(Stale);
+        var handler = new StubHttpHandler(async (request, _, _) =>
+        {
+            if (request.PathAndQuery == "/v1/auth/refresh")
+            {
+                store.Clear();
+                return await StubHttpHandler.Json(HttpStatusCode.OK, Samples.Tokens("a2", "r2"), DriveJsonContext.Default.TokenResponse);
+            }
+
+            return await StubHttpHandler.Problem(ErrorCodes.Unauthorized);
+        });
+        var client = NewClient(handler, store, new ManualClock(Samples.Now));
+
+        await Assert.ThrowsAsync<DriveApiException>(() => client.ListMountsAsync(CancellationToken.None));
+
+        Assert.Null(store.Load());
+    }
+
+    [Fact]
+    public async Task A_lost_refresh_response_is_retried_straight_away_with_the_same_token_and_the_session_survives()
+    {
+        var store = new InMemoryTokenStore(Stale);
+        var refreshTokensPresented = new List<string>();
+        var states = new List<SessionState>();
+        var handler = new StubHttpHandler(async (request, _, _) =>
+        {
+            if (request.PathAndQuery == "/v1/auth/refresh")
+            {
+                refreshTokensPresented.Add(JsonSerializer.Deserialize(request.Body, DriveJsonContext.Default.RefreshRequest)!.RefreshToken);
+                if (refreshTokensPresented.Count == 1)
+                {
+                    // The server rotated and answered, but the answer never arrived.
+                    throw new HttpRequestException("connection reset");
+                }
+
+                return await StubHttpHandler.Json(HttpStatusCode.OK, Samples.Tokens("a2", "r2"), DriveJsonContext.Default.TokenResponse);
+            }
+
+            return request.Authorization == "Bearer a2"
+                ? await StubHttpHandler.Json(HttpStatusCode.OK, new MountList([]), DriveJsonContext.Default.MountList)
+                : await StubHttpHandler.Problem(ErrorCodes.Unauthorized);
+        });
+        var client = NewClient(handler, store, new ManualClock(Samples.Now), (s, _) => states.Add(s));
+
+        await client.ListMountsAsync(CancellationToken.None);
+
+        Assert.Equal(["r1", "r1"], refreshTokensPresented);
+        Assert.Equal("r2", store.Load()?.RefreshToken);
+        Assert.DoesNotContain(SessionState.Expired, states);
+    }
+
+    [Fact]
+    public async Task A_retry_after_the_grace_is_refused_and_reported_as_a_revoked_session_with_clear_wording()
+    {
+        var store = new InMemoryTokenStore(Stale);
+        var attempts = 0;
+        var states = new List<(SessionState State, string? Detail)>();
+        var handler = new StubHttpHandler(async (request, _, _) =>
+        {
+            if (request.PathAndQuery == "/v1/auth/refresh")
+            {
+                attempts++;
+                if (attempts == 1)
+                {
+                    throw new HttpRequestException("timed out");
+                }
+
+                return await StubHttpHandler.Problem(ErrorCodes.Unauthorized, "Authentication is required.");
+            }
+
+            return await StubHttpHandler.Problem(ErrorCodes.Unauthorized);
+        });
+        var client = NewClient(handler, store, new ManualClock(Samples.Now), (s, d) => states.Add((s, d)));
+
+        await Assert.ThrowsAsync<DriveApiException>(() => client.ListMountsAsync(CancellationToken.None));
+
+        Assert.Equal(2, attempts);
+        var expired = Assert.Single(states, s => s.State == SessionState.Expired);
+        Assert.Contains("revoked", expired.Detail);
     }
 }

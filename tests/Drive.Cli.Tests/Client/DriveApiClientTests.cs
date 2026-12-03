@@ -327,6 +327,175 @@ public sealed class DriveApiClientTests
     }
 
     [Fact]
+    public async Task A_batch_call_may_take_longer_than_an_ordinary_one()
+    {
+        var handler = new StubHttpHandler(async (_, _, ct) =>
+        {
+            await Task.Delay(400, ct);
+            return await StubHttpHandler.Json(HttpStatusCode.OK, new BatchLeaseResponse([]), DriveJsonContext.Default.BatchLeaseResponse);
+        });
+        var (client, _) = Create(handler, configure: o =>
+        {
+            o.RequestTimeout = TimeSpan.FromMilliseconds(100);
+            o.BatchTimeout = TimeSpan.FromSeconds(5);
+        });
+
+        await client.RequestLeasesAsync(MountId.New(), new BatchLeaseRequest([]), CancellationToken.None);
+
+        Assert.Equal(1, handler.Count);
+    }
+
+    [Fact]
+    public async Task Timeouts_and_unreachable_servers_carry_the_connection_failure_marker_and_answers_do_not()
+    {
+        var silent = new StubHttpHandler(async (_, _, ct) =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return new HttpResponseMessage();
+        });
+        var (timingOut, _) = Create(silent, configure: o => { o.RequestTimeout = TimeSpan.FromMilliseconds(80); o.MaxAttempts = 1; });
+        var unreachable = new StubHttpHandler((_, _, _) => throw new HttpRequestException("connection refused"));
+        var (down, _) = Create(unreachable, configure: o => o.MaxAttempts = 1);
+        var refused = new StubHttpHandler((_, _, _) => StubHttpHandler.Problem(ErrorCodes.NotFound));
+        var (answering, _) = Create(refused);
+
+        var timeout = await Assert.ThrowsAsync<DriveConnectionException>(() => timingOut.ListMountsAsync(CancellationToken.None));
+        var drop = await Assert.ThrowsAsync<DriveConnectionException>(() => down.ListMountsAsync(CancellationToken.None));
+        var answer = await Assert.ThrowsAsync<DriveApiException>(() => answering.ListMountsAsync(CancellationToken.None));
+
+        Assert.IsAssignableFrom<IConnectionFailure>(timeout);
+        Assert.Equal(timeout.Message, ((IConnectionFailure)timeout).Reason);
+        Assert.Contains("connection refused", ((IConnectionFailure)drop).Reason);
+        Assert.IsNotAssignableFrom<IConnectionFailure>(answer);
+    }
+
+    private static Task BatchCall(DriveApiClient client) =>
+        client.RequestLeasesAsync(MountId.New(), new BatchLeaseRequest([]), CancellationToken.None);
+
+    private static Task<HttpResponseMessage> EmptyLeases() =>
+        StubHttpHandler.Json(HttpStatusCode.OK, new BatchLeaseResponse([]), DriveJsonContext.Default.BatchLeaseResponse);
+
+    [Fact]
+    public async Task A_batch_answered_503_with_retry_after_is_retried_and_the_hint_is_honoured()
+    {
+        var handler = new StubHttpHandler((_, number, _) => number < 3
+            ? StubHttpHandler.Problem(ErrorCodes.StorageUnavailable, retryAfterSeconds: 2)
+            : EmptyLeases());
+        var (client, _) = Create(handler);
+
+        await BatchCall(client);
+
+        Assert.Equal(3, handler.Count);
+    }
+
+    [Fact]
+    public async Task A_batch_answered_503_without_retry_after_is_surfaced_at_once()
+    {
+        var handler = new StubHttpHandler((_, _, _) => StubHttpHandler.Status(HttpStatusCode.ServiceUnavailable));
+        var (client, _) = Create(handler);
+
+        await Assert.ThrowsAsync<DriveApiException>(() => BatchCall(client));
+
+        Assert.Equal(1, handler.Count);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadGateway)]
+    [InlineData(HttpStatusCode.GatewayTimeout)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    public async Task A_batch_answered_with_an_ambiguous_status_is_not_retried(HttpStatusCode status)
+    {
+        var handler = new StubHttpHandler((_, _, _) => StubHttpHandler.Status(status));
+        var (client, _) = Create(handler);
+
+        await Assert.ThrowsAsync<DriveApiException>(() => BatchCall(client));
+
+        Assert.Equal(1, handler.Count);
+    }
+
+    [Fact]
+    public async Task A_batch_still_running_after_the_client_gave_up_is_never_resent()
+    {
+        var handler = new StubHttpHandler(async (_, _, ct) =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return new HttpResponseMessage();
+        });
+        var (client, _) = Create(handler, configure: o => o.BatchTimeout = TimeSpan.FromMilliseconds(100));
+
+        var ex = await Assert.ThrowsAsync<DriveConnectionException>(() => BatchCall(client));
+
+        Assert.True(ex.IsTimeout);
+        Assert.Equal(1, handler.Count);
+    }
+
+    [Theory]
+    [InlineData(HttpRequestError.ResponseEnded)]
+    [InlineData(HttpRequestError.Unknown)]
+    [InlineData(HttpRequestError.ConnectionError)]
+    public async Task A_batch_whose_connection_drops_after_it_may_have_been_sent_is_not_resent(HttpRequestError error)
+    {
+        // ConnectionError here has no refused-connection cause, so it may have happened after bytes were sent.
+        var handler = new StubHttpHandler((_, _, _) => throw new HttpRequestException(error, "connection reset", new IOException("reset")));
+        var (client, _) = Create(handler);
+
+        var ex = await Assert.ThrowsAsync<DriveConnectionException>(() => BatchCall(client));
+
+        Assert.False(ex.IsTimeout);
+        Assert.Equal(1, handler.Count);
+    }
+
+    public static TheoryData<HttpRequestException> NeverSentFailures => new()
+    {
+        new HttpRequestException(HttpRequestError.NameResolutionError, "no such host"),
+        new HttpRequestException(HttpRequestError.SecureConnectionError, "tls handshake failed"),
+        new HttpRequestException(
+            HttpRequestError.ConnectionError,
+            "refused",
+            new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused)),
+    };
+
+    [Theory]
+    [MemberData(nameof(NeverSentFailures))]
+    public async Task A_batch_that_provably_never_reached_the_server_is_retried(HttpRequestException failure)
+    {
+        var handler = new StubHttpHandler((_, number, _) => number < 3 ? throw failure : EmptyLeases());
+        var (client, _) = Create(handler);
+
+        await BatchCall(client);
+
+        Assert.Equal(3, handler.Count);
+    }
+
+    [Fact]
+    public async Task The_mount_chunk_upload_follows_the_same_rules()
+    {
+        var payload = new byte[2000];
+        var timeouts = new StubHttpHandler(async (_, _, ct) =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return new HttpResponseMessage();
+        });
+        var (slow, _) = Create(timeouts, configure: o => o.TransferTimeout = TimeSpan.FromMilliseconds(100));
+        using var pack = new MemoryStream(payload);
+
+        var ex = await Assert.ThrowsAsync<DriveConnectionException>(() => slow.UploadMountChunksAsync(MountId.New(), pack, CancellationToken.None));
+        Assert.True(ex.IsTimeout);
+        Assert.Equal(1, timeouts.Count);
+
+        var refused = new StubHttpHandler((_, number, _) => number < 2
+            ? throw new HttpRequestException(HttpRequestError.NameResolutionError, "no host")
+            : StubHttpHandler.Json(HttpStatusCode.OK, new MountChunkUploadResponse([], []), DriveJsonContext.Default.MountChunkUploadResponse));
+        var (retrying, _) = Create(refused);
+        using var again = new MemoryStream(payload);
+
+        await retrying.UploadMountChunksAsync(MountId.New(), again, CancellationToken.None);
+
+        Assert.Equal(2, refused.Count);
+        Assert.All(refused.Requests, r => Assert.Equal(payload, r.Body));
+    }
+
+    [Fact]
     public async Task The_long_poll_outlives_the_ordinary_timeout()
     {
         var handler = new StubHttpHandler(async (_, _, ct) =>

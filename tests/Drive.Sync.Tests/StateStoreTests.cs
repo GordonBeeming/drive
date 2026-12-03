@@ -137,4 +137,84 @@ public sealed class StateStoreTests : IDisposable
         Assert.Equal(NodeState.Dirty, store.GetNode(mount, orphaned)!.State);
         Assert.Equal(NodeState.Placeholder, store.GetNode(mount, hydrating)!.State);
     }
+
+    [Fact]
+    public void Finding_a_sibling_with_the_same_name_key_costs_a_lookup_not_a_read_of_the_whole_folder()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+        var parent = NodeId.New();
+        store.UseNameKeys(mount, name => name.ToUpperInvariant());
+        store.InTransaction(() =>
+        {
+            for (var i = 0; i < 20_000; i++)
+            {
+                store.UpsertNode(new NodeRow(
+                    mount, NodeId.New(), parent, $"file-{i:000000}.txt", NodeKind.File, null, 0, default, 0,
+                    NodeState.Placeholder, true, 0, 0, null));
+            }
+        });
+        // Timed against the old way of asking (read the folder's rows, scan them) on the same machine, so a slow or busy
+        // one slows both: the lookup by key must be far cheaper per call, which is what stops listing a folder from
+        // costing the square of its size.
+        var indexed = System.Diagnostics.Stopwatch.StartNew();
+        for (var i = 0; i < 200; i++)
+        {
+            Assert.Null(store.FindByNameKey(mount, parent, $"FILE-{i:000000}.TXT", $"file-{i:000000}.txt", NodeId.New()));
+        }
+
+        indexed.Stop();
+
+        var scanned = System.Diagnostics.Stopwatch.StartNew();
+        for (var i = 0; i < 10; i++)
+        {
+            var key = $"FILE-{i:000000}.TXT";
+            Assert.Null(store.ListChildren(mount, parent).FirstOrDefault(c => c.Name.ToUpperInvariant() == key && c.Name != $"file-{i:000000}.txt"));
+        }
+
+        scanned.Stop();
+
+        var perIndexed = indexed.Elapsed.TotalMilliseconds / 200;
+        var perScan = scanned.Elapsed.TotalMilliseconds / 10;
+        Assert.True(perScan > perIndexed * 20, $"a lookup took {perIndexed:0.00} ms and reading the folder took {perScan:0.00} ms");
+    }
+
+    [Fact]
+    public void A_sibling_spelled_differently_but_with_the_same_key_is_found()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+        var parent = NodeId.New();
+        var other = NodeId.New();
+        store.UseNameKeys(mount, name => name.ToUpperInvariant());
+        store.UpsertNode(new NodeRow(mount, other, parent, "Readme.md", NodeKind.File, null, 0, default, 0, NodeState.Placeholder, true, 0, 0, null));
+
+        Assert.Equal(other, store.FindByNameKey(mount, parent, "README.MD", "README.md", NodeId.New())?.NodeId);
+        Assert.Null(store.FindByNameKey(mount, parent, "README.MD", "Readme.md", NodeId.New()));
+    }
+
+    [Fact]
+    public void Rows_written_before_name_keys_existed_get_one_when_the_mount_starts()
+    {
+        var mount = MountId.New();
+        var parent = NodeId.New();
+        using (var store = StateStore.Open(DbPath))
+        {
+            store.UpsertNode(new NodeRow(mount, NodeId.New(), parent, "Old.txt", NodeKind.File, null, 0, default, 0, NodeState.Placeholder, true, 0, 0, null));
+        }
+
+        using (var raw = new SqliteConnection($"Data Source={DbPath};Pooling=False"))
+        {
+            raw.Open();
+            using var cmd = raw.CreateCommand();
+            cmd.CommandText = "UPDATE nodes SET name_key = ''";
+            cmd.ExecuteNonQuery();
+        }
+
+        using var reopened = StateStore.Open(DbPath);
+        reopened.UseNameKeys(mount, name => name.ToUpperInvariant());
+        reopened.BackfillNameKeys(mount);
+
+        Assert.NotNull(reopened.FindByNameKey(mount, parent, "OLD.TXT", "other.txt", NodeId.New()));
+    }
 }

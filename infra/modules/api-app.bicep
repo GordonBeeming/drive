@@ -14,6 +14,9 @@ param sqlServerFqdn string
 param sqlDatabaseName string
 param blobEndpoint string
 
+@description('Address ranges whose CF-Connecting-IP header the API believes when it works out the client address for rate limiting.')
+param trustedProxyCidrs array
+
 // All settings the API reads live in these two lists, so a new key is one line here.
 var secretSettings = [
   { setting: 'Drive__Auth__SigningKey', secret: 'jwt-signing-key-current' }
@@ -30,8 +33,14 @@ var plainSettings = [
     value: 'Server=tcp:${sqlServerFqdn},1433;Database=${sqlDatabaseName};Authentication=Active Directory Default;User Id=${identityClientId};Encrypt=True;TrustServerCertificate=False'
   }
   { name: 'ConnectionStrings__blobs', value: blobEndpoint }
-  // Trusted-proxy settings for the client address behind cloudflared go here once the API names them.
 ]
+
+// Names bind to DriveOptions (the Drive section) in Drive.Api; a wrong key fails at startup or is ignored,
+// so a test in the API project compares this list with the options.
+var trustedProxyEnv = [for (cidr, i) in trustedProxyCidrs: {
+  name: 'Drive__RateLimit__TrustedProxies__${i}'
+  value: cidr
+}]
 
 var secretEnv = [for s in secretSettings: {
   name: s.setting
@@ -72,7 +81,7 @@ resource api 'Microsoft.App/containerApps@2025-01-01' = {
             cpu: json('0.5')
             memory: '1Gi'
           }
-          env: concat(plainSettings, secretEnv)
+          env: concat(plainSettings, trustedProxyEnv, secretEnv)
           probes: [
             {
               type: 'Liveness'

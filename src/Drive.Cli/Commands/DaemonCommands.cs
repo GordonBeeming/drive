@@ -56,11 +56,12 @@ internal static class DaemonCommands
     private static Command CreateConfirmDeletes(CliContext context)
     {
         var mount = new Argument<string>("mount") { Description = "Mount name or id." };
+        var held = new Argument<string>("held") { Description = "The held set's token, exactly as `drive status` shows it." };
         var confirm = new Command(
             "confirm-deletes",
-            "Delete on the server the files a mount is holding back because so many went missing at once (status shows the mount as paused).")
-        { mount };
-        confirm.SetHandler(context, (parse, ct) => ConfirmDeletesAsync(context, parse.GetRequiredValue(mount), ct));
+            "Delete on the server the files a mount is holding back because so many went missing at once (status shows the mount as paused, with the token to pass here).")
+        { mount, held };
+        confirm.SetHandler(context, (parse, ct) => ConfirmDeletesAsync(context, parse.GetRequiredValue(mount), parse.GetRequiredValue(held), ct));
         return confirm;
     }
 
@@ -256,10 +257,10 @@ internal static class DaemonCommands
         return ExitCodes.Success;
     }
 
-    internal static async Task<int> ConfirmDeletesAsync(CliContext context, string mount, CancellationToken cancellationToken)
+    internal static async Task<int> ConfirmDeletesAsync(CliContext context, string mount, string held, CancellationToken cancellationToken)
     {
         await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
-        var message = await daemon.ConfirmDeletesAsync(mount, cancellationToken).ConfigureAwait(false);
+        var message = await daemon.ConfirmDeletesAsync(mount, held, cancellationToken).ConfigureAwait(false);
         context.Console.Out.WriteLine(message ?? "Done.");
         return ExitCodes.Success;
     }
@@ -279,6 +280,8 @@ internal static class DaemonCommands
         return ExitCodes.Success;
     }
 
+    private const int MaxColdAfterDays = 36_500;
+
     internal static async Task<int> RuleSetAsync(
         CliContext context,
         string mount,
@@ -292,9 +295,10 @@ internal static class DaemonCommands
             throw new UsageException("Nothing to change. Pass --marker, --ignore or --cold-after.");
         }
 
-        if (coldAfterDays is < 0)
+        // Large enough to mean "never", small enough that the service can turn it into a time span.
+        if (coldAfterDays is < 0 or > MaxColdAfterDays)
         {
-            throw new UsageException("--cold-after must be 0 or more days.");
+            throw new UsageException($"--cold-after must be between 0 and {MaxColdAfterDays} days.");
         }
 
         if ((markers ?? []).Concat(ignores ?? []).Any(string.IsNullOrWhiteSpace))
@@ -342,7 +346,7 @@ internal static class DaemonCommands
 
         var file = new SessionStatusFile(Path.Combine(context.Paths.StateDirectory, "session.json")).Read();
         return file is { State: SessionStatus.Expired }
-            ? (false, $"session expired ({file.Message}). Run 'drive login'.")
+            ? (false, $"signed out: {file.Message} Run 'drive login'.")
             : (true, "signed in");
     }
 }

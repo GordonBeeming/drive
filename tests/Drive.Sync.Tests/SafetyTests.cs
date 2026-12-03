@@ -3,6 +3,7 @@ using Drive.Contracts;
 using Drive.Contracts.Mounts;
 using Drive.Contracts.Nodes;
 using Drive.Sync.Control;
+using Drive.Sync.Platform;
 using Drive.Sync.Tests.Fakes;
 
 namespace Drive.Sync.Tests;
@@ -62,6 +63,14 @@ public sealed class SafetyTests : IAsyncLifetime
 
             return Task.CompletedTask;
         };
+
+    /// <summary>The held set's token, as status shows it in the command to confirm it.</summary>
+    private string HeldTokenOf(TestDevice device)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(StatusOf(device).Error ?? string.Empty, @"confirm-deletes work ([0-9a-f]+)`");
+        Assert.True(match.Success, $"no held token in: {StatusOf(device).Error}");
+        return match.Groups[1].Value;
+    }
 
     private async Task UploadedAsync(TestDevice device, params (string Path, byte[] Content)[] files)
     {
@@ -147,7 +156,7 @@ public sealed class SafetyTests : IAsyncLifetime
         Assert.Equal(0, Volatile.Read(ref _deletes));
         Assert.Equal(1, VersionOf("docs/one.txt"));
 
-        var deleted = await _a.Daemon.ConfirmDeletesAsync("work", CancellationToken.None);
+        var deleted = await _a.Daemon.ConfirmDeletesAsync("work", HeldTokenOf(_a), CancellationToken.None);
 
         Assert.Equal(4, deleted);
         await TestDevice.EventuallyAsync(
@@ -460,6 +469,251 @@ public sealed class SafetyTests : IAsyncLifetime
         await _a.EventuallyStateAsync(hidden, "placeholder");
         await _a.Daemon.PullAsync(null, _a.PathOf(hidden), true, CancellationToken.None);
         Assert.Equal(expected[hidden], File.ReadAllBytes(Directory.GetFiles(_a.Root, "*.md").Single()));
+    }
+
+    // ---- round 2 ----
+
+    [Fact]
+    public async Task A_mount_folder_swapped_for_an_unmarked_copy_holds_even_one_deletion()
+    {
+        _a = await StartAsync("a");
+        var files = Enumerable.Range(0, 10).Select(i => ($"f{i}.txt", TestDevice.Random(100, i))).ToArray();
+        await UploadedAsync(_a, files);
+        CountDeletes();
+        var copy = _a.Root + ".restored";
+        Directory.CreateDirectory(copy);
+        foreach (var (path, content) in files.Skip(1))
+        {
+            File.WriteAllBytes(Path.Combine(copy, path), content);
+        }
+
+        // Restored from elsewhere: no marker, and one file short.
+        Directory.Move(_a.Root, _a.Root + ".old");
+        Directory.Move(copy, _a.Root);
+
+        await TestDevice.EventuallyAsync(() => StatusOf(_a).State == "paused", "the deletion to be held");
+        Assert.Contains("does not carry this mount's mark", StatusOf(_a).Error, StringComparison.Ordinal);
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.Equal(1, VersionOf("f0.txt"));
+    }
+
+    [Fact]
+    public async Task Losing_nearly_all_of_a_small_mount_is_held_even_below_the_minimum()
+    {
+        _a = await StartAsync("a");
+        await UploadedAsync(_a, ("a.txt", TestDevice.Random(100, 1)), ("b.txt", TestDevice.Random(100, 2)), ("c.txt", TestDevice.Random(100, 3)), ("d.txt", TestDevice.Random(100, 4)));
+        CountDeletes();
+
+        foreach (var name in new[] { "a.txt", "b.txt", "c.txt", "d.txt" })
+        {
+            File.Delete(_a.PathOf(name));
+        }
+
+        await TestDevice.EventuallyAsync(() => StatusOf(_a).State == "paused", "the deletions to be held");
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.Equal(1, VersionOf("a.txt"));
+    }
+
+    [Fact]
+    public async Task A_confirmation_releases_only_the_set_it_was_shown_and_two_confirmations_both_get_an_answer()
+    {
+        _a = await StartAsync("a", o => o.BulkDeleteMinimum = 3);
+        var files = Enumerable.Range(0, 8).Select(i => ($"f{i}.txt", TestDevice.Random(100, i))).ToArray();
+        await UploadedAsync(_a, files);
+        CountDeletes();
+        foreach (var i in Enumerable.Range(0, 5))
+        {
+            File.Delete(_a.PathOf($"f{i}.txt"));
+        }
+
+        await TestDevice.EventuallyAsync(() => StatusOf(_a).State == "paused", "the first set to be held");
+        var first = HeldTokenOf(_a);
+
+        // More goes missing: the held set changes, and the token shown for the first set no longer releases anything.
+        File.Delete(_a.PathOf("f5.txt"));
+        File.Delete(_a.PathOf("f6.txt"));
+        await TestDevice.EventuallyAsync(() => HeldTokenOf(_a) != first, "the held set to change");
+        var refused = await Assert.ThrowsAsync<Drive.Sync.Engine.SyncRequestException>(
+            () => _a.Daemon.ConfirmDeletesAsync("work", first, CancellationToken.None));
+        Assert.Contains("changed", refused.Message, StringComparison.Ordinal);
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.Equal(1, VersionOf("f0.txt"));
+
+        var second = HeldTokenOf(_a);
+        var both = await Task.WhenAll(
+            _a.Daemon.ConfirmDeletesAsync("work", second, CancellationToken.None),
+            _a.Daemon.ConfirmDeletesAsync("work", second, CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Equal(7, both.Sum());
+        await TestDevice.EventuallyAsync(() => _server.Find(_mount.Id, "f6.txt") is null && _server.Find(_mount.Id, "f0.txt") is null, "the confirmed set deleted");
+        Assert.Equal(1, VersionOf("f7.txt"));
+    }
+
+    [Fact]
+    public async Task A_save_that_lands_while_an_upload_completes_is_uploaded_in_its_turn_and_never_marked_clean()
+    {
+        _a = await StartAsync("a");
+        var first = TestDevice.Random(500, 1);
+        var second = TestDevice.Random(700, 2);
+        var saved = 0;
+        _a.BeforeAdapterCall = (method, path, _) =>
+        {
+            if (method == "MarkCleanAsync" && path == "race.txt" && Interlocked.Exchange(ref saved, 1) == 0)
+            {
+                // The upload of the first save has committed; the second save lands just before it is recorded clean.
+                File.WriteAllBytes(_a.PathOf("race.txt"), second);
+            }
+
+            return Task.CompletedTask;
+        };
+        await _a.StopDaemonAsync();
+        await _a.StartDaemonAsync();
+        await _a.Daemon.WaitUntilReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(90));
+
+        _a.Write("race.txt", first);
+
+        await TestDevice.EventuallyAsync(() => VersionOf("race.txt") == 2, "the second save to be uploaded as the next version");
+        Assert.Equal(second, _server.ReadFile(_mount.Id, "race.txt"));
+        await _a.EventuallyStateAsync("race.txt", "hot");
+    }
+
+    // ---- round 2, the running daemon (fable N1) ----
+
+    private async Task<(string, byte[])[]> ManyAsync(int count)
+    {
+        var files = Enumerable.Range(0, count).Select(i => ($"d{i % 4}/f{i}.txt", TestDevice.Random(64, 1000 + i))).ToArray();
+        await UploadedAsync(_a, files);
+        return files;
+    }
+
+    [Theory]
+    [InlineData(6)]
+    [InlineData(130)]
+    public async Task A_running_mount_whose_folder_is_removed_deletes_nothing(int count)
+    {
+        _a = await StartAsync("a");
+        var files = await ManyAsync(count);
+        CountDeletes();
+        var unavailable = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>();
+        _a.Adapters!.Latest!.OnState = (path, state) =>
+        {
+            if (state.Unavailable)
+            {
+                unavailable[path] = 0;
+            }
+        };
+
+        Directory.Move(_a.Root, _a.Root + ".ejected");
+
+        // The adapter's own scan posts nothing while the root is gone; a watcher may still report every file as
+        // deleted. Report them the way it would, so the engine certainly looks.
+        foreach (var (path, _) in files)
+        {
+            await _a.Adapters.Latest.Sink!.ReportAsync(new LocalEvent(LocalEventKind.Deleted, path), CancellationToken.None);
+        }
+
+        await TestDevice.EventuallyAsync(() => files.All(f => unavailable.ContainsKey(f.Item1)), "the engine to look and find every file unavailable");
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.Equal(0, StatusOf(_a).QueueDepth);
+
+        Directory.Move(_a.Root + ".ejected", _a.Root);
+        _a.Write(files[1].Item1, TestDevice.Random(32, 7));
+        await TestDevice.EventuallyAsync(() => VersionOf(files[1].Item1) == 2, "syncing to carry on once the folder is back");
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.All(files, f => Assert.Equal(f.Item1 == files[1].Item1 ? 2 : 1, VersionOf(f.Item1)));
+    }
+
+    [Theory]
+    [InlineData(6)]
+    [InlineData(130)]
+    public async Task A_running_mount_whose_folder_is_replaced_by_an_empty_one_holds_every_deletion(int count)
+    {
+        _a = await StartAsync("a");
+        var files = await ManyAsync(count);
+        CountDeletes();
+
+        Directory.Move(_a.Root, _a.Root + ".old");
+        Directory.CreateDirectory(_a.Root);
+
+        await TestDevice.EventuallyAsync(() => StatusOf(_a).State == "paused", "the deletions to be held");
+        Assert.Contains("does not carry this mount's mark", StatusOf(_a).Error, StringComparison.Ordinal);
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.All(files, f => Assert.Equal(1, VersionOf(f.Item1)));
+    }
+
+    [Fact]
+    public async Task A_restart_after_an_evict_stopped_with_the_file_moved_aside_puts_it_back_and_changes_nothing_on_the_server()
+    {
+        _a = await StartAsync("a");
+        var content = TestDevice.Random(900, 9);
+        await UploadedAsync(_a, ("e.txt", content));
+        await _a.StopDaemonAsync();
+
+        // What a kill between "move the old file aside" and "rename the placeholder in" leaves: the clean copy under a
+        // private name, its journal row, and nothing at the path.
+        var aside = ".drive-tmp-" + Guid.NewGuid().ToString("N");
+        var info = new FileInfo(_a.PathOf("e.txt"));
+        var (length, mtime) = (info.Length, info.LastWriteTimeUtc.Ticks);
+        File.Move(_a.PathOf("e.txt"), _a.PathOf(aside));
+        using (var index = new Drive.Sync.Folder.FolderIndex(Path.Combine(_a.StateDirectory, "mounts", _mount.Id.ToString(), "folder-index.db")))
+        {
+            index.AddAside(aside, "e.txt", length, mtime);
+        }
+
+        CountDeletes();
+        var intents = _server.IntentsDeclared;
+        await _a.RestartAsync();
+
+        await _a.EventuallyStateAsync("e.txt", "hot");
+        Assert.Equal(content, _a.Read("e.txt"));
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.Equal(intents, _server.IntentsDeclared);
+        Assert.Equal(1, VersionOf("e.txt"));
+        Assert.False(File.Exists(_a.PathOf(aside)));
+    }
+
+    [Fact]
+    public async Task A_delete_waiting_for_the_write_gate_is_not_sent_when_the_root_goes_while_it_waits()
+    {
+        _a = await StartAsync("a", o => o.RootRecheckInterval = TimeSpan.FromSeconds(1));
+        await UploadedAsync(_a, ("top.txt", TestDevice.Random(100, 3)), ("keep.txt", TestDevice.Random(100, 4)));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gateHeld = 0;
+        _server.Hook = async (_, call, ct) =>
+        {
+            if (call == "DeleteNodeAsync")
+            {
+                Interlocked.Increment(ref _deletes);
+            }
+            else if (call == "DeclareIntentsAsync" && Interlocked.Exchange(ref gateHeld, 1) == 0)
+            {
+                // The engine's write to the mount is in flight, and holds the gate until this returns.
+                await release.Task.WaitAsync(ct);
+            }
+        };
+        _a.Write("busy.txt", TestDevice.Random(100, 5));
+        await TestDevice.EventuallyAsync(() => Volatile.Read(ref gateHeld) == 1, "the gate to be held by an upload");
+
+        File.Delete(_a.PathOf("top.txt"));
+        await TestDevice.EventuallyAsync(() => StatusOf(_a).QueueDepth >= 2, "the delete to be queued behind the held gate");
+        // The folder loses its identity marker, which is how the engine tells a mount folder from a stand-in; the files stay.
+        var marker = Path.Combine(_a.Root, ".drive-mount-id");
+        var markerBytes = File.ReadAllBytes(marker);
+        File.Delete(marker);
+        release.SetResult();
+
+        // The upload that held the gate finishes; the delete then has its turn, finds the root gone, and stays queued.
+        await TestDevice.EventuallyAsync(
+            () => Volatile.Read(ref _deletes) > 0 || (VersionOf("busy.txt") == 1 && StatusOf(_a).QueueDepth == 1),
+            "the held upload to finish and the delete to have been refused",
+            context: () => $"state {StatusOf(_a).State}, queue {StatusOf(_a).QueueDepth}, deletes {Volatile.Read(ref _deletes)}");
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.Equal(1, VersionOf("top.txt"));
+
+        // The delete is waited out, not dropped: it goes once the root is back and vouches for it.
+        File.WriteAllBytes(marker, markerBytes);
+        await TestDevice.EventuallyAsync(() => _server.Find(_mount.Id, "top.txt") is null, "the delete to go once the root is back");
+        Assert.Equal(1, VersionOf("keep.txt"));
     }
 }
 

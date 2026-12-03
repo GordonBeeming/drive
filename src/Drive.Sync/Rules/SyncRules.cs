@@ -18,6 +18,18 @@ public sealed record RuleSet(
         ["node_modules", "bin", "obj", ".DS_Store"],
         30);
 
+    /// <summary>The longest cold-after age accepted, about a hundred years.</summary>
+    public const int MaxColdAfterDays = 36_500;
+
+    /// <summary>Throws when a member is out of range, so a bad value is refused before it is stored.</summary>
+    public void Validate()
+    {
+        if (ColdAfterDays is { } days && (days < 0 || days > MaxColdAfterDays))
+        {
+            throw new ArgumentOutOfRangeException(nameof(ColdAfterDays), days, $"The cold-after age is 0 to {MaxColdAfterDays} days.");
+        }
+    }
+
     /// <summary>Returns this set with the members <paramref name="update"/> sets laid over it.</summary>
     public RuleSet Merge(RuleSet update)
     {
@@ -41,17 +53,48 @@ public sealed class RuleMatcher
 {
     private readonly string[] _segmentIgnores;
     private readonly string[] _pathIgnores;
+    private readonly string[] _suffixIgnores;
     private readonly string[] _markers;
 
     /// <summary>Builds a matcher for a fully populated rule set.</summary>
     public RuleMatcher(RuleSet rules)
     {
         ArgumentNullException.ThrowIfNull(rules);
-        var ignores = rules.IgnoreGlobs ?? [];
-        _segmentIgnores = ignores.Where(g => !g.Contains('/', StringComparison.Ordinal)).ToArray();
-        _pathIgnores = ignores.Where(g => g.Contains('/', StringComparison.Ordinal)).Select(g => g.Trim('/')).ToArray();
+        // As in a .gitignore: a pattern with no slash in it (a trailing one only marks a folder) matches a name at any
+        // depth; "**/" in front means the same; any other pattern with a slash is matched from the top of the mount.
+        var segments = new List<string>();
+        var anchored = new List<string>();
+        var suffixes = new List<string>();
+        foreach (var raw in rules.IgnoreGlobs ?? [])
+        {
+            var glob = raw.TrimEnd('/');
+            if (glob.StartsWith("**/", StringComparison.Ordinal))
+            {
+                glob = glob[3..];
+                if (glob.Contains('/', StringComparison.Ordinal))
+                {
+                    suffixes.Add(glob);
+                    continue;
+                }
+            }
+
+            glob = glob.TrimStart('/');
+
+            if (glob.Contains('/', StringComparison.Ordinal) || raw.StartsWith('/'))
+            {
+                anchored.Add(glob);
+            }
+            else if (glob.Length > 0)
+            {
+                segments.Add(glob);
+            }
+        }
+
+        _segmentIgnores = [.. segments];
+        _pathIgnores = [.. anchored];
+        _suffixIgnores = [.. suffixes];
         _markers = (rules.RootMarkers ?? []).ToArray();
-        ColdAfter = TimeSpan.FromDays(Math.Max(0, rules.ColdAfterDays ?? RuleSet.Defaults.ColdAfterDays!.Value));
+        ColdAfter = TimeSpan.FromDays(Math.Clamp(rules.ColdAfterDays ?? RuleSet.Defaults.ColdAfterDays!.Value, 0, RuleSet.MaxColdAfterDays));
     }
 
     /// <summary>How long a clean file may go unaccessed before it is evicted.</summary>
@@ -79,27 +122,51 @@ public sealed class RuleMatcher
             }
         }
 
+        if (_suffixIgnores.Length > 0)
+        {
+            var parts = path.Split('/');
+            for (var start = 0; start < parts.Length; start++)
+            {
+                var tail = string.Join('/', parts.Skip(start));
+                foreach (var glob in _suffixIgnores)
+                {
+                    if (MatchesPathOrParent(glob, tail))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
         foreach (var glob in _pathIgnores)
         {
-            var current = path;
-            while (true)
+            if (MatchesPathOrParent(glob, path))
             {
-                if (GlobMatches(glob, current))
-                {
-                    return true;
-                }
-
-                var slash = current.LastIndexOf('/');
-                if (slash < 0)
-                {
-                    break;
-                }
-
-                current = current[..slash];
+                return true;
             }
         }
 
         return false;
+    }
+
+    private static bool MatchesPathOrParent(string glob, string path)
+    {
+        var current = path;
+        while (true)
+        {
+            if (GlobMatches(glob, current))
+            {
+                return true;
+            }
+
+            var slash = current.LastIndexOf('/');
+            if (slash < 0)
+            {
+                return false;
+            }
+
+            current = current[..slash];
+        }
     }
 
     /// <summary>Whether a folder entry with this name makes its parent a project root.</summary>

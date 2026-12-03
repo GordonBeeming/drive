@@ -42,6 +42,12 @@ public sealed class DriveSyncOptions
     /// <summary>How often the cold-after pass runs.</summary>
     public TimeSpan ColdSweepInterval { get; set; } = TimeSpan.FromMinutes(15);
 
+    /// <summary>How often the leases of hot files are checked for renewal. Each pass is jittered by up to a fifth.</summary>
+    public TimeSpan LeaseRenewInterval { get; set; } = TimeSpan.FromMinutes(30);
+
+    /// <summary>A hot file's lease is renewed once it lapses within this long. Must be well over the renew interval.</summary>
+    public TimeSpan LeaseRenewBefore { get; set; } = TimeSpan.FromHours(8);
+
     /// <summary>Most nodes in one batch lease request, at most <see cref="DriveLimits.LeaseBatchMax"/>.</summary>
     public int LeaseBatchSize { get; set; } = 200;
 

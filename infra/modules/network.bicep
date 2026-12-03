@@ -343,6 +343,7 @@ resource vnetDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-previ
 
 output vnetId string = vnet.id
 output vnetName string = vnet.name
+output appsSubnetPrefix string = appsPrefix
 output appsSubnetId string = '${vnet.id}/subnets/snet-apps'
 output peSqlSubnetId string = '${vnet.id}/subnets/snet-pe-sql'
 output peBlobSubnetId string = '${vnet.id}/subnets/snet-pe-blob'

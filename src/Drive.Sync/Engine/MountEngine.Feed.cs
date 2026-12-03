@@ -17,6 +17,9 @@ internal sealed partial class MountEngine
 {
     private sealed record ServerNode(NodeId Id, NodeId? ParentId, string Name, NodeKind Kind, VersionInfo? Version);
 
+    /// <summary>What a row being uploaded carries in its aux field once its lease has been taken.</summary>
+    internal const string LeaseLostMarker = "lease-lost";
+
     private long Cursor => Store.GetAttachment(MountId)?.Cursor ?? 0;
 
     // ---- bootstrap and catch-up ----
@@ -246,7 +249,26 @@ internal sealed partial class MountEngine
                 if (change.TargetDeviceId == _ctx.DeviceId && change.NodeId is { } revoked
                     && Store.GetNode(MountId, revoked) is { } revokedRow)
                 {
-                    await HandleLeaseLostAsync(revokedRow, null, ct).ConfigureAwait(false);
+                    if (change.LeaseGeneration is { } revokedGeneration && revokedGeneration < Store.GetLeaseGeneration(MountId, revoked))
+                    {
+                        // A notice for a grant that has since been replaced by a newer one to this device: the lease it
+                        // holds now is not the one that was taken.
+                        _log.LogInformation("Ignoring the revocation of an older lease (generation {Generation}) on {Node}.", revokedGeneration, revoked);
+                        break;
+                    }
+
+                    if (change.OriginDeviceId == default && revokedRow is { Kind: NodeKind.File, State: NodeState.Hot or NodeState.Dirty or NodeState.Uploading })
+                    {
+                        // The server's sweep took back a lease that lapsed, and it names no device: nobody else has the
+                        // file. The copy stays, an edit of it is still uploaded (the declare takes the lease again), and
+                        // the lease is asked for again on the next renewal pass.
+                        Store.SetLeaseUntil(MountId, revokedRow.NodeId, 0);
+                        _renewSignal.Set();
+                    }
+                    else
+                    {
+                        await HandleLeaseLostAsync(revokedRow, null, ct).ConfigureAwait(false);
+                    }
                 }
 
                 break;
@@ -391,11 +413,10 @@ internal sealed partial class MountEngine
 
         if (local.Exists && local.IsMaterialized)
         {
-            var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
+            var (chunks, generation) = await HashWithGenerationAsync(path, ct).ConfigureAwait(false);
             var identical = row.VersionNumber == 0 ? chunks.Size == 0 : chunks.Hash == row.Hash;
-            if (identical)
+            if (identical && await _adapter.MarkCleanAsync(path, chunks.Hash, generation, ct).ConfigureAwait(false))
             {
-                await _adapter.MarkCleanAsync(path, ct).ConfigureAwait(false);
                 return chunks;
             }
 
@@ -496,12 +517,23 @@ internal sealed partial class MountEngine
                 return;
 
             case NodeState.Hydrating:
+                if (newer is not null && _hydratingVersion.TryGetValue(row.NodeId, out var fetching) && newer.Number <= fetching)
+                {
+                    // The feed is announcing the version this download already carries (the lease answer was ahead of it).
+                    return;
+                }
+
                 _revokedWhileBusy[row.NodeId] = 0;
                 return;
 
             case NodeState.Uploading:
+                // The lease went while an upload was being prepared. Written on the row, so the upload (and a restart of
+                // it) knows before it declares that this edit was made without the lease.
+                Store.SetState(MountId, row.NodeId, NodeState.Uploading, LeaseLostMarker);
+                return;
+
             case NodeState.Conflict:
-                // An upload that lost the race finds out when it declares; a conflict is already being handled.
+                // A conflict is already being handled.
                 return;
         }
 
@@ -530,12 +562,12 @@ internal sealed partial class MountEngine
         if (dirty)
         {
             // Hash the bytes: an adapter can call a file dirty after a touch that changed nothing.
-            var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
-            if (newer is not null && chunks.Hash == newer.Hash)
+            var (chunks, generation) = await HashWithGenerationAsync(path, ct).ConfigureAwait(false);
+            if (newer is not null && chunks.Hash == newer.Hash
+                && await _adapter.MarkCleanAsync(path, chunks.Hash, generation, ct).ConfigureAwait(false))
             {
                 // The local bytes are the newer version itself (for instance our own commit seen again after a
                 // re-list): adopt it instead of making a copy of a file that already is the server's.
-                await _adapter.MarkCleanAsync(path, ct).ConfigureAwait(false);
                 Store.InTransaction(() =>
                 {
                     Store.SetContent(MountId, row.NodeId, NodeState.Hot, newer.Id, newer.Number, newer.Hash, newer.Size, _ctx.NowMs);

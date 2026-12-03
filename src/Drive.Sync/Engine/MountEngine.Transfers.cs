@@ -132,15 +132,30 @@ internal sealed partial class MountEngine
                 _signedOut = false;
                 _log.LogInformation("The session is signed in again; the queue resumes.");
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested && (Failure.IsUnauthorized(ex) || Failure.IsOffline(ex)))
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                _log.LogDebug(ex, "Still not signed in.");
+                // Whatever the probe fails with (still signed out, offline, throttled, a server error), the queue stays
+                // paused and the probe is tried again later; a throttled answer's wait is kept.
+                _log.LogInformation(ex, "Still not signed in.");
+                if (Failure.RetryAfter(ex) is { } asked)
+                {
+                    await Task.Delay(asked, _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
+                }
             }
         }
     }
 
     /// <summary>Whether another delete or rename is still queued or running, so a name that looks taken may be about to be free.</summary>
-    private bool TreeOpsPending(long exceptTransferId) => Store.CountPendingTreeOps(MountId, exceptTransferId) > 0;
+    /// <summary>
+    /// Whether a delete or rename still queued or running is about to free the name <paramref name="row"/> wants. Only
+    /// an operation that frees that very name counts: waiting on any pending one would let two blocked renames hold
+    /// each other up for good.
+    /// </summary>
+    private bool TreeOpsPending(NodeRow row, long exceptTransferId) =>
+        Store.CountPendingTreeOpsFreeing(MountId, FreedKey(row.ParentId, row.Name), exceptTransferId) > 0;
+
+    /// <summary>Names a delete or rename frees, as stored with it: the folder and the name as the server compares names.</summary>
+    private string FreedKey(NodeId? parentId, string name) => $"{parentId}|{_adapter.NameKey(name)}";
 
     /// <summary>
     /// Asks for the leases of a whole claimed batch in as few calls as the limit allows. A node the call refuses is
@@ -171,7 +186,7 @@ internal sealed partial class MountEngine
         {
             try
             {
-                var response = await Api.RequestLeasesAsync(MountId, new BatchLeaseRequest(slice), ct).ConfigureAwait(false);
+                var response = await MountWriteAsync(() => Api.RequestLeasesAsync(MountId, new BatchLeaseRequest(slice), ct), 0, ct).ConfigureAwait(false);
                 foreach (var item in response.Items)
                 {
                     result[item.NodeId] = new PrefetchedLease(item.Lease, item.ErrorCode);
@@ -216,7 +231,7 @@ internal sealed partial class MountEngine
 
         try
         {
-            return await Api.RequestLeaseAsync(nodeId, ct).ConfigureAwait(false);
+            return await MountWriteAsync(() => Api.RequestLeaseAsync(nodeId, ct), 0, ct, urgent: true).ConfigureAwait(false);
         }
         catch (DriveApiException ex) when (ex.Code == ErrorCodes.PendingUpload)
         {
@@ -245,7 +260,18 @@ internal sealed partial class MountEngine
                         await DownloadAsync(prefetched, transfer, ct).ConfigureAwait(false);
                         break;
                     case TransferKind.Delete:
-                        await Api.DeleteNodeAsync(transfer.NodeId, ct).ConfigureAwait(false);
+                        await MountWriteAsync(async () =>
+                        {
+                            // Checked once the write gate is held, not before waiting for it: the wait can be long and
+                            // the root can go away meanwhile.
+                            if (!await RootVouchesForDeletesAsync(ct).ConfigureAwait(false))
+                            {
+                                throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.RootRecheckInterval.TotalMilliseconds);
+                            }
+
+                            await Api.DeleteNodeAsync(transfer.NodeId, ct).ConfigureAwait(false);
+                            return 0;
+                        }, 0, ct).ConfigureAwait(false);
                         break;
                     case TransferKind.Rename:
                         await RenameRemoteAsync(transfer, ct).ConfigureAwait(false);
@@ -357,15 +383,23 @@ internal sealed partial class MountEngine
 
             try
             {
-                await Api.CreateNodeAsync(
-                    MountId,
-                    new CreateNodeRequest(current.NodeId, current.ParentId ?? RootId, current.Name, current.Kind),
-                    ct).ConfigureAwait(false);
+                await MountWriteAsync(
+                    async () => await Api.CreateNodeAsync(
+                        MountId,
+                        new CreateNodeRequest(current.NodeId, current.ParentId ?? RootId, current.Name, current.Kind),
+                        ct).ConfigureAwait(false),
+                    0, ct).ConfigureAwait(false);
                 Store.SetRemoteCreated(MountId, current.NodeId);
                 return Store.GetNode(MountId, current.NodeId);
             }
             catch (DriveApiException ex) when (ex.Code == ErrorCodes.NameConflict)
             {
+                if (TreeOpsPending(current, 0))
+                {
+                    // A delete or rename queued before this one may be about to free the name.
+                    throw new RescheduleException(_ctx.NowMs + 200);
+                }
+
                 // Someone else made a node with this name first. Ours moves aside under a conflict name.
                 await WithTreeLockAsync(() => RelocateRowAsConflictAsync(current, ct), ct).ConfigureAwait(false);
             }
@@ -391,7 +425,7 @@ internal sealed partial class MountEngine
 
             try
             {
-                await Api.UpdateNodeAsync(row.NodeId, new UpdateNodeRequest(row.Name, parentId), ct).ConfigureAwait(false);
+                await MountWriteAsync(() => Api.UpdateNodeAsync(row.NodeId, new UpdateNodeRequest(row.Name, parentId), ct), 0, ct).ConfigureAwait(false);
                 return;
             }
             catch (DriveApiException ex) when (ex.Code == ErrorCodes.NotFound)
@@ -400,7 +434,7 @@ internal sealed partial class MountEngine
             }
             catch (DriveApiException ex) when (ex.Code == ErrorCodes.NameConflict)
             {
-                if (TreeOpsPending(transfer.Id))
+                if (TreeOpsPending(row, transfer.Id))
                 {
                     // A delete or rename queued before this one may be about to free the name.
                     throw new RescheduleException(_ctx.NowMs + 200);
@@ -466,8 +500,13 @@ internal sealed partial class MountEngine
             }
 
             var path = PathOf(row);
+
+            // Clean only if the file still is the content that was committed. The size and time catch a save that
+            // landed before this look on any adapter; the adapter then checks the generation and records it in one
+            // step, so one that lands after the look is not marked clean either.
             var now = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
-            var unchanged = now.Exists && now.ModifiedAt == snapshot.ModifiedAt && now.Size == snapshot.Size;
+            var unchanged = now.Exists && now.ModifiedAt == snapshot.ModifiedAt && now.Size == snapshot.Size
+                && await _adapter.MarkCleanAsync(path, chunks.Hash, snapshot.Generation, ct).ConfigureAwait(false);
             Store.InTransaction(() =>
             {
                 Store.SetContent(
@@ -484,11 +523,7 @@ internal sealed partial class MountEngine
                 }
             });
 
-            if (unchanged)
-            {
-                await _adapter.MarkCleanAsync(path, ct).ConfigureAwait(false);
-            }
-            else
+            if (!unchanged)
             {
                 _workSignal.Set();
             }

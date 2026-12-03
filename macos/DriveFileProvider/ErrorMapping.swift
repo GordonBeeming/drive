@@ -7,7 +7,7 @@ import Foundation
 func fileProviderError(from error: Error) -> Error {
     if let client = error as? DaemonClientError {
         switch client {
-        case .noContainer, .unreachable, .transport:
+        case .noContainer, .appGroupMismatch, .unreachable, .transport:
             return NSFileProviderError(.serverUnreachable)
         case .mismatchedReply:
             return NSFileProviderError(.cannotSynchronize)
@@ -30,11 +30,17 @@ func fileProviderError(from error: Error) -> Error {
                     return NSFileProviderError(.localVersionConflictingWithServer, userInfo: info)
                 }
                 return NSFileProviderError(.unsyncedEdits, userInfo: info)
+            case .notEmpty:
+                // The system re-creates the folder from the extension's latest metadata and enumerates what it missed.
+                return NSFileProviderError(.directoryNotEmpty, userInfo: [NSLocalizedDescriptionKey: remote.message])
             case .invalid: return NSFileProviderError(.cannotSynchronize)
             case .unavailable: return NSFileProviderError(.serverUnreachable)
             case .internalError: return NSFileProviderError(.cannotSynchronize)
             }
         }
+    }
+    if (error as NSError).domain == NSFileProviderErrorDomain {
+        return error
     }
     if error is CocoaError || (error as NSError).domain == NSCocoaErrorDomain {
         return error

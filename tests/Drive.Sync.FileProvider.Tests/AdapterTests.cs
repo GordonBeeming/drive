@@ -295,6 +295,33 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
     }
 
     [Fact]
+    public async Task A_modification_request_the_system_could_not_take_is_asked_again()
+    {
+        var item = await UserCreatesAsync(WireIds.Root, string.Empty, "retry.txt", TestDevice.Random(2000, 1));
+        await Wait.UntilAsync(() => mount.ServerVersion("retry.txt") == 1, "retry.txt on the server");
+        mount.System.FailModificationFor.Add(item.Id);
+
+        File.WriteAllBytes(mount.System.FullPath("retry.txt"), TestDevice.Random(2000, 2));
+        await mount.Adapter.PollNowAsync();
+
+        await Wait.UntilAsync(
+            () => mount.System.ModificationRequests.Count(id => id == item.Id) >= 2, "the second request for the same item");
+    }
+
+    [Fact]
+    public async Task A_new_file_created_without_content_is_refused_instead_of_made_empty()
+    {
+        var (reply, _) = await Extension.SendAsync(new WireRequest
+        {
+            Op = WireOps.Create, Parent = WireIds.Root, Name = "nothing.txt", Kind = WireKinds.File, HasContents = false,
+        });
+
+        Assert.False(reply.Ok);
+        Assert.Equal(WireErrorCodes.Invalid, reply.Error?.Code);
+        Assert.DoesNotContain(await Extension.ListAsync(WireIds.Root), i => i.Name == "nothing.txt");
+    }
+
+    [Fact]
     public async Task An_edit_reported_only_by_the_system_is_uploaded()
     {
         var item = await UserCreatesAsync(WireIds.Root, string.Empty, "sys.txt", TestDevice.Random(3000, 1));
