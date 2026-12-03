@@ -533,4 +533,58 @@ public sealed class FolderAdapterSafetyTests : IAsyncLifetime
         Assert.Empty(Directory.GetFiles(Root, ".drive-tmp-*"));
         Assert.False((await _adapter.GetStateAsync("f.bin", default)).IsDirty);
     }
+
+    [Fact]
+    public async Task A_case_only_rename_refused_on_a_case_sensitive_file_system_never_replaces_what_took_the_old_name()
+    {
+        File.WriteAllBytes(Full("foo.txt"), [1]);
+        if (File.Exists(Full("FOO.TXT")))
+        {
+            // A file system that folds case has one file here; the test above covers it.
+            return;
+        }
+
+        File.WriteAllBytes(Full("FOO.txt"), [2]);
+        _adapter.FileSystem.AfterDisplace = rel =>
+        {
+            // While the source is out of the way, a save lands at its old name.
+            if (rel == "foo.txt")
+            {
+                File.WriteAllBytes(Full("foo.txt"), [3]);
+            }
+        };
+
+        await Assert.ThrowsAnyAsync<IOException>(() => _adapter.MoveAsync("foo.txt", "FOO.txt", default));
+
+        Assert.Equal([3], File.ReadAllBytes(Full("foo.txt")));
+        Assert.Equal([2], File.ReadAllBytes(Full("FOO.txt")));
+        var recovered = Assert.Single(Directory.GetFiles(Root, "foo (recovered *).txt"));
+        Assert.Equal([1], File.ReadAllBytes(recovered));
+    }
+
+    [Fact]
+    public async Task A_hydrate_never_brings_back_a_placeholder_or_a_folder_the_user_deleted()
+    {
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("gone/p.txt", NodeKind.File, 3, 1), default);
+        Directory.Delete(Full("gone"), recursive: true);
+        await Assert.ThrowsAnyAsync<IOException>(() => _adapter.HydrateAsync("gone/p.txt", new MemoryStream([1, 2, 3]), 1, default));
+        Assert.False(Directory.Exists(Full("gone")));
+
+        await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("q.txt", NodeKind.File, 3, 1), default);
+        File.Delete(Full("q.txt"));
+        await Assert.ThrowsAsync<ConcurrentEditException>(() => _adapter.HydrateAsync("q.txt", new MemoryStream([1, 2, 3]), 1, default));
+        Assert.False(File.Exists(Full("q.txt")));
+        Assert.Empty(Directory.GetFiles(Root, ".drive-tmp-*"));
+    }
+
+    [Fact]
+    public async Task An_evict_never_brings_back_a_file_the_user_deleted()
+    {
+        await HydratedAsync("e.bin", [1, 2, 3]);
+        File.Delete(Full("e.bin"));
+
+        await _adapter.EvictAsync(new PlaceholderSpec("e.bin", NodeKind.File, 3, 1), default);
+
+        Assert.False(File.Exists(Full("e.bin")));
+    }
 }

@@ -91,7 +91,7 @@ public sealed class FakeDriveServer
     /// Whether a batch declare names the device it took a lease from. The real route has not always done so; a test
     /// turns it off to show the engine does not depend on it.
     /// </summary>
-    public bool ReportPreviousHolder { get; set; } = true;
+    public bool ReportPreviousHolder { get; set; }
 
     /// <summary>Adds <paramref name="count"/> empty files to a folder in one step, for tests that need a very wide folder.</summary>
     public void SeedManyEmptyFiles(MountId mount, string folder, int count)
@@ -112,6 +112,10 @@ public sealed class FakeDriveServer
             }
         }
     }
+
+    /// <summary>The API's sibling-name key: form C, lower-cased invariantly, form C again. Two names with one key clash.</summary>
+    public static string NameKey(string name) =>
+        name.Normalize(System.Text.NormalizationForm.FormC).ToLowerInvariant().Normalize(System.Text.NormalizationForm.FormC);
 
     /// <summary>How long a lease lasts before the sweep may take it back. The real one is 24 hours.</summary>
     public TimeSpan LeaseLength { get; set; } = TimeSpan.FromMinutes(10);
@@ -500,6 +504,9 @@ public sealed class FakeLease
     public LeaseState State { get; set; }
 
     public DateTimeOffset ExpiresAt { get; set; }
+
+    /// <summary>The upload this lease was declared for; a commit of any other session is refused, as the API does.</summary>
+    public UploadSessionId? Session { get; set; }
 }
 
 public sealed class FakeSession
@@ -690,7 +697,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
                 throw FakeDriveServer.Problem(ErrorCodes.AlreadyExists);
             }
 
-            if (m.Nodes.Values.Any(n => n.ParentId == request.ParentId && n.Name == request.Name))
+            if (m.Nodes.Values.Any(n => n.ParentId == request.ParentId && FakeDriveServer.NameKey(n.Name) == FakeDriveServer.NameKey(request.Name)))
             {
                 throw FakeDriveServer.Problem(ErrorCodes.NameConflict);
             }
@@ -730,7 +737,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
         {
             var parent = request.ParentId ?? n.ParentId;
             var name = request.Name ?? n.Name;
-            if (m.Nodes.Values.Any(c => c.Id != n.Id && c.ParentId == parent && c.Name == name))
+            if (m.Nodes.Values.Any(c => c.Id != n.Id && c.ParentId == parent && FakeDriveServer.NameKey(c.Name) == FakeDriveServer.NameKey(name)))
             {
                 throw FakeDriveServer.Problem(ErrorCodes.NameConflict);
             }
@@ -787,7 +794,8 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
         Task? wait = null;
         var page = server.WithMount(mountId, m =>
         {
-            if (since < m.PrunedThrough)
+            var headNow = m.Changes.Count == 0 ? 0 : m.Changes[^1].Seq;
+            if (since < m.PrunedThrough || since > headNow)
             {
                 throw FakeDriveServer.Problem(ErrorCodes.CursorTooOld);
             }
@@ -988,6 +996,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
             };
             m.Sessions[session.Id] = session;
             lease.State = LeaseState.Declared;
+            lease.Session = session.Id;
             lease.ExpiresAt = DateTimeOffset.UtcNow.AddHours(DriveLimits.IntentExpiryHours);
             server.Count(s => s.NoteIntent());
             return new DeclareIntentResponse(session.Id, lease.ExpiresAt, Missing(m, session));
@@ -1088,6 +1097,11 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
                 throw FakeDriveServer.Problem(ErrorCodes.UploadExpired);
             }
 
+            if (!m.Leases.TryGetValue(node.Id, out var held) || held.Device != s.Device || held.Session != s.Id)
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.LeaseNotHeld);
+            }
+
             var missing = Missing(m, s);
             if (missing.Count > 0)
             {
@@ -1115,10 +1129,8 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
             node.Versions.Add(new FakeVersion(version, [.. s.Request.Chunks]));
             s.State = UploadState.Committed;
             s.Committed = version;
-            if (m.Leases.TryGetValue(node.Id, out var lease))
-            {
-                lease.State = LeaseState.Held;
-            }
+            held.State = LeaseState.Held;
+            held.Session = null;
 
             m.Append(ChangeKind.VersionCommitted, Device, node.Id, null, null, null, version, null);
             server.Count(x => x.NoteCommit());
@@ -1255,6 +1267,14 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
                     {
                         // The node is already there; the create part of the item has nothing to do.
                     }
+                }
+
+                // The API compares the base version before it grants anything, so a stale declare takes no lease.
+                var stale = server.WithNode(item.NodeId, (m, n) =>
+                    !m.Sessions.ContainsKey(item.UploadSessionId) && item.BaseVersion != (n.Versions.Count == 0 ? 0 : n.Versions[^1].Info.Number));
+                if (stale)
+                {
+                    throw FakeDriveServer.Problem(ErrorCodes.VersionConflict);
                 }
 
                 var lease = await RequestLeaseAsync(item.NodeId, cancellationToken);

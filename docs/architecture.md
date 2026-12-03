@@ -64,7 +64,20 @@ is `400 limit_exceeded`.
 - Before uploading, the holder declares an intent with its base version. From then until the upload commits or the intent expires, other devices asking for the lease get `409 pending_upload` and their placeholder stays cold.
 - An intent expires after 24 hours without upload progress. An owner can also unlock the file.
 - A device that edited without the lease keeps its copy beside the file as `<name> (conflict <device> <date>)` and uploads it as a new file. The only copy of an edit is never destroyed.
-- A lease is never trusted from local state: a write always asks the server first.
+- A lease is never trusted from local state: a write always asks the server first. A declare whose answer shows that
+  the lease passed through another device since this device's last grant (the answer names the previous holder, or
+  carries a generation other than the one this device still believed it held) gives up the edit as a conflict copy.
+- Opening a file that is already hot reads the local copy without asking the server while the lease is believed
+  good (its recorded expiry is beyond the renewal window); the feed says when it is not. Otherwise the open asks, and a
+  refusal or an unreachable server still leaves the local copy usable. Opens and their lease requests have their own
+  download slots and go ahead of queued batches at the write gate, so a bulk download never makes an open wait.
+- Bytes on disk that match the server's version (a folder attached with copies already in it, a file written back to
+  what the server has) are adopted as the clean copy without a download, but their lease is marked unknown and asked
+  for at once: the copy stays only if the lease is granted.
+- A download carries the generation of the lease it was granted under. When the feed says this device lost that
+  generation, the download installs nothing, even if the file was still a placeholder when the notice arrived.
+- Evicting a file releases only the lease it held: a pull or download of the same file granted since the eviction
+  began keeps its lease.
 
 ## Delta sync
 
@@ -95,7 +108,8 @@ the engine re-reads the server and puts missing paths back as placeholders inste
 Provider adapter has no root to lose; it reports `Reset` when its catalog was created afresh.
 
 **Mass deletions wait for confirmation.** Local deletions are collected until none have turned up for
-`DeleteSettlePeriod`, then judged together, and the root is checked again first: if it is no longer this mount's,
+`DeleteSettlePeriod` and every path already reported has been looked at (for a bounded time), then judged together,
+and the root is checked again first: if it is no longer this mount's,
 everything is held, however little. A path under a folder that cannot be read right now (permissions, an I/O error)
 is unknown, not missing, and is never deleted. The deletions are held when they cover at least `BulkDeleteMinimum`
 nodes (100) and half of the mount, or at least three nodes and nearly all (90%) of it: status shows the mount as
@@ -123,7 +137,9 @@ content (`LocalState.Generation`) that was hashed, so a save landing as an uploa
 never move on their own: when a file is found under a new name by its stamp or its clean size and time, the adapter
 reports the move but re-keys nothing until the engine has renamed the node and calls `MoveAsync`, so a restart in
 between still sees a move, not a deletion. A new version for a placeholder only updates one that is still there
-(`UpdatePlaceholderAsync` never creates one), so a placeholder the user moved or deleted is not brought back. A conflict copy keeps its row in the `Conflict` state, with the conflict
+(`UpdatePlaceholderAsync` never creates one), so a placeholder the user moved or deleted is not brought back. The same
+holds for a download and an eviction that finish after the user deleted the file: neither puts it back, and the
+deletion is applied. A conflict copy keeps its row in the `Conflict` state, with the conflict
 name stored, until the placeholder is back at the original path; on start these are finished before anything reads
 a missing path. A crash at any step leaves the old clean file or the new placeholder, never a missing path and never
 a file that looks edited.
@@ -131,7 +147,9 @@ a file that looks edited.
 Two more guards sit beside these. The folder adapter never follows a symbolic link: on Linux and macOS each
 operation walks from the root with `openat(O_NOFOLLOW)` and acts on the last folder's descriptor, so a folder swapped
 for a link, even mid-operation, cannot lead it outside the mount. Where those calls do not exist (Windows) it refuses
-to change anything rather than act by path. A rename that only changes case or normalisation is allowed only when the
+to change anything rather than act by path. A rename that must not replace anything uses the file system's exclusive
+rename, and where that is missing a hard link (which also refuses a taken name atomically); a file on a file system with
+neither is refused rather than renamed over a name that was checked a moment before. A rename that only changes case or normalisation is allowed only when the
 destination is the source itself, never over a different file on a case-sensitive file system. And a server name that this file system treats as
 the same file as a sibling's (case or Unicode normalisation only, as on macOS) is recorded as `Collided` and not
 shown until the clash goes away; status lists it.
@@ -139,8 +157,19 @@ shown until the clash goes away; status lists it.
 ## Pull scope
 
 A rule belongs to a mount attachment. Opening a cold file walks up to the nearest root marker and queues that
-tree for download with batch lease requests. Files not opened within the cold-after age (default 30 days) and
-fully uploaded go back to placeholders.
+tree for download with batch lease requests. Files not used within the cold-after age (default 30 days) and fully
+uploaded go back to placeholders, but only on a platform that can say when a file was last used: the adapter declares
+`ReportsAccess` and reports `LocalState.AccessedAt`, and the cold sweep asks for it immediately before each eviction, so
+the engine's own record (which only sees opens through the engine) never evicts a file that applications read. An
+adapter that cannot say keeps its files until the user evicts them. The folder adapter uses the file's access time where
+the file system moves it on a late read (Linux's default relatime does, once a day at most); APFS by default only moves
+it while it is older than the last change, so on macOS folder mounts nothing is evicted for age.
+
+## Failed changes
+
+A change that fails for good (refused for the device's role, a request the server will never accept) stays on the
+failed list with its reason. Another look at the unchanged file does not try it again; editing the file, deleting it,
+`drive retry`, or the device becoming a writer again does.
 
 ## Known behaviours
 

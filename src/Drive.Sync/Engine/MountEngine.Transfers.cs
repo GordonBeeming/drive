@@ -351,7 +351,7 @@ internal sealed partial class MountEngine
         if (giveUp)
         {
             _log.LogError(ex, "Transfer {Kind} for node {Node} failed for good.", transfer.Kind, transfer.NodeId);
-            Store.Fail(transfer, reason);
+            Store.Fail(transfer, reason, _ctx.NowMs);
         }
         else
         {

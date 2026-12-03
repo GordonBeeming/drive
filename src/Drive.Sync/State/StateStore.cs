@@ -790,11 +790,17 @@ internal sealed class StateStore : IDisposable
         }
     }
 
-    public void Fail(TransferRow transfer, string error)
+    /// <summary>
+    /// Moves a transfer to the failed list. Its due time becomes the moment it failed (<paramref name="failedAtMs"/>),
+    /// which nothing schedules by while it is failed: it tells a later look at the file whether it changed since.
+    /// </summary>
+    public void Fail(TransferRow transfer, string error, long failedAtMs)
     {
         lock (_gate)
         {
-            Execute("UPDATE transfers SET state = 2, attempts = attempts + 1, error = @e WHERE id = @i", ("e", error), ("i", transfer.Id));
+            Execute(
+                "UPDATE transfers SET state = 2, attempts = attempts + 1, error = @e, not_before = @f WHERE id = @i",
+                ("e", error), ("f", failedAtMs), ("i", transfer.Id));
         }
     }
 
