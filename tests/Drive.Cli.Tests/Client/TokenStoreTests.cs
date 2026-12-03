@@ -124,10 +124,23 @@ public sealed class TokenStoreTests
         var macDev = new DrivePaths(HostPlatform.MacOs, dir.Root, name => name == "DRIVE_STATE_DIR" ? dir.Combine("dev") : null);
         var linux = new DrivePaths(HostPlatform.Linux, dir.Root, _ => null);
 
-        Assert.Equal(OperatingSystem.IsMacOS(), TokenStoreFactory.Create(mac) is KeychainTokenStore || !OperatingSystem.IsMacOS());
+        // The decision, on every host.
+        Assert.True(TokenStoreFactory.UsesKeychain(mac));
+        Assert.False(TokenStoreFactory.UsesKeychain(macDev));
+        Assert.False(TokenStoreFactory.UsesKeychain(linux));
+
+        // What is built from it: stores that need no Keychain anywhere, and the Keychain store where one exists.
         Assert.IsType<FileTokenStore>(TokenStoreFactory.Create(macDev));
         Assert.IsType<FileTokenStore>(TokenStoreFactory.Create(linux));
         Assert.Equal(dir.Combine("dev", "tokens.json"), ((FileTokenStore)TokenStoreFactory.Create(macDev)).FilePath);
+        if (OperatingSystem.IsMacOS())
+        {
+            Assert.IsType<KeychainTokenStore>(TokenStoreFactory.Create(mac));
+        }
+        else
+        {
+            Assert.Throws<PlatformNotSupportedException>(() => TokenStoreFactory.Create(mac));
+        }
     }
 
     [Fact]
