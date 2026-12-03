@@ -23,7 +23,7 @@ internal sealed class StateStore : IDisposable
         "mount_id, node_id, parent_id, name, kind, version_id, version_number, hash, size, state, remote_created, last_access, epoch, aux";
 
     private const string TransferColumns =
-        "id, mount_id, kind, node_id, state, priority, attempts, not_before, payload, error, generation";
+        "id, mount_id, kind, node_id, state, priority, attempts, not_before, payload, error, generation, failed_generation";
 
     private readonly SqliteConnection _db;
     private readonly object _gate = new();
@@ -411,16 +411,36 @@ internal sealed class StateStore : IDisposable
         }
     }
 
+    private const string FindByNameKeySql =
+        $"SELECT {NodeColumns} FROM nodes INDEXED BY ix_nodes_name_key WHERE mount_id = @m AND parent_id = @p AND name_key = @k AND node_id <> @x AND name <> @name AND state <> 6 LIMIT 1";
+
     /// <summary>A child of <paramref name="parentId"/>, other than <paramref name="except"/>, whose name has this key but is not spelled the same.</summary>
     public NodeRow? FindByNameKey(MountId mountId, NodeId parentId, string key, string name, NodeId except)
     {
         lock (_gate)
         {
-            using var cmd = Command(
-                $"SELECT {NodeColumns} FROM nodes INDEXED BY ix_nodes_name_key WHERE mount_id = @m AND parent_id = @p AND name_key = @k AND node_id <> @x AND name <> @name AND state <> 6 LIMIT 1",
-                ("m", mountId), ("p", parentId), ("k", key), ("x", except), ("name", name));
+            using var cmd = Command(FindByNameKeySql, ("m", mountId), ("p", parentId), ("k", key), ("x", except), ("name", name));
             using var reader = cmd.ExecuteReader();
             return reader.Read() ? ReadNode(reader) : null;
+        }
+    }
+
+    /// <summary>SQLite's plan for <see cref="FindByNameKey"/>, one step per line, for tests that prove it is a lookup.</summary>
+    internal string ExplainFindByNameKey()
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                "EXPLAIN QUERY PLAN " + FindByNameKeySql,
+                ("m", string.Empty), ("p", string.Empty), ("k", string.Empty), ("x", string.Empty), ("name", string.Empty));
+            using var reader = cmd.ExecuteReader();
+            var steps = new List<string>();
+            while (reader.Read())
+            {
+                steps.Add(reader.GetString(reader.FieldCount - 1));
+            }
+
+            return string.Join('\n', steps);
         }
     }
 
@@ -494,6 +514,47 @@ internal sealed class StateStore : IDisposable
         {
             using var cmd = Command("SELECT lease_until FROM nodes WHERE mount_id = @m AND node_id = @n", ("m", mountId), ("n", nodeId));
             return cmd.ExecuteScalar() is { } v and not DBNull ? Convert.ToInt64(v, CultureInfo.InvariantCulture) : 0;
+        }
+    }
+
+    /// <summary>Records that the feed said this device lost the file's lease at <paramref name="generation"/>; it never goes down.</summary>
+    public void NoteLeaseLost(MountId mountId, NodeId nodeId, long generation)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "UPDATE nodes SET lease_lost_generation = MAX(lease_lost_generation, @g) WHERE mount_id = @m AND node_id = @n",
+                ("g", generation), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    /// <summary>The highest lease generation this device was told it lost on the file, 0 when none.</summary>
+    public long GetLeaseLost(MountId mountId, NodeId nodeId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT lease_lost_generation FROM nodes WHERE mount_id = @m AND node_id = @n", ("m", mountId), ("n", nodeId));
+            return cmd.ExecuteScalar() is { } v and not DBNull ? Convert.ToInt64(v, CultureInfo.InvariantCulture) : 0;
+        }
+    }
+
+    /// <summary>Keeps a newer version another device committed while this device's upload of the file was in flight; null clears it.</summary>
+    public void SetRemoteNewer(MountId mountId, NodeId nodeId, VersionInfo? version)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "UPDATE nodes SET remote_newer = @v WHERE mount_id = @m AND node_id = @n",
+                ("v", version is null ? null : JsonSerializer.Serialize(version, DriveJsonContext.Default.VersionInfo)), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    public VersionInfo? GetRemoteNewer(MountId mountId, NodeId nodeId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT remote_newer FROM nodes WHERE mount_id = @m AND node_id = @n", ("m", mountId), ("n", nodeId));
+            return cmd.ExecuteScalar() is string json ? JsonSerializer.Deserialize(json, DriveJsonContext.Default.VersionInfo) : null;
         }
     }
 
@@ -794,13 +855,13 @@ internal sealed class StateStore : IDisposable
     /// Moves a transfer to the failed list. Its due time becomes the moment it failed (<paramref name="failedAtMs"/>),
     /// which nothing schedules by while it is failed: it tells a later look at the file whether it changed since.
     /// </summary>
-    public void Fail(TransferRow transfer, string error, long failedAtMs)
+    public void Fail(TransferRow transfer, string error, long failedAtMs, string? contentGeneration)
     {
         lock (_gate)
         {
             Execute(
-                "UPDATE transfers SET state = 2, attempts = attempts + 1, error = @e, not_before = @f WHERE id = @i",
-                ("e", error), ("f", failedAtMs), ("i", transfer.Id));
+                "UPDATE transfers SET state = 2, attempts = attempts + 1, error = @e, not_before = @f, failed_generation = @g WHERE id = @i",
+                ("e", error), ("f", failedAtMs), ("g", contentGeneration), ("i", transfer.Id));
         }
     }
 
@@ -998,7 +1059,8 @@ internal sealed class StateStore : IDisposable
         r.GetInt64(7),
         r.IsDBNull(8) ? null : r.GetString(8),
         r.IsDBNull(9) ? null : r.GetString(9),
-        r.GetInt64(10));
+        r.GetInt64(10),
+        r.IsDBNull(11) ? null : r.GetString(11));
 
     private static AttachmentRow ReadAttachment(SqliteDataReader r) => new(
         MountId.Parse(r.GetString(0), null),

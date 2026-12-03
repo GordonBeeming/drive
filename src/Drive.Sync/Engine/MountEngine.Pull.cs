@@ -223,7 +223,7 @@ internal sealed partial class MountEngine
 
     /// <summary>Whether the feed has said this device lost the lease at or after the generation <paramref name="lease"/> was granted as.</summary>
     private bool GrantRevoked(NodeId nodeId, LeaseInfo lease) =>
-        lease.Generation > 0 && _revokedUpTo.TryGetValue(nodeId, out var revoked) && revoked >= lease.Generation;
+        lease.Generation > 0 && Store.GetLeaseLost(MountId, nodeId) >= lease.Generation;
 
     private void DeleteQuietly(string file)
     {
@@ -387,10 +387,15 @@ internal sealed partial class MountEngine
         await _interactiveSlots.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var lease = await AcquireLeaseAsync(node.NodeId, path, null, ct).ConfigureAwait(false);
+            var (lease, taken) = await RequestLeaseInGateAsync(node.NodeId, path, ct).ConfigureAwait(false);
             if (lease.Version is { } version && version.Number > node.VersionNumber)
             {
                 await HydrateAsync(node, path, lease, ct).ConfigureAwait(false);
+            }
+            else if (taken)
+            {
+                // The open took the lease back from another device; an edit made meanwhile is not the file's.
+                await WithTreeLockAsync(() => KeepCopyAfterTakeoverAsync(node.NodeId, lease, ct), ct).ConfigureAwait(false);
             }
             else
             {

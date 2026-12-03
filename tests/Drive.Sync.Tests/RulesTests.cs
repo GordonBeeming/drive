@@ -66,6 +66,18 @@ public sealed class RulesTests
     }
 
     [Theory]
+    [InlineData("src/.env", true)]
+    [InlineData("src/a/.env", true)]
+    [InlineData("src/a/b/.env", true)]
+    [InlineData(".env", false)]
+    [InlineData("lib/.env", false)]
+    [InlineData("src/a.env", false)]
+    public void A_double_star_inside_a_pattern_also_matches_no_folder_at_all(string path, bool ignored)
+    {
+        Assert.Equal(ignored, Matcher(new RuleSet(IgnoreGlobs: ["src/**/.env"])).IsIgnored(path));
+    }
+
+    [Theory]
     [InlineData("node_modules/x.js", true)]
     [InlineData("packages/web/node_modules/x.js", true)]
     [InlineData("src/node_modules", true)]

@@ -241,14 +241,24 @@ internal sealed partial class MountEngine
             }
         }
 
+        return (await RequestLeaseInGateAsync(nodeId, path, ct).ConfigureAwait(false)).Lease;
+    }
+
+    /// <summary>
+    /// Asks for the lease ahead of queued batches and notes the grant inside the write gate. Also says whether the grant
+    /// took the lease back from another device since this device's last grant, judged before the new grant is noted.
+    /// </summary>
+    private async Task<(LeaseInfo Lease, bool TakenMeanwhile)> RequestLeaseInGateAsync(NodeId nodeId, string path, CancellationToken ct)
+    {
         try
         {
             return await MountWriteAsync(
                 async () =>
                 {
                     var granted = await Api.RequestLeaseAsync(nodeId, ct).ConfigureAwait(false);
+                    var taken = LeaseTakenMeanwhile(nodeId, granted);
                     NoteGranted(nodeId, granted);
-                    return granted;
+                    return (granted, taken);
                 },
                 0,
                 ct,
@@ -319,7 +329,7 @@ internal sealed partial class MountEngine
         }
         catch (Exception ex)
         {
-            HandleTransferFailure(transfer, ex);
+            await HandleTransferFailureAsync(transfer, ex).ConfigureAwait(false);
         }
         finally
         {
@@ -333,7 +343,29 @@ internal sealed partial class MountEngine
         }
     }
 
-    private void HandleTransferFailure(TransferRow transfer, Exception ex)
+    /// <summary>
+    /// The content a transfer failed with, as the adapter names it, so a later look at the file can tell the same
+    /// content (which would only fail again) from a change. Null when there is nothing to name.
+    /// </summary>
+    private async Task<string?> FailedContentAsync(TransferRow transfer)
+    {
+        if (transfer.Kind != TransferKind.Upload || Store.GetPath(MountId, transfer.NodeId) is not { } path)
+        {
+            return null;
+        }
+
+        try
+        {
+            return (await _adapter.GetStateAsync(path, CancellationToken.None).ConfigureAwait(false)).Generation;
+        }
+        catch (IOException ex)
+        {
+            _log.LogInformation(ex, "Could not read {Path} while recording its failed upload.", path);
+            return null;
+        }
+    }
+
+    private async Task HandleTransferFailureAsync(TransferRow transfer, Exception ex)
     {
         var reason = Failure.Describe(ex);
         var unauthorized = Failure.IsUnauthorized(ex);
@@ -351,7 +383,7 @@ internal sealed partial class MountEngine
         if (giveUp)
         {
             _log.LogError(ex, "Transfer {Kind} for node {Node} failed for good.", transfer.Kind, transfer.NodeId);
-            Store.Fail(transfer, reason, _ctx.NowMs);
+            Store.Fail(transfer, reason, _ctx.NowMs, await FailedContentAsync(transfer).ConfigureAwait(false));
         }
         else
         {
@@ -510,17 +542,30 @@ internal sealed partial class MountEngine
         }
     }
 
-    private async Task FinishUploadAsync(NodeId nodeId, VersionInfo version, FileChunks chunks, LocalState snapshot, CancellationToken ct)
+    /// <summary>
+    /// Records a committed upload. The feed may have said, while the commit's answer was on its way, that another device
+    /// has since taken the lease (at the generation the upload ran under) or committed a newer version; that was kept
+    /// apart from the row, and is applied now, after the commit is recorded: the copy is then the file's old content
+    /// held without the lease, and goes back to a placeholder (or, edited meanwhile, to a conflict copy). Returns whether
+    /// this device still holds the lease the upload ran under.
+    /// </summary>
+    private async Task<bool> FinishUploadAsync(
+        NodeId nodeId, VersionInfo version, FileChunks chunks, LocalState snapshot, long leaseGeneration, CancellationToken ct)
     {
-        await WithTreeLockAsync(async () =>
+        return await WithTreeLockAsync(async () =>
         {
             var row = Store.GetNode(MountId, nodeId);
             if (row is null)
             {
-                return;
+                return false;
             }
 
             var path = PathOf(row);
+            var lostMeanwhile = leaseGeneration > 0
+                ? Store.GetLeaseLost(MountId, nodeId) >= leaseGeneration
+                : row.Aux == LeaseLostMarker;
+            var newer = Store.GetRemoteNewer(MountId, nodeId) is { } seen && seen.Number > version.Number ? seen : null;
+            Store.SetRemoteNewer(MountId, nodeId, null);
 
             // Clean only if the file still is the content that was committed. The size and time catch a save that
             // landed before this look on any adapter; the adapter then checks the generation and records it in one
@@ -537,17 +582,30 @@ internal sealed partial class MountEngine
                 {
                     Store.ReplaceChunks(MountId, nodeId, ToRefs(chunks));
                 }
-                else
+                else if (!lostMeanwhile && newer is null)
                 {
                     Store.Enqueue(
                         MountId, TransferKind.Upload, nodeId, 0, _ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
                 }
             });
 
+            if (lostMeanwhile || newer is not null)
+            {
+                _log.LogInformation("{Path} was taken by another device while its upload completed; giving up the local copy.", path);
+                if (Store.GetNode(MountId, nodeId) is { } recorded)
+                {
+                    await HandleLeaseLostAsync(recorded, newer, ct).ConfigureAwait(false);
+                }
+
+                return false;
+            }
+
             if (!unchanged)
             {
                 _workSignal.Set();
             }
+
+            return true;
         }, ct).ConfigureAwait(false);
     }
 }

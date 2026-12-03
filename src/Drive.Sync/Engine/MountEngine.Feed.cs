@@ -262,7 +262,7 @@ internal sealed partial class MountEngine
                 {
                     // Noted whatever state the file is in: a placeholder whose download already holds a grant ignores the
                     // notice below, and only this lets the download see that its grant is gone.
-                    _revokedUpTo.AddOrUpdate(lost, lostGeneration, (_, known) => Math.Max(known, lostGeneration));
+                    Store.NoteLeaseLost(MountId, lost, lostGeneration);
                 }
 
                 if (change.TargetDeviceId == _ctx.DeviceId && change.NodeId is { } revoked
@@ -548,8 +548,14 @@ internal sealed partial class MountEngine
 
             case NodeState.Uploading:
                 // The lease went while an upload was being prepared. Written on the row, so the upload (and a restart of
-                // it) knows before it declares that this edit was made without the lease.
+                // it) knows before it declares that this edit was made without the lease. A newer version is kept on its
+                // own: the upload's completion rewrites the row, and must still find it.
                 Store.SetState(MountId, row.NodeId, NodeState.Uploading, LeaseLostMarker);
+                if (newer is not null && newer.Number > (Store.GetRemoteNewer(MountId, row.NodeId)?.Number ?? 0))
+                {
+                    Store.SetRemoteNewer(MountId, row.NodeId, newer);
+                }
+
                 return;
 
             case NodeState.Conflict:

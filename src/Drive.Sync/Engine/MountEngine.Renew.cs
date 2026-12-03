@@ -11,6 +11,70 @@ internal sealed partial class MountEngine
 {
     private readonly Signal _renewSignal = new();
 
+    /// <summary>
+    /// Whether another device held the file between this device's last recorded grant and the grant just received
+    /// (which the caller has not recorded yet). The answer may name the old holder; when it does not, a generation other
+    /// than the one this device believed it still held (unexpired) says the same. A lease that had lapsed by its own time
+    /// is not counted: the server's sweep takes those back with nobody else involved. A grant route that can take a lease
+    /// over hands this device a lease that was someone else's a moment ago, so what it holds locally is judged as content
+    /// made without the lease.
+    /// </summary>
+    private bool LeaseTakenMeanwhile(NodeId nodeId, LeaseInfo? granted)
+    {
+        if (granted is null)
+        {
+            return false;
+        }
+
+        if (granted.PreviousHolder is { } previous && previous != _ctx.DeviceId)
+        {
+            return true;
+        }
+
+        var held = Store.GetLeaseGeneration(MountId, nodeId);
+        return granted.Generation > 0 && held > 0 && granted.Generation != held
+            && Store.GetLeaseUntil(MountId, nodeId) > _ctx.NowMs;
+    }
+
+    /// <summary>
+    /// A lease came back to this device after another device held it. A copy that still is the content this device last
+    /// synced is the file as it was and stays, under the new grant. A copy edited meanwhile was edited without the lease:
+    /// it becomes a conflict copy, uploaded as a new file, and the lease that was taken back for it is let go again.
+    /// The caller holds the tree lock.
+    /// </summary>
+    private async Task<bool> KeepCopyAfterTakeoverAsync(NodeId nodeId, LeaseInfo granted, CancellationToken ct)
+    {
+        if (Store.GetNode(MountId, nodeId) is not { Kind: NodeKind.File, State: NodeState.Hot } row
+            || Store.GetPath(MountId, nodeId) is not { } path)
+        {
+            return false;
+        }
+
+        var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+        if (local.Exists && local.IsMaterialized && local.IsDirty)
+        {
+            var (chunks, _) = await HashWithGenerationAsync(path, ct).ConfigureAwait(false);
+            if (row.VersionNumber == 0 || chunks.Hash != row.Hash)
+            {
+                _log.LogInformation("{Path} was edited while another device held its lease; keeping the edit as a conflict copy.", path);
+                await ConflictCopyAsync(row, granted.Version, ct).ConfigureAwait(false);
+                try
+                {
+                    await Api.ReleaseLeaseAsync(nodeId, ct).ConfigureAwait(false);
+                }
+                catch (DriveApiException ex)
+                {
+                    _log.LogWarning(ex, "Could not release the lease on {Path}; it will expire.", path);
+                }
+
+                return false;
+            }
+        }
+
+        RememberLease(nodeId, granted.ExpiresAt, granted.Generation);
+        return true;
+    }
+
     private void RememberLease(NodeId nodeId, DateTimeOffset? expiresAt, long generation = 0)
     {
         Store.SetLeaseUntil(MountId, nodeId, expiresAt?.ToUnixTimeMilliseconds() ?? 0);
@@ -58,9 +122,16 @@ internal sealed partial class MountEngine
 
         var renewed = 0;
         var horizon = _ctx.NowMs + (long)_ctx.Options.LeaseRenewBefore.TotalMilliseconds;
+
+        // Each file is asked about once a pass: a lease the server grants for less than the renewal window would
+        // otherwise still be due after its renewal, and the pass would never end.
+        var asked = new HashSet<NodeId>();
         while (!ct.IsCancellationRequested)
         {
-            var due = Store.ListHotFilesLeaseDueBefore(MountId, horizon, _ctx.Options.LeaseBatchSize);
+            var due = Store.ListHotFilesLeaseDueBefore(MountId, horizon, _ctx.Options.LeaseBatchSize + asked.Count)
+                .Where(r => asked.Add(r.NodeId))
+                .Take(_ctx.Options.LeaseBatchSize)
+                .ToList();
             if (due.Count == 0)
             {
                 return renewed;
@@ -75,6 +146,17 @@ internal sealed partial class MountEngine
                 var item = response.Items[i];
                 if (item.Lease is { } lease && (lease.Version is not { } newer || newer.Number <= row.VersionNumber))
                 {
+                    if (LeaseTakenMeanwhile(row.NodeId, lease))
+                    {
+                        // Renewing took the lease back from another device; what is on disk is judged before it is owned.
+                        if (await WithTreeLockAsync(() => KeepCopyAfterTakeoverAsync(row.NodeId, lease, ct), ct).ConfigureAwait(false))
+                        {
+                            renewed++;
+                        }
+
+                        continue;
+                    }
+
                     RememberLease(row.NodeId, lease.ExpiresAt, lease.Generation);
                     renewed++;
                     continue;
