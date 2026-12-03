@@ -214,7 +214,7 @@ public sealed class CrossProcessRefreshTests
         await using var again = await new FileTokenStore(path).LockRefreshAsync(TimeSpan.FromSeconds(1), CancellationToken.None);
     }
 
-    [MacOsFact]
+    [KeychainFact]
     public async Task The_keychain_store_serialises_refreshes_through_its_own_lock_file()
     {
         using var dir = new TempDirectory();
@@ -233,7 +233,7 @@ public sealed class CrossProcessRefreshTests
         }
         finally
         {
-            first.Clear();
+            KeychainCall.Run(first.Clear);
         }
     }
 

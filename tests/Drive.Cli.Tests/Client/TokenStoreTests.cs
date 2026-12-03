@@ -90,28 +90,28 @@ public sealed class TokenStoreTests
         Assert.DoesNotContain("refresh-secret", Sample.ToString());
     }
 
-    [MacOsFact]
+    [KeychainFact]
     public void Keychain_store_round_trips_and_cleans_up_after_itself()
     {
         var service = $"dev.drivesync.test.{Guid.NewGuid():N}";
         var store = new KeychainTokenStore(service, Path.Combine(Path.GetTempPath(), service + ".lock"));
         try
         {
-            Assert.Null(store.Load());
+            Assert.Null(KeychainCall.Run(store.Load));
 
-            store.Save(Sample);
-            Assert.Equal(Sample, store.Load());
+            KeychainCall.Run(() => store.Save(Sample));
+            Assert.Equal(Sample, KeychainCall.Run(store.Load));
 
             var replacement = Sample with { AccessToken = "rotated", RefreshToken = "rotated-refresh" };
-            store.Save(replacement);
-            Assert.Equal(replacement, store.Load());
+            KeychainCall.Run(() => store.Save(replacement));
+            Assert.Equal(replacement, KeychainCall.Run(store.Load));
 
-            store.Clear();
-            Assert.Null(store.Load());
+            KeychainCall.Run(store.Clear);
+            Assert.Null(KeychainCall.Run(store.Load));
         }
         finally
         {
-            store.Clear();
+            KeychainCall.Run(store.Clear);
         }
     }
 
@@ -182,23 +182,23 @@ public sealed class TokenStoreTests
         Assert.Contains(hint, message);
     }
 
-    [MacOsFact]
+    [KeychainFact]
     public async Task Concurrent_keychain_writes_from_several_processes_worth_of_threads_never_fail_or_mix_values()
     {
         var service = $"dev.drivesync.test.{Guid.NewGuid():N}";
         var store = new KeychainTokenStore(service, Path.Combine(Path.GetTempPath(), service + ".lock"));
         try
         {
-            await Task.WhenAll(Enumerable.Range(0, 12).Select(i => Task.Run(() => store.Save(Sample with { AccessToken = $"token-{i}" }))));
+            await Task.WhenAll(Enumerable.Range(0, 12).Select(i => Task.Run(() => KeychainCall.Run(() => store.Save(Sample with { AccessToken = $"token-{i}" })))));
 
-            var stored = store.Load();
+            var stored = KeychainCall.Run(store.Load);
             Assert.NotNull(stored);
             Assert.StartsWith("token-", stored.AccessToken, StringComparison.Ordinal);
             Assert.Equal(Sample.RefreshToken, stored.RefreshToken);
         }
         finally
         {
-            store.Clear();
+            KeychainCall.Run(store.Clear);
         }
     }
 }
