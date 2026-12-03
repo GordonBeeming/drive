@@ -271,8 +271,8 @@ public sealed class LaunchAgentTests
 
         await installer.InstallAsync(new ServiceInstallRequest("/opt/drive", null), CancellationToken.None);
 
-        Assert.False(File.Exists(options.Paths.ServiceLogFile));
-        Assert.True(File.Exists(options.Paths.ServiceLogFile + ".1"));
+        Assert.Equal(0, new FileInfo(options.Paths.ServiceLogFile).Length);
+        Assert.Equal(LogRotation.DefaultMaxBytes, new FileInfo(options.Paths.ServiceLogFile + ".1").Length);
     }
 
     [Fact]
@@ -358,5 +358,155 @@ public sealed class LaunchAgentTests
         Assert.Contains("not supported yet", windowsError.Message);
         Assert.Contains("Windows", windowsError.Message);
         Assert.IsType<MacOsServiceInstaller>(ServiceInstallerFactory.Create(HostPlatform.MacOs, linux, "x", home.Root, new ScriptedRunner()));
+    }
+
+    private static readonly string[] AwkwardPaths =
+    [
+        "/Users/jo smith/Library/Application Support/drive & co/drive",
+        "/tmp/a<b>c/\"quoted\"/it's/drive",
+        "/tmp/ünïcödé/日本語/drive",
+    ];
+
+    [Fact]
+    public void Awkward_paths_survive_a_round_trip_through_the_plist()
+    {
+        foreach (var path in AwkwardPaths)
+        {
+            var plist = LaunchAgentPlist.Render(
+                "dev.drivesync.test",
+                [path, "service", "run"],
+                path + ".log",
+                path,
+                new Dictionary<string, string> { ["DRIVE_STATE_DIR"] = path });
+
+            var document = System.Xml.Linq.XDocument.Parse(plist);
+            var values = document.Descendants("string").Select(e => e.Value).ToList();
+            Assert.Contains(path, values);
+            Assert.Equal(path, document.Descendants("key").First(k => k.Value == "DRIVE_STATE_DIR").ElementsAfterSelf().First().Value);
+        }
+    }
+
+    [MacOsFact]
+    public async Task The_system_plist_linter_accepts_a_plist_with_awkward_paths()
+    {
+        using var dir = new TempDirectory();
+        var file = dir.Combine("test.plist");
+        await File.WriteAllTextAsync(file, LaunchAgentPlist.Render(
+            "dev.drivesync.test", [AwkwardPaths[0], "service", "run"], AwkwardPaths[1] + ".log", AwkwardPaths[2], new Dictionary<string, string> { ["K"] = AwkwardPaths[1] }));
+
+        var result = await new ProcessRunner().RunAsync("plutil", ["-lint", file], CancellationToken.None);
+
+        Assert.True(result.Succeeded, result.Summary);
+    }
+
+    [Fact]
+    public void A_control_character_in_a_path_is_refused_because_xml_cannot_hold_it()
+    {
+        var ex = Assert.Throws<ServiceInstallException>(() => LaunchAgentPlist.Render(
+            "dev.drivesync.test", ["/tmp/bad\npath/drive", "service", "run"], "/tmp/log", "/tmp", new Dictionary<string, string>()));
+
+        Assert.Contains("control character", ex.Message);
+    }
+
+    [UnixFact]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public async Task The_log_folder_and_file_are_private_to_the_user_before_launchd_writes_to_them()
+    {
+        using var home = new TempDirectory();
+        var runner = new ScriptedRunner().Script("print", NotLoaded).Script("bootstrap", Ok);
+        var (installer, options) = Create(home, runner);
+
+        await installer.InstallAsync(new ServiceInstallRequest("/opt/drive", null), CancellationToken.None);
+
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(options.Paths.ServiceLogFile));
+        Assert.Equal(
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+            File.GetUnixFileMode(options.Paths.LogsDirectory));
+    }
+
+    [UnixFact]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public async Task An_existing_world_readable_log_is_tightened_on_start()
+    {
+        using var home = new TempDirectory();
+        var binary = home.Combine("drive");
+        await File.WriteAllTextAsync(binary, "x");
+        var runner = new ScriptedRunner().Script("print", Loaded).Script("kickstart", Ok);
+        var (installer, options) = Create(home, runner);
+        Directory.CreateDirectory(options.LaunchAgentsDirectory);
+        Directory.CreateDirectory(options.Paths.LogsDirectory);
+        await File.WriteAllTextAsync(options.PlistPath, LaunchAgentPlist.Render(options.Label, [binary, "service", "run"], "/tmp/l", "/tmp", new Dictionary<string, string>()));
+        await File.WriteAllTextAsync(options.Paths.ServiceLogFile, "old");
+        File.SetUnixFileMode(options.Paths.ServiceLogFile, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+
+        await installer.StartAsync(CancellationToken.None);
+
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(options.Paths.ServiceLogFile));
+    }
+
+    [Fact]
+    public async Task Start_and_status_notice_that_the_binary_the_plist_names_has_moved()
+    {
+        using var home = new TempDirectory();
+        var runner = new ScriptedRunner().Script("print", Loaded).Script("kickstart", Ok);
+        var (installer, options) = Create(home, runner);
+        Directory.CreateDirectory(options.LaunchAgentsDirectory);
+        var gone = home.Combine("Cellar", "drive", "0.1.0", "drive");
+        await File.WriteAllTextAsync(options.PlistPath, LaunchAgentPlist.Render(options.Label, [gone, "service", "run"], "/tmp/l", "/tmp", new Dictionary<string, string>()));
+
+        var ex = await Assert.ThrowsAsync<ServiceInstallException>(() => installer.StartAsync(CancellationToken.None));
+        var status = await installer.GetStatusAsync(CancellationToken.None);
+
+        Assert.Contains("no longer exists", ex.Message);
+        Assert.Contains("drive service install", ex.Message);
+        Assert.Equal(gone, status.BinaryPath);
+        Assert.False(status.BinaryExists);
+        Assert.DoesNotContain(runner.Calls, c => c.StartsWith("kickstart", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Copy_truncate_keeps_a_log_that_another_process_has_open_and_appends_to()
+    {
+        using var dir = new TempDirectory();
+        var log = dir.Combine("service.log");
+        using var writer = new FileStream(log, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+
+        // launchd opens the log O_APPEND (checked against a real job), so every write lands at the current end.
+        // .NET's append mode only seeks once, so the seek is repeated here to behave the same way.
+        void Append(ReadOnlySpan<byte> bytes)
+        {
+            writer.Seek(0, SeekOrigin.End);
+            writer.Write(bytes);
+            writer.Flush();
+        }
+
+        Append(new byte[200]);
+
+        Assert.True(LogRotation.CopyTruncateIfNeeded(log, maxBytes: 100, keep: 2));
+        Append("after"u8);
+
+        Assert.Equal(200, new FileInfo(log + ".1").Length);
+        Assert.Equal("after", File.ReadAllText(log));
+        Assert.False(LogRotation.CopyTruncateIfNeeded(log, maxBytes: 100));
+    }
+
+    [Fact]
+    public async Task Start_leaves_the_log_of_a_running_job_alone_and_rotates_an_unloaded_one()
+    {
+        using var home = new TempDirectory();
+        var binary = home.Combine("drive");
+        await File.WriteAllTextAsync(binary, "x");
+        var runner = new ScriptedRunner().Script("print", Loaded, NotLoaded).Script("kickstart", Ok).Script("bootstrap", Ok);
+        var (installer, options) = Create(home, runner);
+        Directory.CreateDirectory(options.LaunchAgentsDirectory);
+        Directory.CreateDirectory(options.Paths.LogsDirectory);
+        await File.WriteAllTextAsync(options.PlistPath, LaunchAgentPlist.Render(options.Label, [binary, "service", "run"], "/tmp/l", "/tmp", new Dictionary<string, string>()));
+        await File.WriteAllBytesAsync(options.Paths.ServiceLogFile, new byte[LogRotation.DefaultMaxBytes]);
+
+        await installer.StartAsync(CancellationToken.None);
+        Assert.False(File.Exists(options.Paths.ServiceLogFile + ".1"));
+
+        await installer.StartAsync(CancellationToken.None);
+        Assert.True(File.Exists(options.Paths.ServiceLogFile + ".1"));
     }
 }

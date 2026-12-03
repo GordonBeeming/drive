@@ -15,8 +15,9 @@ cd "$root"
 ARCHS="${ARCHS:-arm64 x86_64}"
 DERIVED_DATA="${DERIVED_DATA:-$root/build/xcode}"
 
-# Local.xcconfig is where the macos project reads the team id from. Start from the committed example so
-# any other keys it defines keep their values; a later assignment wins in an xcconfig.
+# Local.xcconfig is where the macos project reads its team id from, as DRIVE_TEAM_ID: the signing team,
+# the app group (<team>.dev.drivesync) and the extension's document group are all derived from it. Start
+# from the committed example so any other keys keep their values; a later assignment wins in an xcconfig.
 if [[ -f macos/Local.xcconfig.example && ! -f macos/Local.xcconfig ]]; then
   cp macos/Local.xcconfig.example macos/Local.xcconfig
 fi
@@ -25,10 +26,21 @@ if [[ -n "${TEAM_ID:-}" ]]; then
     echo "macos-build-app: TEAM_ID is not a 10 character Apple team id" >&2
     exit 65
   fi
-  printf '\nDEVELOPMENT_TEAM = %s\n' "$TEAM_ID" >> macos/Local.xcconfig
+  printf '\nDRIVE_TEAM_ID = %s\n' "$TEAM_ID" >> macos/Local.xcconfig
 fi
 
 (cd macos && xcodegen generate --quiet)
+
+# The group the app and the extension are signed with must belong to the signing team, or the sandboxed
+# extension cannot reach the daemon's socket. Fail here, not on a user's Mac.
+if [[ -n "${TEAM_ID:-}" ]]; then
+  group="$(xcodebuild -project macos/Drive.xcodeproj -target Drive -configuration Release -showBuildSettings -json |
+    jq -r '.[0].buildSettings.DRIVE_APP_GROUP // empty')"
+  if [[ "$group" != "${TEAM_ID}.dev.drivesync" ]]; then
+    echo "macos-build-app: DRIVE_APP_GROUP is '${group}', expected '${TEAM_ID}.dev.drivesync'" >&2
+    exit 1
+  fi
+fi
 
 extra=()
 [[ -n "${VERSION:-}" ]] && extra+=("MARKETING_VERSION=$VERSION")

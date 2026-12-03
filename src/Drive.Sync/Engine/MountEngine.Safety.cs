@@ -222,6 +222,23 @@ internal sealed partial class MountEngine
             return 0;
         }
 
+        if (pass.Confirmed is null && _hold is { } current)
+        {
+            // While deletions are held, more of them join the hold instead of being judged one pass at a time, so a loss
+            // that arrives piece by piece cannot leak through after the first piece was held. A whole-tree look sees
+            // everything still missing, so it replaces the held set; a live pass adds to it.
+            var joined = pass.FullScan
+                ? top
+                : top.Concat(current.Top
+                        .Where(id => !ids.Contains(id))
+                        .Select(id => (Row: Store.GetNode(MountId, id), Path: Store.GetPath(MountId, id)))
+                        .Where(h => h.Row is not null && h.Path is not null)
+                        .Select(h => (h.Row!, h.Path!)))
+                    .ToList();
+            Hold(joined, "more went missing while deletions were held");
+            return 0;
+        }
+
         // A confirmed set is applied as it was shown; anything missing beyond it is judged on its own.
         var confirmed = pass.Confirmed is { } set ? top.Where(m => set.Contains(m.Row.NodeId)).ToList() : [];
         var rest = top.Except(confirmed).ToList();
@@ -243,7 +260,7 @@ internal sealed partial class MountEngine
                 Store.DeleteNodes(MountId, rows.Select(r => r.NodeId));
                 if (reachedServer)
                 {
-                    Store.Enqueue(MountId, TransferKind.Delete, row.NodeId, 1, _ctx.NowMs);
+                    Store.Enqueue(MountId, TransferKind.Delete, row.NodeId, 1, _ctx.NowMs, FreedKey(row.ParentId, row.Name));
                 }
             });
         }
@@ -443,13 +460,8 @@ internal sealed partial class MountEngine
     // ---- names this file system cannot tell apart ----
 
     /// <summary>A sibling, other than <paramref name="self"/>, whose name is the same file here as <paramref name="name"/>.</summary>
-    private NodeRow? FindTwin(NodeId parentId, string name, NodeId self)
-    {
-        var key = _adapter.NameKey(name);
-        return Store.ListChildren(MountId, parentId).FirstOrDefault(c =>
-            c.NodeId != self && c.State != NodeState.Collided && !string.Equals(c.Name, name, StringComparison.Ordinal)
-            && string.Equals(_adapter.NameKey(c.Name), key, StringComparison.Ordinal));
-    }
+    private NodeRow? FindTwin(NodeId parentId, string name, NodeId self) =>
+        Store.FindByNameKey(MountId, parentId, _adapter.NameKey(name), name, self);
 
     private void LogCollided(string path, NodeRow twin)
     {

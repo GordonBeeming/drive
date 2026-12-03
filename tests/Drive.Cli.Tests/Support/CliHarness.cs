@@ -162,6 +162,26 @@ internal sealed class CliHarness : IDisposable
         TimeZone = TimeZoneInfo.Utc,
     };
 
+    /// <summary>The same context with credentials kept in another store, such as a file shared with a second client.</summary>
+    public CliContext ContextWith(ITokenStore tokens)
+    {
+        var c = Context;
+        return new CliContext
+        {
+            Console = c.Console,
+            Paths = c.Paths,
+            Tokens = tokens,
+            Config = c.Config,
+            Environment = c.Environment,
+            CreateApi = c.CreateApi,
+            ConnectDaemon = c.ConnectDaemon,
+            CreateServiceInstaller = c.CreateServiceInstaller,
+            MachineName = c.MachineName,
+            PlatformName = c.PlatformName,
+            TimeZone = c.TimeZone,
+        };
+    }
+
     public async Task<int> RunAsync(params string[] args) => await DriveCli.RunAsync(args, Context, CancellationToken.None);
 
     public void Dispose() => _state.Dispose();

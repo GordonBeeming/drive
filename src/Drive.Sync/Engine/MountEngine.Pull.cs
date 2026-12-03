@@ -61,7 +61,16 @@ internal sealed partial class MountEngine
     {
         var wasPlaceholder = node.State == NodeState.Placeholder;
         var version = lease.Version;
+
+        // Recorded before the download starts: a revocation of an older grant that arrives meanwhile is then stale,
+        // not the loss of the lease this download runs under.
+        if (lease.Generation > 0)
+        {
+            Store.SetLeaseGeneration(MountId, node.NodeId, lease.Generation);
+        }
+
         _revokedWhileBusy.TryRemove(node.NodeId, out _);
+        _hydratingVersion[node.NodeId] = version?.Number ?? 0;
         if (wasPlaceholder)
         {
             Store.SetState(MountId, node.NodeId, NodeState.Hydrating);
@@ -166,6 +175,7 @@ internal sealed partial class MountEngine
                         version?.Hash ?? default, version?.Size ?? 0, _ctx.NowMs);
                     Store.ReplaceChunks(MountId, node.NodeId, list?.Chunks ?? []);
                 });
+                RememberLease(node.NodeId, IsReader ? null : lease.ExpiresAt, lease.Generation);
             }, ct).ConfigureAwait(false);
         }
         catch
@@ -179,6 +189,7 @@ internal sealed partial class MountEngine
         }
         finally
         {
+            _hydratingVersion.TryRemove(node.NodeId, out _);
             DeleteQuietly(temp);
         }
     }

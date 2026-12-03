@@ -3,6 +3,7 @@ using Drive.Contracts;
 using Drive.Contracts.Mounts;
 using Drive.Contracts.Nodes;
 using Drive.Sync.Control;
+using Drive.Sync.Platform;
 using Drive.Sync.Tests.Fakes;
 
 namespace Drive.Sync.Tests;
@@ -473,36 +474,6 @@ public sealed class SafetyTests : IAsyncLifetime
     // ---- round 2 ----
 
     [Fact]
-    public async Task A_small_live_mount_whose_folder_goes_away_deletes_nothing()
-    {
-        _a = await StartAsync("a");
-        await UploadedAsync(_a, ("one.txt", TestDevice.Random(100, 1)), ("two.txt", TestDevice.Random(100, 2)), ("dir/three.txt", TestDevice.Random(100, 3)));
-        CountDeletes();
-        var seen = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
-        _a.Adapters!.Latest!.OnState = (path, state) =>
-        {
-            if (!state.Exists)
-            {
-                seen[path] = state.Unavailable;
-            }
-        };
-
-        Directory.Move(_a.Root, _a.Root + ".away");
-
-        await TestDevice.EventuallyAsync(
-            () => seen.TryGetValue("one.txt", out var u1) && u1 && seen.TryGetValue("two.txt", out var u2) && u2,
-            "the engine to look at the files and find them unavailable, not deleted");
-        Assert.Equal(0, Volatile.Read(ref _deletes));
-        Assert.Equal(0, StatusOf(_a).QueueDepth);
-
-        Directory.Move(_a.Root + ".away", _a.Root);
-        _a.Write("one.txt", TestDevice.Random(50, 4));
-        await TestDevice.EventuallyAsync(() => VersionOf("one.txt") == 2, "syncing to carry on once the folder is back");
-        Assert.Equal(0, Volatile.Read(ref _deletes));
-        Assert.Equal(1, VersionOf("dir/three.txt"));
-    }
-
-    [Fact]
     public async Task A_mount_folder_swapped_for_an_unmarked_copy_holds_even_one_deletion()
     {
         _a = await StartAsync("a");
@@ -604,6 +575,145 @@ public sealed class SafetyTests : IAsyncLifetime
         await TestDevice.EventuallyAsync(() => VersionOf("race.txt") == 2, "the second save to be uploaded as the next version");
         Assert.Equal(second, _server.ReadFile(_mount.Id, "race.txt"));
         await _a.EventuallyStateAsync("race.txt", "hot");
+    }
+
+    // ---- round 2, the running daemon (fable N1) ----
+
+    private async Task<(string, byte[])[]> ManyAsync(int count)
+    {
+        var files = Enumerable.Range(0, count).Select(i => ($"d{i % 4}/f{i}.txt", TestDevice.Random(64, 1000 + i))).ToArray();
+        await UploadedAsync(_a, files);
+        return files;
+    }
+
+    [Theory]
+    [InlineData(6)]
+    [InlineData(130)]
+    public async Task A_running_mount_whose_folder_is_removed_deletes_nothing(int count)
+    {
+        _a = await StartAsync("a");
+        var files = await ManyAsync(count);
+        CountDeletes();
+        var unavailable = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>();
+        _a.Adapters!.Latest!.OnState = (path, state) =>
+        {
+            if (state.Unavailable)
+            {
+                unavailable[path] = 0;
+            }
+        };
+
+        Directory.Move(_a.Root, _a.Root + ".ejected");
+
+        // The adapter's own scan posts nothing while the root is gone; a watcher may still report every file as
+        // deleted. Report them the way it would, so the engine certainly looks.
+        foreach (var (path, _) in files)
+        {
+            await _a.Adapters.Latest.Sink!.ReportAsync(new LocalEvent(LocalEventKind.Deleted, path), CancellationToken.None);
+        }
+
+        await TestDevice.EventuallyAsync(() => files.All(f => unavailable.ContainsKey(f.Item1)), "the engine to look and find every file unavailable");
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.Equal(0, StatusOf(_a).QueueDepth);
+
+        Directory.Move(_a.Root + ".ejected", _a.Root);
+        _a.Write(files[1].Item1, TestDevice.Random(32, 7));
+        await TestDevice.EventuallyAsync(() => VersionOf(files[1].Item1) == 2, "syncing to carry on once the folder is back");
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.All(files, f => Assert.Equal(f.Item1 == files[1].Item1 ? 2 : 1, VersionOf(f.Item1)));
+    }
+
+    [Theory]
+    [InlineData(6)]
+    [InlineData(130)]
+    public async Task A_running_mount_whose_folder_is_replaced_by_an_empty_one_holds_every_deletion(int count)
+    {
+        _a = await StartAsync("a");
+        var files = await ManyAsync(count);
+        CountDeletes();
+
+        Directory.Move(_a.Root, _a.Root + ".old");
+        Directory.CreateDirectory(_a.Root);
+
+        await TestDevice.EventuallyAsync(() => StatusOf(_a).State == "paused", "the deletions to be held");
+        Assert.Contains("does not carry this mount's mark", StatusOf(_a).Error, StringComparison.Ordinal);
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.All(files, f => Assert.Equal(1, VersionOf(f.Item1)));
+    }
+
+    [Fact]
+    public async Task A_restart_after_an_evict_stopped_with_the_file_moved_aside_puts_it_back_and_changes_nothing_on_the_server()
+    {
+        _a = await StartAsync("a");
+        var content = TestDevice.Random(900, 9);
+        await UploadedAsync(_a, ("e.txt", content));
+        await _a.StopDaemonAsync();
+
+        // What a kill between "move the old file aside" and "rename the placeholder in" leaves: the clean copy under a
+        // private name, its journal row, and nothing at the path.
+        var aside = ".drive-tmp-" + Guid.NewGuid().ToString("N");
+        var info = new FileInfo(_a.PathOf("e.txt"));
+        var (length, mtime) = (info.Length, info.LastWriteTimeUtc.Ticks);
+        File.Move(_a.PathOf("e.txt"), _a.PathOf(aside));
+        using (var index = new Drive.Sync.Folder.FolderIndex(Path.Combine(_a.StateDirectory, "mounts", _mount.Id.ToString(), "folder-index.db")))
+        {
+            index.AddAside(aside, "e.txt", length, mtime);
+        }
+
+        CountDeletes();
+        var intents = _server.IntentsDeclared;
+        await _a.RestartAsync();
+
+        await _a.EventuallyStateAsync("e.txt", "hot");
+        Assert.Equal(content, _a.Read("e.txt"));
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.Equal(intents, _server.IntentsDeclared);
+        Assert.Equal(1, VersionOf("e.txt"));
+        Assert.False(File.Exists(_a.PathOf(aside)));
+    }
+
+    [Fact]
+    public async Task A_delete_waiting_for_the_write_gate_is_not_sent_when_the_root_goes_while_it_waits()
+    {
+        _a = await StartAsync("a", o => o.RootRecheckInterval = TimeSpan.FromSeconds(1));
+        await UploadedAsync(_a, ("top.txt", TestDevice.Random(100, 3)), ("keep.txt", TestDevice.Random(100, 4)));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gateHeld = 0;
+        _server.Hook = async (_, call, ct) =>
+        {
+            if (call == "DeleteNodeAsync")
+            {
+                Interlocked.Increment(ref _deletes);
+            }
+            else if (call == "DeclareIntentsAsync" && Interlocked.Exchange(ref gateHeld, 1) == 0)
+            {
+                // The engine's write to the mount is in flight, and holds the gate until this returns.
+                await release.Task.WaitAsync(ct);
+            }
+        };
+        _a.Write("busy.txt", TestDevice.Random(100, 5));
+        await TestDevice.EventuallyAsync(() => Volatile.Read(ref gateHeld) == 1, "the gate to be held by an upload");
+
+        File.Delete(_a.PathOf("top.txt"));
+        await TestDevice.EventuallyAsync(() => StatusOf(_a).QueueDepth >= 2, "the delete to be queued behind the held gate");
+        // The folder loses its identity marker, which is how the engine tells a mount folder from a stand-in; the files stay.
+        var marker = Path.Combine(_a.Root, ".drive-mount-id");
+        var markerBytes = File.ReadAllBytes(marker);
+        File.Delete(marker);
+        release.SetResult();
+
+        // The upload that held the gate finishes; the delete then has its turn, finds the root gone, and stays queued.
+        await TestDevice.EventuallyAsync(
+            () => Volatile.Read(ref _deletes) > 0 || (VersionOf("busy.txt") == 1 && StatusOf(_a).QueueDepth == 1),
+            "the held upload to finish and the delete to have been refused",
+            context: () => $"state {StatusOf(_a).State}, queue {StatusOf(_a).QueueDepth}, deletes {Volatile.Read(ref _deletes)}");
+        Assert.Equal(0, Volatile.Read(ref _deletes));
+        Assert.Equal(1, VersionOf("top.txt"));
+
+        // The delete is waited out, not dropped: it goes once the root is back and vouches for it.
+        File.WriteAllBytes(marker, markerBytes);
+        await TestDevice.EventuallyAsync(() => _server.Find(_mount.Id, "top.txt") is null, "the delete to go once the root is back");
+        Assert.Equal(1, VersionOf("keep.txt"));
     }
 }
 

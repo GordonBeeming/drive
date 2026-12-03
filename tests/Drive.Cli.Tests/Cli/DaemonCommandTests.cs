@@ -49,7 +49,7 @@ public sealed class DaemonCommandTests
 
         Assert.Equal(0, await cli.RunAsync("status"));
 
-        Assert.Contains("session expired (The refresh token was revoked.)", cli.Console.StdOut);
+        Assert.Contains("signed out: The refresh token was revoked. Run \'drive login\'.", cli.Console.StdOut);
     }
 
     [Fact]
@@ -221,6 +221,7 @@ public sealed class DaemonCommandTests
     [Theory]
     [InlineData("rule", "set", "work")]
     [InlineData("rule", "set", "work", "--cold-after", "-3")]
+    [InlineData("rule", "set", "work", "--cold-after", "999999999")]
     public async Task Rule_set_refuses_an_empty_or_nonsense_change(params string[] args)
     {
         using var cli = new CliHarness();

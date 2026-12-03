@@ -33,6 +33,45 @@ internal sealed partial class MountEngine
     // batch is halved.
     private const long RequestBudgetBytes = 6L * 1024 * 1024;
 
+    private static readonly TimeSpan SlowCall = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan QuickCall = TimeSpan.FromSeconds(2);
+
+    /// <summary>Items per batch call right now: between 10 and the API's limit, adapted to how fast calls are answered.</summary>
+    private int BatchCap => Math.Clamp(Volatile.Read(ref _batchCap), 10, DriveLimits.BatchIntentsMax);
+
+    /// <summary>
+    /// Runs one write to the mount on its own: the API serialises writes per mount, so sending another while one is in
+    /// flight only makes it queue on the server. When <paramref name="items"/> is given the call's duration moves the batch size.
+    /// </summary>
+    private async Task<T> MountWriteAsync<T>(Func<Task<T>> call, int items, CancellationToken ct, bool urgent = false)
+    {
+        // A call for a handful of files, or any single write, is what a person is waiting for: it goes ahead of queued batches.
+        await _mountWrites.WaitAsync(urgent || items <= 5, ct).ConfigureAwait(false);
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
+        {
+            return await call().ConfigureAwait(false);
+        }
+        finally
+        {
+            var took = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            if (items > 0)
+            {
+                var cap = BatchCap;
+                if (took > SlowCall)
+                {
+                    Volatile.Write(ref _batchCap, Math.Max(10, cap / 2));
+                }
+                else if (took < QuickCall && items >= cap)
+                {
+                    Volatile.Write(ref _batchCap, Math.Min(DriveLimits.BatchIntentsMax, cap * 2));
+                }
+            }
+
+            _mountWrites.Release();
+        }
+    }
+
     private static long EstimateBytes(string name, int chunks) => 400 + (6L * name.Length) + (130L * chunks);
 
     private static bool IsTooLarge(DriveApiException ex) => ex.Code == ErrorCodes.LimitExceeded || ex.Status == 413;
@@ -53,6 +92,11 @@ internal sealed partial class MountEngine
 
         /// <summary>Whether this device held the file's lease: it had synced content for it before the edit.</summary>
         public bool HeldLease { get; init; }
+
+        /// <summary>When the lease the declare took lapses.</summary>
+        public DateTimeOffset? LeaseUntil { get; set; }
+
+        public long LeaseGeneration { get; set; }
 
         /// <summary>The journal says this edit's lease was taken from another device, so it goes to conflict recovery.</summary>
         public bool LeaseLost => Plan.LeaseLost;
@@ -141,7 +185,7 @@ internal sealed partial class MountEngine
 
         items = await CreateFoldersAsync(folderTransfers, items, state, ct).ConfigureAwait(false);
 
-        foreach (var group in GroupForUpload(items))
+        foreach (var group in GroupForUpload(items, BatchCap))
         {
             await UploadGroupAsync(group, state, ct).ConfigureAwait(false);
         }
@@ -269,12 +313,46 @@ internal sealed partial class MountEngine
         }
 
         var plan = LoadPlan(transfer.Id);
+        if (plan is { Declared: true } && (plan.Hash != chunks.Hash || plan.BaseVersion != node.VersionNumber))
+        {
+            // A session was declared for older bytes and its outcome may never have reached us: it may have committed.
+            // Find out before it is forgotten, so the new edit is based on what the server really has.
+            node = await SettlePriorSessionAsync(node, plan, ct).ConfigureAwait(false);
+        }
+
         if (plan is null || plan.Hash != chunks.Hash || plan.BaseVersion != node.VersionNumber)
         {
             plan = new UploadPlan(UploadSessionId.New(), node.VersionNumber, chunks.Hash, chunks.Size, ToRefs(chunks), false);
         }
 
         return new UploadItem(transfer, node, path, chunks, after, plan) { HeldLease = Store.GetChunks(MountId, node.NodeId).Count > 0 };
+    }
+
+    /// <summary>
+    /// Asks the server what became of an upload session this device declared and is about to replace. A session that
+    /// committed advances the file's base version here, without waiting for the feed to say so; one still open is
+    /// released so it does not hold the lease.
+    /// </summary>
+    private async Task<NodeRow> SettlePriorSessionAsync(NodeRow node, UploadPlan plan, CancellationToken ct)
+    {
+        try
+        {
+            var status = await Api.GetUploadAsync(plan.SessionId, ct).ConfigureAwait(false);
+            if (status is { State: UploadState.Committed, CommittedVersion: { } committed } && committed.Number > node.VersionNumber)
+            {
+                Store.SetServerVersion(MountId, node.NodeId, committed.Id, committed.Number, committed.Hash, committed.Size);
+            }
+            else if (status.State == UploadState.Open)
+            {
+                await Api.AbortUploadAsync(plan.SessionId, ct).ConfigureAwait(false);
+            }
+        }
+        catch (DriveApiException ex) when (ex.Code is ErrorCodes.NotFound or ErrorCodes.UploadExpired)
+        {
+            // The server no longer has the session; there is nothing to settle.
+        }
+
+        return Store.GetNode(MountId, node.NodeId) ?? node;
     }
 
     // ---- folders ----
@@ -317,7 +395,7 @@ internal sealed partial class MountEngine
                 .Select(x => x.Row ?? throw new InvalidOperationException())
                 .ToList();
             needed.Clear();
-            foreach (var slice in SliceByBytes(ordered))
+            foreach (var slice in SliceByBytes(ordered, BatchCap))
             {
                 var results = await CreateNodesSplitAsync(slice, ct).ConfigureAwait(false);
                 for (var i = 0; i < slice.Length; i++)
@@ -327,7 +405,7 @@ internal sealed partial class MountEngine
                     {
                         Store.SetRemoteCreated(MountId, slice[i].NodeId);
                     }
-                    else if (result.ErrorCode == ErrorCodes.NameConflict && TreeOpsPending(0))
+                    else if (result.ErrorCode == ErrorCodes.NameConflict && TreeOpsPending(slice[i], 0))
                     {
                         // A delete or rename still queued may be about to free the name; try again once it has run.
                         errors[slice[i].NodeId] = ErrorCodes.NameConflict;
@@ -388,14 +466,14 @@ internal sealed partial class MountEngine
         return usable;
     }
 
-    private static IEnumerable<NodeRow[]> SliceByBytes(IReadOnlyList<NodeRow> nodes)
+    private static IEnumerable<NodeRow[]> SliceByBytes(IReadOnlyList<NodeRow> nodes, int cap)
     {
         var slice = new List<NodeRow>();
         var bytes = 0L;
         foreach (var node in nodes)
         {
             var size = EstimateBytes(node.Name, 0);
-            if (slice.Count > 0 && (slice.Count >= DriveLimits.BatchNodesMax || bytes + size > RequestBudgetBytes))
+            if (slice.Count > 0 && (slice.Count >= Math.Min(cap, DriveLimits.BatchNodesMax) || bytes + size > RequestBudgetBytes))
             {
                 yield return [.. slice];
                 slice.Clear();
@@ -419,7 +497,7 @@ internal sealed partial class MountEngine
         {
             var request = new BatchCreateNodesRequest(
                 slice.Select(n => new CreateNodeRequest(n.NodeId, n.ParentId ?? RootId, n.Name, n.Kind)).ToList());
-            return [.. (await Api.CreateNodesAsync(MountId, request, ct).ConfigureAwait(false)).Items];
+            return [.. (await MountWriteAsync(() => Api.CreateNodesAsync(MountId, request, ct), slice.Length, ct).ConfigureAwait(false)).Items];
         }
         catch (DriveApiException ex) when (IsTooLarge(ex))
         {
@@ -437,7 +515,7 @@ internal sealed partial class MountEngine
 
     // ---- declare, send, commit ----
 
-    private static IEnumerable<List<UploadItem>> GroupForUpload(IReadOnlyList<UploadItem> items)
+    private static IEnumerable<List<UploadItem>> GroupForUpload(IReadOnlyList<UploadItem> items, int cap)
     {
         var group = new List<UploadItem>();
         var refs = 0;
@@ -447,7 +525,7 @@ internal sealed partial class MountEngine
         {
             var big = item.Chunks.Size >= LargeFileBytes;
             var itemBody = EstimateBytes(item.Node.Name, item.Plan.Chunks.Count);
-            var wouldOverflow = group.Count >= DriveLimits.BatchIntentsMax
+            var wouldOverflow = group.Count >= cap
                 || refs + item.Plan.Chunks.Count > DriveLimits.BatchChunkRefsMax
                 || bytes + item.Chunks.Size > BatchContentBytes
                 || body + itemBody > RequestBudgetBytes;
@@ -482,6 +560,18 @@ internal sealed partial class MountEngine
 
     private async Task UploadGroupAsync(List<UploadItem> group, BatchState state, CancellationToken ct)
     {
+        foreach (var lost in group.Where(i => i.HeldLease && Store.GetNode(MountId, i.Node.NodeId)?.Aux == LeaseLostMarker).ToList())
+        {
+            // The feed said this device's lease was taken before the edit was declared: it goes to a conflict copy.
+            await GiveUpLostLeaseAsync(lost, state, ct).ConfigureAwait(false);
+            group.Remove(lost);
+        }
+
+        if (group.Count == 0)
+        {
+            return;
+        }
+
         var request = new BatchDeclareIntentsRequest(
             group.Select(i => new BatchIntentItem(
                 i.Plan.SessionId,
@@ -494,7 +584,7 @@ internal sealed partial class MountEngine
         BatchDeclareIntentsResponse response;
         try
         {
-            response = await Api.DeclareIntentsAsync(MountId, request, ct).ConfigureAwait(false);
+            response = await MountWriteAsync(() => Api.DeclareIntentsAsync(MountId, request, ct), group.Count, ct).ConfigureAwait(false);
         }
         catch (DriveApiException ex) when (IsTooLarge(ex))
         {
@@ -527,6 +617,8 @@ internal sealed partial class MountEngine
                 }
 
                 item.Plan = item.Plan with { Declared = true };
+                item.LeaseUntil = result.Lease?.ExpiresAt;
+                item.LeaseGeneration = result.Lease?.Generation ?? 0;
                 accepted.Add(item);
                 continue;
             }
@@ -603,7 +695,7 @@ internal sealed partial class MountEngine
                 FinishDone(state, transfer);
                 break;
 
-            case ErrorCodes.NameConflict when TreeOpsPending(0):
+            case ErrorCodes.NameConflict when TreeOpsPending(item.Node, 0):
                 // A delete or rename still queued may be about to free the name.
                 FinishRetry(state, transfer, _ctx.NowMs + 200, false, code);
                 break;
@@ -811,10 +903,12 @@ internal sealed partial class MountEngine
         for (var round = 0; round <= ChunksMissingRounds && pending.Count > 0; round++)
         {
             var again = new List<(UploadItem Item, IReadOnlyList<ContentHash> Missing)>();
-            foreach (var slice in pending.Chunk(DriveLimits.BatchCommitMax))
+            foreach (var slice in pending.Chunk(Math.Min(BatchCap, DriveLimits.BatchCommitMax)))
             {
-                var response = await Api.CommitUploadsAsync(
-                    MountId, new BatchCommitRequest(slice.Select(i => i.Plan.SessionId).ToList()), ct).ConfigureAwait(false);
+                var response = await MountWriteAsync(
+                    () => Api.CommitUploadsAsync(MountId, new BatchCommitRequest(slice.Select(i => i.Plan.SessionId).ToList()), ct),
+                    slice.Length,
+                    ct).ConfigureAwait(false);
                 for (var i = 0; i < slice.Length; i++)
                 {
                     var item = slice[i];
@@ -822,6 +916,7 @@ internal sealed partial class MountEngine
                     if (result.Result is { } commit)
                     {
                         await FinishUploadAsync(item.Node.NodeId, commit.Version, item.Chunks, item.Snapshot, ct).ConfigureAwait(false);
+                        RememberLease(item.Node.NodeId, item.LeaseUntil, item.LeaseGeneration);
                         FinishDone(state, item.Transfer);
                     }
                     else if (result.ErrorCode == ErrorCodes.ChunksMissing && result.MissingChunks is { Count: > 0 } missing && round < ChunksMissingRounds)

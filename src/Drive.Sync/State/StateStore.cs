@@ -366,6 +366,64 @@ internal sealed class StateStore : IDisposable
         }
     }
 
+    private readonly Dictionary<MountId, Func<string, string>> _nameKeys = [];
+
+    /// <summary>Sets how names of <paramref name="mountId"/> are folded to the key rows are indexed under.</summary>
+    public void UseNameKeys(MountId mountId, Func<string, string> key)
+    {
+        lock (_gate)
+        {
+            _nameKeys[mountId] = key;
+        }
+    }
+
+    private string KeyOf(MountId mountId, string name) => _nameKeys.TryGetValue(mountId, out var key) ? key(name) : name;
+
+    /// <summary>Gives every row of the mount that has no name key one. Cheap once done; run at start.</summary>
+    public void BackfillNameKeys(MountId mountId)
+    {
+        while (true)
+        {
+            var batch = InTransaction(() =>
+            {
+                using var select = Command(
+                    "SELECT node_id, name FROM nodes WHERE mount_id = @m AND name_key = '' AND name <> '' LIMIT 5000", ("m", mountId));
+                var rows = new List<(string Id, string Name)>();
+                using (var reader = select.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        rows.Add((reader.GetString(0), reader.GetString(1)));
+                    }
+                }
+
+                foreach (var (id, name) in rows)
+                {
+                    Execute("UPDATE nodes SET name_key = @k WHERE mount_id = @m AND node_id = @n", ("k", KeyOf(mountId, name)), ("m", mountId), ("n", id));
+                }
+
+                return rows.Count;
+            });
+            if (batch == 0)
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>A child of <paramref name="parentId"/>, other than <paramref name="except"/>, whose name has this key but is not spelled the same.</summary>
+    public NodeRow? FindByNameKey(MountId mountId, NodeId parentId, string key, string name, NodeId except)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                $"SELECT {NodeColumns} FROM nodes INDEXED BY ix_nodes_name_key WHERE mount_id = @m AND parent_id = @p AND name_key = @k AND node_id <> @x AND name <> @name AND state <> 6 LIMIT 1",
+                ("m", mountId), ("p", parentId), ("k", key), ("x", except), ("name", name));
+            using var reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadNode(reader) : null;
+        }
+    }
+
     public void UpsertNode(NodeRow row)
     {
         lock (_gate)
@@ -373,15 +431,16 @@ internal sealed class StateStore : IDisposable
             Execute(
                 """
                 INSERT INTO nodes (mount_id, node_id, parent_id, name, kind, version_id, version_number, hash, size, state,
-                                   remote_created, last_access, epoch, aux)
-                VALUES (@m, @n, @p, @name, @k, @vi, @vn, @h, @s, @st, @rc, @la, @e, @aux)
+                                   remote_created, last_access, epoch, aux, name_key)
+                VALUES (@m, @n, @p, @name, @k, @vi, @vn, @h, @s, @st, @rc, @la, @e, @aux, @nk)
                 ON CONFLICT(mount_id, node_id) DO UPDATE SET parent_id = @p, name = @name, kind = @k, version_id = @vi,
                     version_number = @vn, hash = @h, size = @s, state = @st, remote_created = @rc, last_access = @la,
-                    epoch = @e, aux = @aux
+                    epoch = @e, aux = @aux, name_key = @nk
                 """,
                 ("m", row.MountId), ("n", row.NodeId), ("p", row.ParentId), ("name", row.Name), ("k", (long)row.Kind),
                 ("vi", row.VersionId), ("vn", row.VersionNumber), ("h", row.Hash), ("s", row.Size), ("st", (long)row.State),
-                ("rc", row.RemoteCreated), ("la", row.LastAccessMs), ("e", row.Epoch), ("aux", row.Aux));
+                ("rc", row.RemoteCreated), ("la", row.LastAccessMs), ("e", row.Epoch), ("aux", row.Aux),
+                ("nk", row.Name.Length == 0 ? string.Empty : KeyOf(row.MountId, row.Name)));
         }
     }
 
@@ -419,6 +478,48 @@ internal sealed class StateStore : IDisposable
         }
     }
 
+    /// <summary>Records when the lease on a file lapses (0 when unknown, which makes it the next to be renewed).</summary>
+    public void SetLeaseUntil(MountId mountId, NodeId nodeId, long untilMs)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE nodes SET lease_until = @u WHERE mount_id = @m AND node_id = @n", ("u", untilMs), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    /// <summary>Remembers the generation of the lease just granted; it never goes down.</summary>
+    public void SetLeaseGeneration(MountId mountId, NodeId nodeId, long generation)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "UPDATE nodes SET lease_generation = MAX(lease_generation, @g) WHERE mount_id = @m AND node_id = @n",
+                ("g", generation), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    /// <summary>The generation of the lease last granted on the file, 0 when none is known.</summary>
+    public long GetLeaseGeneration(MountId mountId, NodeId nodeId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT lease_generation FROM nodes WHERE mount_id = @m AND node_id = @n", ("m", mountId), ("n", nodeId));
+            return cmd.ExecuteScalar() is { } v and not DBNull ? Convert.ToInt64(v, CultureInfo.InvariantCulture) : 0;
+        }
+    }
+
+    /// <summary>Hot files whose lease lapses before <paramref name="beforeMs"/>, soonest first.</summary>
+    public IReadOnlyList<NodeRow> ListHotFilesLeaseDueBefore(MountId mountId, long beforeMs, int limit)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND kind = 0 AND state = 2 AND lease_until < @t ORDER BY lease_until LIMIT @l",
+                ("m", mountId), ("t", beforeMs), ("l", (long)limit));
+            return ReadNodes(cmd);
+        }
+    }
+
     public void Touch(MountId mountId, NodeId nodeId, long ms)
     {
         lock (_gate)
@@ -440,8 +541,8 @@ internal sealed class StateStore : IDisposable
         lock (_gate)
         {
             Execute(
-                "UPDATE nodes SET parent_id = @p, name = @name WHERE mount_id = @m AND node_id = @n",
-                ("p", parentId), ("name", name), ("m", mountId), ("n", nodeId));
+                "UPDATE nodes SET parent_id = @p, name = @name, name_key = @nk WHERE mount_id = @m AND node_id = @n",
+                ("p", parentId), ("name", name), ("nk", KeyOf(mountId, name)), ("m", mountId), ("n", nodeId));
         }
     }
 
@@ -756,6 +857,18 @@ internal sealed class StateStore : IDisposable
             using var cmd = Command(
                 "SELECT COUNT(*) FROM transfers WHERE mount_id = @m AND kind IN (3, 4) AND state IN (0, 1) AND id <> @i",
                 ("m", mountId), ("i", exceptTransferId));
+            return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        }
+    }
+
+    /// <summary>Deletes and renames still waiting or running that free the name <paramref name="freedKey"/>, other than <paramref name="exceptTransferId"/>.</summary>
+    public long CountPendingTreeOpsFreeing(MountId mountId, string freedKey, long exceptTransferId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command(
+                "SELECT COUNT(*) FROM transfers WHERE mount_id = @m AND kind IN (3, 4) AND state IN (0, 1) AND id <> @i AND payload = @k",
+                ("m", mountId), ("i", exceptTransferId), ("k", freedKey));
             return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
         }
     }

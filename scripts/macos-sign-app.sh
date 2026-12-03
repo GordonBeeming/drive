@@ -5,7 +5,7 @@
 # usage: macos-sign-app.sh <Drive.app> <drive-binary>
 # Env:   SIGNING_IDENTITY, SIGNING_KEYCHAIN (from macos-import-certificate.sh)
 #        APP_ENTITLEMENTS, EXTENSION_ENTITLEMENTS (optional overrides; default is what the Xcode
-#        targets declare in CODE_SIGN_ENTITLEMENTS)
+#        targets declare in CODE_SIGN_ENTITLEMENTS). Either way the file is rendered first.
 #        APP_TARGET (default Drive), EXTENSION_TARGET (default DriveFileProvider)
 #
 # The CLI goes in Contents/Helpers, not Contents/MacOS: MacOS holds the bundle's one main executable,
@@ -29,28 +29,43 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ -d "$app" ]] || { echo "sign: $app is not a directory" >&2; exit 66; }
 [[ -f "$cli" ]] || { echo "sign: $cli not found" >&2; exit 66; }
 
-entitlements_for() {
-  local target="$1" override="${2:-}" settings relative srcroot
-  if [[ -n "$override" ]]; then
-    printf '%s' "$override"
-    return
-  fi
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+
+# The entitlements file in the source tree holds build settings such as $(DRIVE_APP_GROUP). Xcode expands
+# them only when it signs, and the build runs unsigned, so they are expanded here from the target's own
+# build settings. An unresolved setting stops the signing: the group in the signature must belong to the
+# signing team or the sandboxed extension cannot reach the daemon.
+render_entitlements() { # target, override file, output file
+  local target="$1" override="$2" out="$3" settings source name value
   settings="$(xcodebuild -project "$root/macos/Drive.xcodeproj" -target "$target" \
     -configuration Release -showBuildSettings -json)"
-  relative="$(jq -r '.[0].buildSettings.CODE_SIGN_ENTITLEMENTS // empty' <<< "$settings")"
-  srcroot="$(jq -r '.[0].buildSettings.SRCROOT // empty' <<< "$settings")"
-  if [[ -z "$relative" ]]; then
-    echo "sign: target $target declares no CODE_SIGN_ENTITLEMENTS" >&2
+  if [[ -n "$override" ]]; then
+    source="$override"
+  else
+    source="$(jq -r '.[0].buildSettings.SRCROOT + "/" + (.[0].buildSettings.CODE_SIGN_ENTITLEMENTS // empty)' <<< "$settings")"
+    [[ "$source" != */ ]] || { echo "sign: target $target declares no CODE_SIGN_ENTITLEMENTS" >&2; exit 1; }
+  fi
+  [[ -f "$source" ]] || { echo "sign: entitlements file $source does not exist" >&2; exit 1; }
+  cp "$source" "$out"
+  # shellcheck disable=SC2016 # literal $(NAME) references in the plist source
+  for name in $(grep -o '\$([A-Za-z0-9_]*)' "$source" | sort -u | tr -d '$()'); do
+    value="$(jq -r --arg n "$name" '.[0].buildSettings[$n] // empty' <<< "$settings")"
+    [[ -n "$value" ]] || { echo "sign: build setting $name in $source has no value" >&2; exit 1; }
+    sed -i '' "s|\$($name)|$value|g" "$out"
+  done
+  # shellcheck disable=SC2016
+  if grep -q '\$(' "$out"; then
+    echo "sign: unexpanded setting left in the entitlements for $target" >&2
     exit 1
   fi
-  printf '%s/%s' "$srcroot" "$relative"
+  plutil -lint "$out" > /dev/null
 }
 
-app_entitlements="$(entitlements_for "$APP_TARGET" "${APP_ENTITLEMENTS:-}")"
-extension_entitlements="$(entitlements_for "$EXTENSION_TARGET" "${EXTENSION_ENTITLEMENTS:-}")"
-for f in "$app_entitlements" "$extension_entitlements"; do
-  [[ -f "$f" ]] || { echo "sign: entitlements file $f does not exist" >&2; exit 1; }
-done
+app_entitlements="$work/app.entitlements"
+extension_entitlements="$work/extension.entitlements"
+render_entitlements "$APP_TARGET" "${APP_ENTITLEMENTS:-}" "$app_entitlements"
+render_entitlements "$EXTENSION_TARGET" "${EXTENSION_ENTITLEMENTS:-}" "$extension_entitlements"
 
 bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
 
@@ -62,8 +77,13 @@ sign() {
   local target="$1"
   shift
   echo "sign: $target"
-  codesign --force --timestamp --options runtime \
-    --keychain "$SIGNING_KEYCHAIN" --sign "$SIGNING_IDENTITY" "$@" "$target"
+  # Ad-hoc signing (identity "-") is for local proof only: no keychain and no network timestamp.
+  if [[ "$SIGNING_IDENTITY" == "-" ]]; then
+    codesign --force --timestamp=none --options runtime --sign - "$@" "$target"
+  else
+    codesign --force --timestamp --options runtime \
+      --keychain "$SIGNING_KEYCHAIN" --sign "$SIGNING_IDENTITY" "$@" "$target"
+  fi
 }
 
 # The CLI is a bare executable, so nothing below finds it. A stable identifier keeps its designated

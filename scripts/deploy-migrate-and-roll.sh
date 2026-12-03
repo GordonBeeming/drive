@@ -16,6 +16,9 @@ set -euo pipefail
 : "${MIGRATOR_IMAGE:?MIGRATOR_IMAGE is required}"
 : "${API_IMAGE:?API_IMAGE is required}"
 LOG_ANALYTICS_WORKSPACE_ID="${LOG_ANALYTICS_WORKSPACE_ID:-}"
+# A new revision suffix forces a new revision even when the image is unchanged. That matters on the first
+# deployment, where Bicep already created the API on this image before the schema existed.
+REVISION_SUFFIX="${REVISION_SUFFIX:-}"
 MIGRATE_TIMEOUT_SECONDS="${MIGRATE_TIMEOUT_SECONDS:-900}"
 HEALTH_TIMEOUT_SECONDS="${HEALTH_TIMEOUT_SECONDS:-600}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-10}"
@@ -30,6 +33,10 @@ for pair in "RESOURCE_GROUP=$RESOURCE_GROUP" "MIGRATE_JOB_NAME=$MIGRATE_JOB_NAME
     exit 64
   fi
 done
+if [[ -n "$REVISION_SUFFIX" && ! "$REVISION_SUFFIX" =~ ^[a-z0-9][a-z0-9-]{0,19}$ ]]; then
+  echo "deploy: REVISION_SUFFIX must be 1-20 lowercase letters, digits or dashes" >&2
+  exit 64
+fi
 if [[ -n "$LOG_ANALYTICS_WORKSPACE_ID" && ! "$LOG_ANALYTICS_WORKSPACE_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
   echo "deploy: LOG_ANALYTICS_WORKSPACE_ID must be the workspace customer id (a GUID)" >&2
   exit 64
@@ -136,9 +143,13 @@ az containerapp job update \
   --image "$MIGRATOR_IMAGE" --only-show-errors --output none
 
 echo "deploy: rolling $API_APP_NAME to $API_IMAGE"
+suffix_args=()
+if [[ -n "$REVISION_SUFFIX" ]]; then
+  suffix_args=(--revision-suffix "$REVISION_SUFFIX")
+fi
 az containerapp update \
   --resource-group "$RESOURCE_GROUP" --name "$API_APP_NAME" \
-  --image "$API_IMAGE" --only-show-errors --output none
+  --image "$API_IMAGE" ${suffix_args[@]+"${suffix_args[@]}"} --only-show-errors --output none
 
 revision="$(az containerapp show \
   --resource-group "$RESOURCE_GROUP" --name "$API_APP_NAME" \

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace Drive.Client.Storage;
@@ -37,7 +38,19 @@ public sealed class KeychainTokenStore : ITokenStore
         try
         {
             var bytes = MacOsKeychain.Read(_service, Account);
-            return bytes is null ? null : JsonSerializer.Deserialize(bytes, ClientJsonContext.Default.StoredTokens);
+            if (bytes is null)
+            {
+                return null;
+            }
+
+            try
+            {
+                return JsonSerializer.Deserialize(bytes, ClientJsonContext.Default.StoredTokens);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(bytes);
+            }
         }
         catch (KeychainException ex)
         {
@@ -54,7 +67,15 @@ public sealed class KeychainTokenStore : ITokenStore
         ArgumentNullException.ThrowIfNull(tokens);
         try
         {
-            MacOsKeychain.Write(_service, Account, JsonSerializer.SerializeToUtf8Bytes(tokens, ClientJsonContext.Default.StoredTokens));
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(tokens, ClientJsonContext.Default.StoredTokens);
+            try
+            {
+                MacOsKeychain.Write(_service, Account, bytes);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(bytes);
+            }
         }
         catch (KeychainException ex)
         {

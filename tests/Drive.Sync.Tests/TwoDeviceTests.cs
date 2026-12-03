@@ -110,6 +110,53 @@ public sealed class TwoDeviceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_download_of_the_newest_version_is_not_thrown_away_when_the_feed_announces_that_same_version_during_it()
+    {
+        await CreateOnAAsync("doc.bin", 200_000);
+        await TestDevice.EventuallyAsync(() => _b.Exists("doc.bin"), "the placeholder on b");
+        var feedGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var feedHeld = 0;
+        var announced = 0;
+        _server.Hook = async (device, call, ct) =>
+        {
+            if (device != _b.Id)
+            {
+                return;
+            }
+
+            if (call == "GetChangesAsync")
+            {
+                Interlocked.Increment(ref feedHeld);
+                await feedGate.Task.WaitAsync(ct);
+            }
+            else if (call == "GetVersionChunksAsync")
+            {
+                // b is hydrating version 2 now, and has not yet read the feed: let the feed deliver version 2 while
+                // the download is still in progress.
+                feedGate.TrySetResult();
+                var until = DateTime.UtcNow.AddSeconds(20);
+                while (DateTime.UtcNow < until && _b.Daemon.GetStatus(null, null).Mounts[0].Cursor < _server.HeadSeq(_mount.Id))
+                {
+                    await Task.Delay(50, ct);
+                }
+
+                Interlocked.Exchange(ref announced, 1);
+            }
+        };
+        _a.Write("poke.txt", TestDevice.Random(100));
+        await TestDevice.EventuallyAsync(() => Volatile.Read(ref feedHeld) > 0, "b's feed to be held");
+        var edited = TestDevice.Random(200_000);
+        _a.Write("doc.bin", edited);
+        await TestDevice.EventuallyAsync(() => VersionOf("doc.bin") == 2, "a to commit version 2");
+
+        await _b.Daemon.PullAsync(null, _b.PathOf("doc.bin"), true, CancellationToken.None);
+
+        Assert.Equal(1, Volatile.Read(ref announced));
+        Assert.Equal(edited, _b.Read("doc.bin"));
+        Assert.Equal("hot", StateOf(_b, "doc.bin"));
+    }
+
+    [Fact]
     public async Task An_offline_edit_on_a_file_whose_lease_was_taken_becomes_a_conflict_copy_uploaded_as_a_new_file()
     {
         var original = await CreateOnAAsync("f.txt");

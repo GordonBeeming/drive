@@ -8,7 +8,8 @@ namespace Drive.Sync.Folder;
 /// <param name="IsFolder">A real folder rather than a file.</param>
 /// <param name="Length">The file's length; 0 for a folder.</param>
 /// <param name="MTimeTicks">The last write time, UTC ticks.</param>
-internal readonly record struct FsEntry(bool IsFolder, long Length, long MTimeTicks);
+/// <param name="IsOther">Something that is neither a regular file nor a folder (a link, a pipe): never the mount's.</param>
+internal readonly record struct FsEntry(bool IsFolder, long Length, long MTimeTicks, bool IsOther = false);
 
 /// <summary>Raised when reaching a path would mean passing through something that is not a real folder.</summary>
 /// <summary>What <see cref="FolderFs.Access"/> found at a folder.</summary>
@@ -343,9 +344,24 @@ internal sealed partial class FolderFs
             throw native.Error("move aside", targetRel, errno);
         }
 
-        AfterDisplace?.Invoke(targetRel);
-        var entry = displaced ? StatLeaf(FullPath(asideRel)) : null;
-        if (!displacedIsExpected(entry))
+        FsEntry? entry;
+        bool expected;
+        try
+        {
+            AfterDisplace?.Invoke(targetRel);
+
+            // Read through the folder's descriptor, never by path: the folder could have been swapped since it was opened.
+            entry = displaced ? StatAt(native, parent, aside) : null;
+            expected = displacedIsExpected(entry);
+        }
+        catch when (displaced)
+        {
+            // Never leave the path empty while the process lives: an empty path reads as a deletion.
+            Restore(native, parent, aside, leaf, targetRel);
+            throw;
+        }
+
+        if (!expected)
         {
             if (displaced)
             {
@@ -383,6 +399,86 @@ internal sealed partial class FolderFs
         }
 
         return ReplaceOutcome.Replaced;
+    }
+
+    /// <summary>
+    /// Removes the file at <paramref name="targetRel"/> only if it is what the caller expected: it is first moved to
+    /// <paramref name="asideRel"/> (journalled by the caller), checked there, and then unlinked, or put back when it is
+    /// something else. A save that replaced the file just before is therefore never deleted.
+    /// </summary>
+    public ReplaceOutcome RemoveChecked(string targetRel, string asideRel, Func<FsEntry?, bool> displacedIsExpected)
+    {
+        Validate(targetRel);
+        Validate(asideRel);
+        var native = Required;
+        SafeFileHandle parent;
+        string leaf;
+        try
+        {
+            parent = OpenParent(native, targetRel, create: false, out leaf);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or NotARealFolderException)
+        {
+            return ReplaceOutcome.Replaced;
+        }
+
+        using (parent)
+        {
+            var aside = Leaf(asideRel);
+            BeforeChange?.Invoke(targetRel);
+            if (!native.TryRenameExclusive(Fd(parent), leaf, Fd(parent), aside, out var errno, () => false))
+            {
+                return errno == Native.ENOENT ? ReplaceOutcome.Replaced : throw native.Error("move aside", targetRel, errno);
+            }
+
+            bool expected;
+            try
+            {
+                AfterDisplace?.Invoke(targetRel);
+                expected = displacedIsExpected(StatAt(native, parent, aside));
+            }
+            catch
+            {
+                Restore(native, parent, aside, leaf, targetRel);
+                throw;
+            }
+
+            if (!expected)
+            {
+                Restore(native, parent, aside, leaf, targetRel);
+                return ReplaceOutcome.Refused;
+            }
+
+            if (native.UnlinkAt(Fd(parent), aside, 0) != 0 && Marshal.GetLastPInvokeError() != Native.ENOENT)
+            {
+                throw native.Error("delete", targetRel);
+            }
+
+            return ReplaceOutcome.Replaced;
+        }
+    }
+
+    /// <summary>What is at <paramref name="leaf"/> inside an open folder, read through the folder's descriptor.</summary>
+    private static FsEntry? StatAt(Native native, SafeFileHandle folder, string leaf)
+    {
+        // Non-blocking so a pipe left at the name cannot hang the open; nothing is read through this descriptor.
+        var fd = native.OpenAt(Fd(folder), leaf, native.NoFollow | native.CloseOnExec | native.NonBlock, 0);
+        if (fd < 0)
+        {
+            var errno = Marshal.GetLastPInvokeError();
+            return errno == Native.ENOENT ? null : new FsEntry(false, 0, 0, IsOther: true);
+        }
+
+        using var handle = new SafeFileHandle(fd, ownsHandle: true);
+        var attributes = File.GetAttributes(handle);
+        if (attributes.HasFlag(FileAttributes.Directory))
+        {
+            return new FsEntry(true, 0, 0);
+        }
+
+        // Anything else that is not a folder (a pipe, a device) reads as a file here; its length and time will not
+        // match the entry the caller expected, so it is put back rather than treated as the mount's.
+        return new FsEntry(false, RandomAccess.GetLength(handle), File.GetLastWriteTimeUtc(handle).Ticks);
     }
 
     /// <summary>Puts a displaced entry back at its name, or under a visible recovered name when the name is taken.</summary>
@@ -604,6 +700,8 @@ internal sealed partial class FolderFs
 
         public int WriteOnly => 1;
 
+        public int NonBlock { get; private init; }
+
         public int Create { get; private init; }
 
         public int Exclusive { get; private init; }
@@ -631,6 +729,7 @@ internal sealed partial class FolderFs
                 return new Native(mac: true, appleArm64: RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
                 {
                     CurrentDirectory = -2,
+                    NonBlock = 0x4,
                     Create = 0x200,
                     Exclusive = 0x800,
                     NoFollow = 0x100,
@@ -651,6 +750,7 @@ internal sealed partial class FolderFs
                 return new Native(mac: false, appleArm64: false)
                 {
                     CurrentDirectory = -100,
+                    NonBlock = 0x800,
                     Create = 0x40,
                     Exclusive = 0x80,
                     NoFollow = arm ? 0x8000 : 0x20000,

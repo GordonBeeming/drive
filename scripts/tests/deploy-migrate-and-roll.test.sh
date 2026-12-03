@@ -35,6 +35,11 @@ assert_contains "success: sweep moved to the new image" "$calls" "containerapp j
 assert_contains "success: API rolled" "$calls" "containerapp update --resource-group rg-drive --name api --image ghcr.io/o/drive-api:1.2.3"
 assert_contains "success: waited for the revision" "$calls" "containerapp revision show"
 
+run "Succeeded" REVISION_SUFFIX=d123x1
+assert_contains "suffix: forces a new revision" "$calls" "--image ghcr.io/o/drive-api:1.2.3 --revision-suffix d123x1"
+run "Succeeded" "REVISION_SUFFIX=Bad Suffix"
+assert_eq "suffix: bad value exits 64" 64 "$code"
+
 run "Running Failed" FAKE_AZ_LOG_ROWS=$'2026-01-01T00:00:00Z\tMigration blew up'
 assert_eq "failure: exit 1" 1 "$code"
 assert_not_contains "failure: API not rolled" "$calls" "containerapp update"

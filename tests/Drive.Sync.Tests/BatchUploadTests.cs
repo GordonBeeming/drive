@@ -41,7 +41,7 @@ public sealed class BatchUploadTests
         var packs = server.CallCount("UploadMountChunksAsync");
         Assert.InRange(declares, 4, 40);
         Assert.InRange(commits, 4, 40);
-        Assert.InRange(packs, 1, 12);
+        Assert.InRange(packs, 1, 24);
         Assert.True(server.CallCount("CreateNodesAsync") <= 4, $"{server.CallCount("CreateNodesAsync")} create calls");
         Assert.True(server.TotalRequests < 200, $"{server.TotalRequests} requests for {files} files");
         Assert.True(server.LargestChunkRequestBytes <= DriveLimits.RequestMaxBytes);

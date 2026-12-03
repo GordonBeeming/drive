@@ -57,15 +57,14 @@ public sealed class RobustnessTests
     }
 
     [Fact]
-    public async Task A_lease_the_server_took_back_is_handled_like_any_other_revocation()
+    public async Task A_lease_the_sweep_took_back_after_it_lapsed_costs_the_device_neither_a_hot_file_nor_an_edit()
     {
         var server = new FakeDriveServer();
         var mount = server.CreateMount("expiry");
-        await using var device = await TestDevice.StartAsync(server, "a", tweak: o => o.QuietPeriod = TimeSpan.FromSeconds(6));
+        await using var device = await TestDevice.StartAsync(server, "a", tweak: o => o.QuietPeriod = TimeSpan.FromSeconds(4));
         await device.AttachAsync(mount);
-        var clean = TestDevice.Random(800, seed: 1);
         var edited = TestDevice.Random(900, seed: 2);
-        await server.SeedFileAsync(mount.Id, "clean.txt", clean);
+        await server.SeedFileAsync(mount.Id, "clean.txt", TestDevice.Random(800, seed: 1));
         await server.SeedFileAsync(mount.Id, "edited.txt", TestDevice.Random(800, seed: 3));
         await TestDevice.EventuallyAsync(() => device.Exists("clean.txt") && device.Exists("edited.txt"), "the placeholders");
         await device.Daemon.PullAsync(null, device.PathOf("clean.txt"), true, CancellationToken.None);
@@ -77,11 +76,14 @@ public sealed class RobustnessTests
         server.ExpireLease(mount.Id, "clean.txt", device.Id);
         server.ExpireLease(mount.Id, "edited.txt", device.Id);
 
-        await device.EventuallyStateAsync("clean.txt", "placeholder");
+        // Nobody else holds either file, so the copy stays, and the edit goes up as the next version.
+        await TestDevice.EventuallyAsync(() => server.Find(mount.Id, "edited.txt")?.Version?.Number == 2, "the edit to be uploaded", seconds: 40);
+        Assert.Equal(edited, server.ReadFile(mount.Id, "edited.txt"));
+        Assert.Equal("hot", device.StateOf("clean.txt"));
+        Assert.Equal(800, device.LengthOf("clean.txt"));
+        Assert.Empty(Directory.GetFiles(device.Root, "*(conflict*"));
         await TestDevice.EventuallyAsync(
-            () => Directory.GetFiles(device.Root, "edited (conflict a *).txt").Length == 1, "the edit to be kept as a conflict copy");
-        Assert.Equal(edited, File.ReadAllBytes(Directory.GetFiles(device.Root, "edited (conflict a *).txt")[0]));
-        await device.EventuallyStateAsync("edited.txt", "placeholder");
+            () => server.LeaseHolder(mount.Id, "clean.txt") == device.Id, "the lease on the clean file to be taken again");
     }
 
     [Fact]
