@@ -2,7 +2,7 @@
 # Imports the Developer ID certificate into a throwaway keychain and exports its location and the
 # signing identity to later steps. Pair with macos-remove-keychain.sh in an always() step.
 #
-# Env: CERTIFICATE_BASE64, CERTIFICATE_PASSWORD, RUNNER_TEMP, GITHUB_ENV.
+# Env: CERTIFICATE_BASE64, CERTIFICATE_PASSWORD, RUNNER_TEMP, GITHUB_ENV; OPENSSL overrides the openssl used for the .p12.
 set -euo pipefail
 
 : "${CERTIFICATE_BASE64:?DEVELOPER_ID_CERTIFICATE is not set for this environment}"
@@ -14,7 +14,10 @@ umask 077
 keychain="$RUNNER_TEMP/drive-signing.keychain-db"
 keychain_password="$(openssl rand -hex 24)"
 p12="$RUNNER_TEMP/drive-certificate.p12"
-trap 'rm -f -- "$p12"' EXIT
+pem="$RUNNER_TEMP/drive-identity.pem"
+# The system LibreSSL, on every macOS image, reads both the legacy and the modern .p12 encodings.
+openssl_bin="${OPENSSL:-/usr/bin/openssl}"
+trap 'rm -f -- "$p12" "$pem"' EXIT
 
 printf '%s' "$CERTIFICATE_BASE64" | base64 --decode > "$p12"
 
@@ -25,10 +28,18 @@ echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
 # Long lock timeout so the keychain does not lock mid-notarization.
 security set-keychain-settings -lut 21600 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
-# security accepts the .p12 passphrase only as -P on the command line or through a GUI prompt; it has no
-# environment variable or stdin form. This is the one place a secret is an argument. The runner is
-# ephemeral and runs one job, so nothing untrusted can inspect processes during this one command.
-security import "$p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+
+# `security import` takes a .p12 passphrase only as -P on its command line (or a GUI prompt), so the
+# real one never goes near it. openssl reads it from the environment and writes the key and the
+# certificates as one PEM file, which `security import` takes with no passphrase at all. Re-wrapping
+# into a .p12 with an empty passphrase does not work: macOS rejects it with "MAC verification failed".
+# The PEM holds the unencrypted key, so it is written 0600 and removed on exit, like the .p12 itself.
+"$openssl_bin" pkcs12 -in "$p12" -passin env:CERTIFICATE_PASSWORD -nodes -out "$pem" 2> /dev/null ||
+  {
+    echo "macos-import-certificate: could not read the .p12 (wrong password or not a PKCS#12 file)" >&2
+    exit 1
+  }
+security import "$pem" -k "$keychain" -T /usr/bin/codesign
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
 
 identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')"

@@ -5,6 +5,7 @@
 # usage: check-repo-settings.sh [owner/repo]   (default: the repository of the current directory)
 # Env:   DEPLOY_ENVIRONMENTS (space separated, default "dev uat prod") are checked for a main-only
 #        deployment branch policy; the release environment is always checked.
+#        ALLOW_TAG_RULESET_BYPASS=1 accepts bypass actors on the tag ruleset (they are still listed).
 # Exit:  0 when everything is in place, 1 when something is missing.
 set -uo pipefail
 
@@ -51,10 +52,13 @@ for env in $deploy_envs; do
 done
 
 if check_policy_on release; then
-  list="$(policies release)"
-  grep -qx 'branch:main' <<< "$list" || problem "environment 'release' should allow the branch main"
-  grep -qx 'tag:v\*' <<< "$list" || problem "environment 'release' should allow the tag pattern v*"
-  grep -qx 'branch:main' <<< "$list" && grep -qx 'tag:v\*' <<< "$list" && ok "environment 'release' allows main and v* tags"
+  # Exactly these two: an extra allowed branch or tag pattern lets another ref sign and publish.
+  list="$(policies release | sort)"
+  if [[ "$list" != $'branch:main\ntag:v*' ]]; then
+    problem "environment 'release' should allow exactly the branch main and the tag pattern v* (has: ${list//$'\n'/, })"
+  else
+    ok "environment 'release' allows exactly main and v* tags"
+  fi
   reviewers="$(env_json release | jq -r '[.protection_rules[]? | select(.type == "required_reviewers")] | length')"
   if [[ "${reviewers:-0}" -lt 1 ]]; then
     problem "environment 'release' has no required reviewers"
@@ -63,21 +67,72 @@ if check_policy_on release; then
   fi
 fi
 
+# The release workflow trusts that a version tag was cut by someone allowed to, so the ruleset has to
+# cover exactly refs/tags/v*, exclude nothing, and let nobody bypass it. ALLOW_TAG_RULESET_BYPASS=1
+# accepts bypass actors (for cutting tags by hand) and still lists them.
+tag_ruleset_problems() { # ruleset json -> one line per reason it falls short
+  jq -r '
+    (if ([.conditions.ref_name.include[]?] | sort) == ["refs/tags/v*"] then empty
+     else "includes \([.conditions.ref_name.include[]?] | join(", ")) instead of exactly refs/tags/v*" end),
+    (if ([.conditions.ref_name.exclude[]?] | length) == 0 then empty
+     else "excludes \([.conditions.ref_name.exclude[]?] | join(", "))" end),
+    (.rules | map(.type)) as $t
+      | (["update", "deletion", "non_fast_forward"][] | select(. as $r | $t | index($r) | not) | "lacks the \(.) rule")' <<< "$1"
+}
+bypass_of() { # ruleset json -> "type:id:mode" lines
+  jq -r '.bypass_actors[]? | "\(.actor_type):\(.actor_id // "-"):\(.bypass_mode // "always")"' <<< "$1"
+}
+
 rulesets="$(gh api "repos/${repo}/rulesets" --jq '.[] | select(.target == "tag" and .enforcement == "active") | .id' 2> /dev/null || true)"
 found=0
+reasons=""
 for id in $rulesets; do
   detail="$(gh api "repos/${repo}/rulesets/${id}" 2> /dev/null || true)"
   [[ -n "$detail" ]] || continue
-  if jq -e '
-    ([.conditions.ref_name.include[]?] | any(. == "refs/tags/v*"))
-    and ([.rules[].type] as $t | (["update", "deletion", "non_fast_forward"] | all(. as $r | $t | index($r))))' <<< "$detail" > /dev/null; then
+  why="$(tag_ruleset_problems "$detail")"
+  bypass="$(bypass_of "$detail")"
+  if [[ -n "$bypass" ]]; then
+    if [[ "${ALLOW_TAG_RULESET_BYPASS:-0}" == 1 ]]; then
+      echo "note     tag ruleset ${id} can be bypassed by: ${bypass//$'\n'/, }"
+    else
+      why+="${why:+$'\n'}can be bypassed by ${bypass//$'\n'/, }"
+    fi
+  fi
+  if [[ -z "$why" ]]; then
     found=1
+  else
+    reasons+="ruleset ${id} ${why//$'\n'/; }"$'\n'
   fi
 done
 if [[ "$found" -eq 1 ]]; then
-  ok "an active tag ruleset protects refs/tags/v* from update, deletion and non-fast-forward"
+  ok "an active tag ruleset protects exactly refs/tags/v* from update, deletion and non-fast-forward, with no exclusions or bypass"
 else
-  problem "no active tag ruleset covers refs/tags/v* with update, deletion and non_fast_forward"
+  problem "no active tag ruleset covers exactly refs/tags/v* with update, deletion and non_fast_forward, no exclusions and no bypass${reasons:+ ($(tr '\n' ' ' <<< "$reasons"))}"
+fi
+
+# Everything the workflows treat as reviewed lives on the default branch, so it must require a pull
+# request. Either a branch ruleset or classic branch protection satisfies that. Bypass actors on the
+# ruleset are listed, because an actor who can push straight to the branch is who the check is about.
+empty_json="{}"
+default_branch="$(gh api "repos/${repo}" --jq .default_branch 2> /dev/null || true)"
+if [[ -z "$default_branch" ]]; then
+  problem "could not read the default branch of ${repo}"
+else
+  rules="$(gh api "repos/${repo}/rules/branches/${default_branch}" 2> /dev/null || true)"
+  ruleset_id="$(jq -r '[.[]? | select(.type == "pull_request") | .ruleset_id][0] // empty' <<< "${rules:-[]}" 2> /dev/null || true)"
+  classic="$(gh api "repos/${repo}/branches/${default_branch}/protection" --jq '.required_pull_request_reviews | type' 2> /dev/null || true)"
+  if [[ -n "$ruleset_id" ]]; then
+    ok "the default branch ${default_branch} requires pull requests (ruleset ${ruleset_id})"
+    detail="$(gh api "repos/${repo}/rulesets/${ruleset_id}" 2> /dev/null || true)"
+    bypass="$(bypass_of "${detail:-$empty_json}")"
+    if [[ -n "$bypass" ]]; then
+      echo "note     the ${default_branch} ruleset can be bypassed by: ${bypass//$'\n'/, }"
+    fi
+  elif [[ "$classic" == object ]]; then
+    ok "the default branch ${default_branch} requires pull requests (branch protection)"
+  else
+    problem "the default branch ${default_branch} does not require pull requests (no ruleset with a pull_request rule, no branch protection)"
+  fi
 fi
 
 exit "$missing"

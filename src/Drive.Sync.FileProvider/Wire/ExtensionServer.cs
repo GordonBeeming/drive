@@ -186,6 +186,21 @@ internal sealed class ExtensionServer : IAsyncDisposable
             {
                 return;
             }
+            catch (SocketException ex)
+            {
+                // A failed accept (out of descriptors, an aborted connection) must not end the loop for the life of the daemon.
+                _log.LogWarning(ex, "Accepting a connection on the extension socket failed; trying again.");
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(250), ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                continue;
+            }
 
             if (!PeerCredentials.IsSameUser(client))
             {

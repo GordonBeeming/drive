@@ -476,6 +476,13 @@ public sealed partial class FileProviderAdapter
     /// </summary>
     private async Task ForgetVanishedAsync(string domainPath, ILocalEventSink sink, CancellationToken ct)
     {
+        // Two failed looks at a file are taken for a deletion, which they are not when the folder they sit in is itself out of reach.
+        if (_fs.Stat(domainPath) is not { IsDirectory: true })
+        {
+            _vanished.Clear();
+            return;
+        }
+
         foreach (var row in _catalog.Unconfirmed(WatcherIdPrefix))
         {
             var path = _catalog.PathOf(row.Id);

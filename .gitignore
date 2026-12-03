@@ -35,3 +35,7 @@ CLAUDE.local.md
 # Aspire / Azure
 .azure/
 aspire.config.local.json
+
+# Python bytecode from running the helper scripts
+__pycache__/
+*.pyc

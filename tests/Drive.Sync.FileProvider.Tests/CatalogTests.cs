@@ -48,6 +48,43 @@ public sealed class CatalogTests : IDisposable
     }
 
     [Fact]
+    public void A_catalog_whose_creation_failed_part_way_is_made_again_whole_on_the_next_open()
+    {
+        var path = Path.Combine(_dir, "interrupted.db");
+        Assert.Throws<InvalidOperationException>(() => ItemCatalog.Open(path, () => throw new InvalidOperationException("killed after the schema")));
+
+        using var reopened = ItemCatalog.Open(path);
+
+        Assert.True(reopened.WasCreated);
+        Assert.NotNull(reopened.Get(ItemCatalog.RootId));
+        Assert.False(string.IsNullOrEmpty(reopened.Epoch));
+    }
+
+    [Fact]
+    public void A_catalog_from_before_the_tombstone_index_gets_it_when_opened()
+    {
+        var path = Path.Combine(_dir, "v1.db");
+        using (var old = ItemCatalog.Open(path))
+        {
+        }
+
+        using (var raw = new SqliteConnection($"Data Source={path};Pooling=False"))
+        {
+            raw.Open();
+            using var cmd = raw.CreateCommand();
+            cmd.CommandText = "DROP INDEX ix_tombstones_id; PRAGMA user_version = 1;";
+            cmd.ExecuteNonQuery();
+        }
+
+        using var upgraded = ItemCatalog.Open(path);
+        using var check = new SqliteConnection($"Data Source={path};Pooling=False");
+        check.Open();
+        using var query = check.CreateCommand();
+        query.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'ix_tombstones_id'";
+        Assert.Equal(1L, query.ExecuteScalar());
+    }
+
+    [Fact]
     public void A_second_item_under_the_same_name_is_refused_and_the_first_is_kept()
     {
         _catalog.Save(Row("first", "same.txt") with { Size = 10 });
