@@ -319,8 +319,11 @@ internal sealed partial class MountEngine
                             }
                             else
                             {
-                                // Queued by a build that kept no record of what it saw.
-                                await Api.DeleteNodeAsync(transfer.NodeId, ct).ConfigureAwait(false);
+                                // Queued by a build that kept no record of what it saw: there is nothing to tell the
+                                // server, so nothing is deleted. The tree is listed again and the user sees the node
+                                // and can delete it once more.
+                                _log.LogWarning("A delete of node {Node} was queued without a record of what was seen; not sending it.", transfer.NodeId);
+                                Interlocked.Exchange(ref _relistWanted, 1);
                             }
 
                             return 0;
