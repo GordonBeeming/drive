@@ -55,24 +55,56 @@ public sealed class ReviewTests(ApiFactory factory) : IClassFixture<ApiFactory>
     // ---- 6: refresh rotation against family revocation ----
 
     [Fact]
-    public async Task A_refresh_racing_a_logout_never_leaves_a_live_token_in_the_family()
+    public async Task A_refresh_waiting_for_the_family_lock_cannot_mint_a_token_after_a_logout_revoked_the_family()
     {
-        for (var round = 0; round < 12; round++)
+        var user = await TestUser.CreateAsync(factory);
+        var anonymous = new ApiClient(factory.CreateClient());
+        var token = user.Tokens.RefreshToken;
+        var family = factory.WithDb(db => db.RefreshTokens.Single(t => t.UserId == user.UserId.Value && t.DeviceId == user.DeviceId.Value && t.RevokedAt == null).FamilyId);
+
+        // Stands in for a logout that took the family lock first: this transaction holds it, and revokes the family before releasing it.
+        await using var holder = new SqlConnection(factory.ConnectionString);
+        await holder.OpenAsync();
+        await using var tx = (SqlTransaction)await holder.BeginTransactionAsync();
+        await using (var take = holder.CreateCommand())
         {
-            var user = await TestUser.CreateAsync(factory);
-            var anonymous = new ApiClient(factory.CreateClient());
-            var token = user.Tokens.RefreshToken;
-
-            var refresh = anonymous.SendAsync(HttpMethod.Post, Routes.Refresh, new RefreshRequest(token));
-            var logout = anonymous.SendAsync(HttpMethod.Post, Routes.Logout, new LogoutRequest(token));
-            using var _ = await refresh;
-            using var __ = await logout;
-
-            var live = factory.WithDb(db => db.RefreshTokens
-                .Where(t => db.RefreshTokens.Any(x => x.FamilyId == t.FamilyId && x.UserId == user.UserId.Value) && t.UserId == user.UserId.Value && t.DeviceId == user.DeviceId.Value)
-                .Count(t => t.RevokedAt == null));
-            Assert.True(live == 0, $"round {round}: {live} refresh token(s) still live after the logout");
+            take.Transaction = tx;
+            take.CommandText = "DECLARE @r int; EXEC @r = sp_getapplock @Resource = @name, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 5000; SELECT @r;";
+            take.Parameters.AddWithValue("@name", $"refresh-family:{family:N}");
+            Assert.True(Convert.ToInt32(await take.ExecuteScalarAsync()) >= 0);
         }
+
+        var refresh = anonymous.SendAsync(HttpMethod.Post, Routes.Refresh, new RefreshRequest(token));
+        await Task.Delay(500);
+        Assert.False(refresh.IsCompleted, "the refresh should be waiting for the family lock");
+
+        await using (var revoke = holder.CreateCommand())
+        {
+            revoke.Transaction = tx;
+            revoke.CommandText = "UPDATE RefreshTokens SET RevokedAt = SYSDATETIMEOFFSET() WHERE FamilyId = @family AND RevokedAt IS NULL";
+            revoke.Parameters.AddWithValue("@family", family);
+            await revoke.ExecuteNonQueryAsync();
+        }
+
+        await tx.CommitAsync();
+        using var response = await refresh;
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Equal(0, factory.WithDb(db => db.RefreshTokens.Count(t => t.FamilyId == family && t.RevokedAt == null)));
+        Assert.Equal(1, factory.WithDb(db => db.RefreshTokens.Count(t => t.FamilyId == family)));
+    }
+
+    [Fact]
+    public async Task A_logout_arriving_after_a_refresh_revokes_the_token_the_refresh_issued()
+    {
+        var user = await TestUser.CreateAsync(factory);
+        var client = new ApiClient(factory.CreateClient());
+        var successor = await client.PostAsync<TokenResponse>(Routes.Refresh, new RefreshRequest(user.Tokens.RefreshToken));
+
+        await client.NoContentAsync(HttpMethod.Post, Routes.Logout, new LogoutRequest(user.Tokens.RefreshToken));
+
+        await client.ExpectAsync(HttpMethod.Post, Routes.Refresh, 401, ErrorCodes.Unauthorized, new RefreshRequest(successor.RefreshToken));
+        Assert.Equal(0, factory.WithDb(db => db.RefreshTokens.Count(t => t.UserId == user.UserId.Value && t.DeviceId == user.DeviceId.Value && t.RevokedAt == null)));
     }
 
     // ---- 7: authorisation inside the lock ----
@@ -272,44 +304,68 @@ public sealed class ReviewTests(ApiFactory factory) : IClassFixture<ApiFactory>
     public async Task A_feed_page_always_starts_at_the_next_number_or_is_refused_while_the_sweep_prunes()
     {
         var (user, mount) = await StartAsync();
-        for (var i = 0; i < 25; i++)
+        for (var i = 0; i < 20; i++)
         {
-            await user.CreateNodeAsync(mount, mount.RootNodeId, $"n{i}");
+            await user.CreateNodeAsync(mount, mount.RootNodeId, $"old{i}");
         }
 
-        using var stop = new CancellationTokenSource();
-        var pruner = Task.Run(async () =>
+        // The first twenty become older than the retention; the last ten are new.
+        await factory.AdvanceAsync(TimeSpan.FromDays(2), user);
+        for (var i = 0; i < 10; i++)
         {
-            for (var i = 0; i < 8 && !stop.IsCancellationRequested; i++)
-            {
-                await factory.SweepAsync(o => o.ChangeRetentionDays = 0);
-                await Task.Delay(30);
-            }
-        });
+            await user.CreateNodeAsync(mount, mount.RootNodeId, $"new{i}");
+        }
 
-        var pages = 0;
-        var random = new Random(7);
-        while (!pruner.IsCompleted)
+        async Task<(HttpStatusCode Status, long? FirstSeq)> PageAsync(long since)
         {
-            var since = random.Next(0, 25);
             using var response = await user.Client.SendAsync(HttpMethod.Get, Routes.MountChanges(mount.Id, since, 5));
-            if (response.StatusCode == HttpStatusCode.OK)
+            if (response.StatusCode != HttpStatusCode.OK)
             {
-                var page = await ApiClient.ReadAsync<ChangePage>(response);
-                if (page.Changes.Count > 0)
-                {
-                    Assert.Equal(since + 1, page.Changes[0].Seq);
-                    pages++;
-                }
+                return (response.StatusCode, null);
+            }
+
+            var page = await ApiClient.ReadAsync<ChangePage>(response);
+            return (response.StatusCode, page.Changes.Count > 0 ? page.Changes[0].Seq : null);
+        }
+
+        // Read before the sweep starts, so at least one page is certain to come back with changes.
+        var warm = await PageAsync(24);
+        Assert.Equal(25, warm.FirstSeq);
+
+        // Batches of two, so the prefix goes away in many small steps while pages are being read. Readers stay at 10
+        // or later, which keeps the device cursor from holding the prune back below that.
+        var pruner = Task.Run(() => factory.SweepAsync(o =>
+        {
+            o.ChangeRetentionDays = 1;
+            o.BatchSize = 2;
+        }));
+        var random = new Random(7);
+        var pages = 1;
+        do
+        {
+            var since = random.Next(10, 25);
+            var (status, first) = await PageAsync(since);
+            if (status == HttpStatusCode.OK)
+            {
+                Assert.True(first is null || first == since + 1, $"a page after {since} began at {first}");
+                pages += first is null ? 0 : 1;
             }
             else
             {
-                Assert.Equal(HttpStatusCode.Gone, response.StatusCode);
+                Assert.Equal(HttpStatusCode.Gone, status);
             }
         }
+        while (!pruner.IsCompleted);
 
-        await pruner;
-        Assert.True(pages >= 0);
+        var report = await pruner;
+        var prunedThrough = factory.WithDb(db => db.Mounts.Single(m => m.Id == mount.Id.Value).PrunedThroughSeq);
+        Assert.True(report.ChangesPruned >= 10, $"only {report.ChangesPruned} change(s) were pruned, so the test did not exercise pruning");
+        Assert.Equal(report.ChangesPruned, prunedThrough);
+        Assert.True(pages >= 1);
+
+        // Settled: a cursor inside the pruned prefix is refused, the first kept change is reachable.
+        Assert.Equal(HttpStatusCode.Gone, (await PageAsync(prunedThrough - 1)).Status);
+        Assert.Equal(prunedThrough + 1, (await PageAsync(prunedThrough)).FirstSeq);
     }
 
     // ---- 13: write access and expiry ----
