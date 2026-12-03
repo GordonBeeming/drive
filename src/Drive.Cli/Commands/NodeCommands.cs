@@ -123,9 +123,48 @@ internal static class NodeCommands
         using var session = ApiSession.Open(context);
         var (mount, node) = await ResolveAsync(session.Api, path, cancellationToken).ConfigureAwait(false);
 
-        await session.Api.DeleteNodeAsync(node.Id, cancellationToken).ConfigureAwait(false);
+        var request = await DeleteRequestAsync(session.Api, node, cancellationToken).ConfigureAwait(false);
+        await session.Api.DeleteNodeAsync(node.Id, request, cancellationToken).ConfigureAwait(false);
         context.Console.Out.WriteLine($"Removed {mount.Name}:/{string.Join('/', path.Segments)}.");
         return ExitCodes.Success;
+    }
+
+    /// <summary>
+    /// What the user is about to remove, read now and sent with the delete: the server refuses if it has changed in the
+    /// meantime, so a file added by another device between the listing and the delete is never removed unseen.
+    /// </summary>
+    private static async Task<DeleteNodeRequest> DeleteRequestAsync(IDriveApi api, NodeInfo node, CancellationToken cancellationToken)
+    {
+        if (node.Kind == NodeKind.File)
+        {
+            return new DeleteNodeRequest(false, ExpectedVersion: node.Version?.Number ?? 0);
+        }
+
+        var below = new List<(NodeId Id, long Version)>();
+        var pending = new Queue<NodeId>();
+        pending.Enqueue(node.Id);
+        while (pending.Count > 0)
+        {
+            var folder = pending.Dequeue();
+            string? cursor = null;
+            do
+            {
+                var page = await api.ListChildrenAsync(folder, cursor, null, cancellationToken).ConfigureAwait(false);
+                foreach (var child in page.Items)
+                {
+                    below.Add((child.Id, child.Kind == NodeKind.File ? child.Version?.Number ?? 0 : 0));
+                    if (child.Kind == NodeKind.Folder)
+                    {
+                        pending.Enqueue(child.Id);
+                    }
+                }
+
+                cursor = page.NextCursor;
+            }
+            while (cursor is not null);
+        }
+
+        return new DeleteNodeRequest(true, ExpectedDescendantCount: below.Count, ExpectedSubtreeDigest: SubtreeDigest.Compute(below));
     }
 
     internal static async Task<int> MakeDirectoryAsync(CliContext context, string targetText, CancellationToken cancellationToken)

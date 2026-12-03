@@ -503,7 +503,7 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
 
         // Another client deletes the file on the server; the feed has to carry the removal.
         var node = mount.Server.Find(mount.Mount.Id, "feed/one.txt") ?? throw new InvalidOperationException("The server lost the file.");
-        await mount.Server.CreateClient(Drive.Contracts.DeviceId.New()).DeleteNodeAsync(node.Id, CancellationToken.None);
+        await mount.Server.CreateClient(Drive.Contracts.DeviceId.New()).DeleteSeeingEverythingAsync(node.Id);
         await Wait.UntilAsync(async () => (await Extension.ChangesAsync(next)).Deleted?.Contains(one.Id) == true, "the deletion in the feed");
     }
 

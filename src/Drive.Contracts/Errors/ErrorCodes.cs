@@ -43,6 +43,33 @@ public static class ErrorCodes
     /// <summary>409. The caller's device does not hold the lease for this operation.</summary>
     public const string LeaseNotHeld = "lease_not_held";
 
+    /// <summary>
+    /// 409. A renewal found the lease held by another device. The item carries the current holder and generation.
+    /// Nothing was changed.
+    /// </summary>
+    public const string LeaseTaken = "lease_taken";
+
+    /// <summary>
+    /// 409. A renewal found the lease lapsed and not held by anyone. The device must request it again, and learns
+    /// from the version it gets back whether the file moved on while it was lapsed.
+    /// </summary>
+    public const string LeaseLapsed = "lease_lapsed";
+
+    /// <summary>
+    /// 409. A renewal presented a generation that is not the lease's current one although this device still holds
+    /// it, so another grant to this device superseded the one the caller is acting on. Nothing was changed.
+    /// </summary>
+    public const string LeaseStale = "lease_stale";
+
+    /// <summary>409. A non-recursive delete of a folder that still has live children.</summary>
+    public const string NotEmpty = "not_empty";
+
+    /// <summary>
+    /// 409. A recursive delete named a folder whose live contents are not the ones the caller saw (a node was added,
+    /// removed or changed version beneath it). Nothing was deleted; look again and decide again.
+    /// </summary>
+    public const string SubtreeChanged = "subtree_changed";
+
     /// <summary>409. The base version of an intent or commit is no longer the node's current version.</summary>
     public const string VersionConflict = "version_conflict";
 
@@ -98,6 +125,11 @@ public static class ErrorCatalog
         [ErrorCodes.InsufficientRole] = (403, "Your role in this mount does not allow this."),
         [ErrorCodes.PendingUpload] = (409, "Another device has an upload pending for this file."),
         [ErrorCodes.LeaseNotHeld] = (409, "This device does not hold the lease."),
+        [ErrorCodes.LeaseTaken] = (409, "Another device holds the lease."),
+        [ErrorCodes.LeaseLapsed] = (409, "The lease lapsed and nobody holds it."),
+        [ErrorCodes.LeaseStale] = (409, "The lease was granted again since the generation presented."),
+        [ErrorCodes.NotEmpty] = (409, "The folder is not empty."),
+        [ErrorCodes.SubtreeChanged] = (409, "The folder's contents changed since they were last seen."),
         [ErrorCodes.VersionConflict] = (409, "The file changed since its base version."),
         [ErrorCodes.AlreadyExists] = (409, "The node already exists with different values."),
         [ErrorCodes.NameConflict] = (409, "A node with this name already exists in the folder."),

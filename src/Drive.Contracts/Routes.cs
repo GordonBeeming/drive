@@ -48,7 +48,8 @@ public static class Routes
 
     // Nodes
     public const string MountNodesTemplate = Prefix + "/mounts/{mountId}/nodes";         // POST create
-    public const string NodeTemplate = Prefix + "/nodes/{nodeId}";                       // GET, PATCH rename/move, DELETE
+    public const string NodeTemplate = Prefix + "/nodes/{nodeId}";                       // GET, PATCH rename/move, DELETE (unchecked, going away)
+    public const string NodeDeleteTemplate = Prefix + "/nodes/{nodeId}/delete";          // POST checked delete
     public const string NodeChildrenTemplate = Prefix + "/nodes/{nodeId}/children";      // GET paged
 
     // Change feed
@@ -57,6 +58,8 @@ public static class Routes
     // Leases
     public const string NodeLeaseTemplate = Prefix + "/nodes/{nodeId}/lease";            // PUT request, DELETE release
     public const string NodeUnlockTemplate = Prefix + "/nodes/{nodeId}/unlock";          // POST owner unlock
+    public const string NodeLeaseRenewTemplate = Prefix + "/nodes/{nodeId}/lease/renew"; // POST renew only
+    public const string MountLeasesRenewTemplate = Prefix + "/mounts/{mountId}/leases/renew"; // POST renew only
     public const string MountLeasesBatchTemplate = Prefix + "/mounts/{mountId}/leases/batch"; // POST
 
     // Upload
@@ -100,6 +103,9 @@ public static class Routes
             (Query.Limit, limit));
 
     public static string NodeLease(NodeId id) => Format(NodeLeaseTemplate, (Params.NodeId, id));
+    public static string NodeDelete(NodeId id) => Format(NodeDeleteTemplate, (Params.NodeId, id));
+    public static string NodeLeaseRenew(NodeId id) => Format(NodeLeaseRenewTemplate, (Params.NodeId, id));
+    public static string MountLeasesRenew(MountId id) => Format(MountLeasesRenewTemplate, (Params.MountId, id));
     public static string NodeUnlock(NodeId id) => Format(NodeUnlockTemplate, (Params.NodeId, id));
     public static string MountLeasesBatch(MountId id) => Format(MountLeasesBatchTemplate, (Params.MountId, id));
     public static string NodeIntent(NodeId id) => Format(NodeIntentTemplate, (Params.NodeId, id));

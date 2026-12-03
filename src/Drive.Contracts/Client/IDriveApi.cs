@@ -72,7 +72,17 @@ public interface IDriveApi
     /// <summary><c>PATCH /v1/nodes/{nodeId}</c></summary>
     Task<NodeInfo> UpdateNodeAsync(NodeId nodeId, UpdateNodeRequest request, CancellationToken cancellationToken);
 
-    /// <summary><c>DELETE /v1/nodes/{nodeId}</c>. Succeeds when the node is already gone.</summary>
+    /// <summary>
+    /// <c>POST /v1/nodes/{nodeId}/delete</c>. Deletes only what <paramref name="request"/> says the caller saw; see
+    /// <see cref="DeleteNodeRequest"/>. Fails with <c>version_conflict</c>, <c>not_empty</c> or <c>subtree_changed</c>
+    /// and deletes nothing when the server's state differs. Succeeds when the node is already gone.
+    /// </summary>
+    Task DeleteNodeAsync(NodeId nodeId, DeleteNodeRequest request, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// <c>DELETE /v1/nodes/{nodeId}</c>. Deletes whatever is there, with no evidence of what the caller saw. Kept only
+    /// until callers send a <see cref="DeleteNodeRequest"/>; the server will then refuse this form.
+    /// </summary>
     Task DeleteNodeAsync(NodeId nodeId, CancellationToken cancellationToken);
 
     // Change feed
@@ -90,6 +100,15 @@ public interface IDriveApi
 
     /// <summary><c>POST /v1/mounts/{mountId}/leases/batch</c></summary>
     Task<BatchLeaseResponse> RequestLeasesAsync(MountId mountId, BatchLeaseRequest request, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// <c>POST /v1/nodes/{nodeId}/lease/renew</c>. Extends the lease only if this device still holds it at
+    /// <see cref="RenewLeaseRequest.Generation"/>; never takes or grants one. A refusal is reported in the item, not thrown.
+    /// </summary>
+    Task<RenewLeaseItem> RenewLeaseAsync(NodeId nodeId, RenewLeaseRequest request, CancellationToken cancellationToken);
+
+    /// <summary><c>POST /v1/mounts/{mountId}/leases/renew</c>. The batch form of <see cref="RenewLeaseAsync"/>.</summary>
+    Task<BatchRenewResponse> RenewLeasesAsync(MountId mountId, BatchRenewRequest request, CancellationToken cancellationToken);
 
     /// <summary><c>DELETE /v1/nodes/{nodeId}/lease</c>. Succeeds when the device does not hold it.</summary>
     Task ReleaseLeaseAsync(NodeId nodeId, CancellationToken cancellationToken);

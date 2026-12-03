@@ -219,7 +219,7 @@ public sealed class DownloadTests : IAsyncLifetime
         await _server.SeedFileAsync(_mount.Id, "sub/new2.txt", TestDevice.Random(100));
         var other = _server.CreateClient(DeviceId.New());
         var drop = _server.Find(_mount.Id, "drop.txt") ?? throw new InvalidOperationException("seed failed");
-        await other.DeleteNodeAsync(drop.Id, CancellationToken.None);
+        await other.DeleteSeeingEverythingAsync(drop.Id);
         _server.PruneChanges(_mount.Id, _server.HeadSeq(_mount.Id));
 
         await _b.StartDaemonAsync();
