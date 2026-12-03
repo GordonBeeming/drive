@@ -514,9 +514,12 @@ public sealed partial class FileProviderAdapter
     private async Task CheckAgainstPendingAsync(ItemRow row, string full, DomainFileInfo info, string path, CancellationToken ct)
     {
         var diskHash = await ContentHash.OfFileAsync(full, ct).ConfigureAwait(false);
+
+        // Tests use this to let a save land between what the poll read and what it changes.
+        AfterPendingRead?.Invoke();
         if (string.Equals(diskHash, row.CurrentHash, StringComparison.Ordinal))
         {
-            _catalog.Update(row.Id, r => r with { HashedSize = info.Size, HashedTicks = info.ModifiedTicks });
+            UpdateIfObserved(row, r => r with { HashedSize = info.Size, HashedTicks = info.ModifiedTicks });
             return;
         }
 
@@ -525,21 +528,23 @@ public sealed partial class FileProviderAdapter
             return;
         }
 
-        string? old = null;
-        _catalog.Update(row.Id, r =>
+        // A save the system delivered after the row was read replaced the staged copy this look is about; it is that
+        // delivery's to upload, and the next poll compares the folder against it.
+        var replaced = UpdateIfObserved(row, r => r with
         {
-            old = r.StagedPath;
-            return r with
-            {
-                CurrentHash = diskHash,
-                Size = info.Size,
-                HashedSize = info.Size,
-                HashedTicks = info.ModifiedTicks,
-                StagedPath = null,
-                StagedKind = StagedKind.None,
-            };
+            CurrentHash = diskHash,
+            Size = info.Size,
+            HashedSize = info.Size,
+            HashedTicks = info.ModifiedTicks,
+            StagedPath = null,
+            StagedKind = StagedKind.None,
         });
-        if (old is not null)
+        if (replaced is null)
+        {
+            return;
+        }
+
+        if (row.StagedPath is { } old)
         {
             TryDelete(old);
         }
