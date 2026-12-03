@@ -43,6 +43,11 @@ public sealed class ScriptedAdapter(IPlatformAdapter inner) : IPlatformAdapter
 
     public string NameKey(string name) => inner.NameKey(name);
 
+    /// <summary>Replaces what the wrapped adapter declares about reporting access, for tests of an adapter that cannot.</summary>
+    public bool? ReportsAccessOverride { get; set; }
+
+    public bool ReportsAccess => ReportsAccessOverride ?? inner.ReportsAccess;
+
     public Task UpdatePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken) =>
         inner.UpdatePlaceholderAsync(spec, cancellationToken);
 

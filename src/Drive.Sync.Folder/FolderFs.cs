@@ -9,7 +9,8 @@ namespace Drive.Sync.Folder;
 /// <param name="Length">The file's length; 0 for a folder.</param>
 /// <param name="MTimeTicks">The last write time, UTC ticks.</param>
 /// <param name="IsOther">Something that is neither a regular file nor a folder (a link, a pipe): never the mount's.</param>
-internal readonly record struct FsEntry(bool IsFolder, long Length, long MTimeTicks, bool IsOther = false);
+/// <param name="ATimeTicks">The last access time, UTC ticks; 0 when not read.</param>
+internal readonly record struct FsEntry(bool IsFolder, long Length, long MTimeTicks, bool IsOther = false, long ATimeTicks = 0);
 
 /// <summary>Raised when reaching a path would mean passing through something that is not a real folder.</summary>
 /// <summary>What <see cref="FolderFs.Access"/> found at a folder.</summary>
@@ -162,7 +163,7 @@ internal sealed partial class FolderFs
             return null;
         }
 
-        return new FsEntry(false, file.Length, file.LastWriteTimeUtc.Ticks);
+        return new FsEntry(false, file.Length, file.LastWriteTimeUtc.Ticks, ATimeTicks: file.LastAccessTimeUtc.Ticks);
     }
 
     /// <summary>Creates the folder at <paramref name="rel"/> and any missing folders above it.</summary>

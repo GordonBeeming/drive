@@ -41,6 +41,26 @@ public sealed class FolderAdapterTests : IDisposable
     }
 
     [Fact]
+    public void Whether_access_times_are_reported_is_what_a_late_read_does_to_a_file_here()
+    {
+        // The same experiment by hand: a file whose access time is two days old but newer than its last change is read.
+        var probe = Path.Combine(_root, "probe.txt");
+        File.WriteAllBytes(probe, [1]);
+        var now = DateTime.UtcNow;
+        File.SetLastWriteTimeUtc(probe, now - TimeSpan.FromDays(3));
+        File.SetLastAccessTimeUtc(probe, now - TimeSpan.FromDays(2));
+        using (var stream = File.OpenRead(probe))
+        {
+            _ = stream.ReadByte();
+        }
+
+        var moved = File.GetLastAccessTimeUtc(probe) > now - TimeSpan.FromDays(1);
+
+        Assert.Equal(moved, _adapter.ReportsAccess);
+        Assert.Empty(Directory.GetFiles(_root, ".drive-tmp-*"));
+    }
+
+    [Fact]
     public async Task A_placeholder_is_a_zero_byte_file_that_is_not_materialised()
     {
         await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("a/b.txt", NodeKind.File, 1234, 3), default);

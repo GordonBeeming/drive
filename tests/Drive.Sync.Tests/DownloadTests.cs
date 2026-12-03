@@ -329,4 +329,37 @@ public sealed class DownloadTests : IAsyncLifetime
         Assert.Equal("placeholder", StateOf("below/inner.txt"));
         Assert.Equal("placeholder", StateOf("below/deeper/more.txt"));
     }
+
+    [Fact]
+    public async Task A_pull_that_waits_for_a_file_already_downloading_returns_only_once_it_has_content()
+    {
+        var content = TestDevice.Random(300_000, seed: 41);
+        await _server.SeedFileAsync(_mount.Id, "busy-dl.txt", content);
+        await _b.AttachAsync(_mount);
+        var downloading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.Hook = async (_, call, ct) =>
+        {
+            if (call == "OpenChunkAsync")
+            {
+                downloading.TrySetResult();
+                await release.Task.WaitAsync(ct);
+            }
+        };
+
+        // A queued download starts and is held in the middle of fetching the content.
+        await _b.Daemon.PullAsync(null, _b.PathOf("busy-dl.txt"), false, CancellationToken.None);
+        await downloading.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal("hydrating", StateOf("busy-dl.txt"));
+
+        // Nothing in a pull awaits before it reaches the file's state, so an answer given without waiting for the
+        // download is already there when the call returns.
+        var pulled = _b.Daemon.PullAsync(null, _b.PathOf("busy-dl.txt"), true, CancellationToken.None);
+        Assert.False(pulled.IsCompleted, "the open was answered while the file was still downloading");
+        release.SetResult();
+        var result = await pulled;
+
+        Assert.True(result.Hydrated);
+        Assert.Equal(content, _b.Read("busy-dl.txt"));
+    }
 }

@@ -186,7 +186,19 @@ internal sealed partial class MountEngine
         {
             try
             {
-                var response = await MountWriteAsync(() => Api.RequestLeasesAsync(MountId, new BatchLeaseRequest(slice), ct), 0, ct).ConfigureAwait(false);
+                var response = await MountWriteAsync(
+                    async () =>
+                    {
+                        var granted = await Api.RequestLeasesAsync(MountId, new BatchLeaseRequest(slice), ct).ConfigureAwait(false);
+                        foreach (var item in granted.Items)
+                        {
+                            NoteGranted(item.NodeId, item.Lease);
+                        }
+
+                        return granted;
+                    },
+                    0,
+                    ct).ConfigureAwait(false);
                 foreach (var item in response.Items)
                 {
                     result[item.NodeId] = new PrefetchedLease(item.Lease, item.ErrorCode);
@@ -231,7 +243,16 @@ internal sealed partial class MountEngine
 
         try
         {
-            return await MountWriteAsync(() => Api.RequestLeaseAsync(nodeId, ct), 0, ct, urgent: true).ConfigureAwait(false);
+            return await MountWriteAsync(
+                async () =>
+                {
+                    var granted = await Api.RequestLeaseAsync(nodeId, ct).ConfigureAwait(false);
+                    NoteGranted(nodeId, granted);
+                    return granted;
+                },
+                0,
+                ct,
+                urgent: true).ConfigureAwait(false);
         }
         catch (DriveApiException ex) when (ex.Code == ErrorCodes.PendingUpload)
         {

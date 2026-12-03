@@ -24,6 +24,12 @@ public sealed class FolderAdapterOptions
     /// file system the mount lives on. Tests set it to get the same behaviour on every platform.
     /// </summary>
     public bool? FoldNames { get; set; }
+
+    /// <summary>
+    /// Whether the file system records reads in a file's access time well enough to tell a file in use from a cold one.
+    /// Null (the default) asks the file system the mount lives on. Tests set it to get the same behaviour everywhere.
+    /// </summary>
+    public bool? AccessTimes { get; set; }
 }
 
 /// <summary>Builds a <see cref="FolderAdapter"/> for each mount that is attached to an ordinary folder.</summary>
@@ -86,6 +92,7 @@ public sealed class FolderAdapter : IPlatformAdapter
     private Task? _pump;
     private Task? _scanLoop;
     private (bool Case, bool Normalization)? _folding;
+    private bool? _accessTimes;
 
     private readonly record struct Entry(bool IsFolder, long Size, long MTimeTicks);
 
@@ -257,6 +264,79 @@ public sealed class FolderAdapter : IPlatformAdapter
         {
             _log.LogWarning(ex, "Could not ask {Root} how it compares names; treating names that differ in case as one.", _root);
             return (true, true);
+        }
+        finally
+        {
+            TryUnlink(probe);
+        }
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// True when the file system moves a file's access time on a read that comes long after the last one. Linux's
+    /// default (relatime) does, at most once a day, which is fine against an age counted in days. APFS by default moves
+    /// it only while it is older than the last modification, so a file read every day still shows the first read after
+    /// its last change; there, and under noatime, this is false and nothing is evicted for age.
+    /// </remarks>
+    public bool ReportsAccess
+    {
+        get
+        {
+            if (_accessTimes is { } known)
+            {
+                return known;
+            }
+
+            // Asked again next time when the folder could not be asked now (missing, unreadable): a guess would stick.
+            var probed = ProbeAccessTimes();
+            if (probed is { } answer)
+            {
+                _accessTimes = answer;
+            }
+
+            return probed ?? false;
+        }
+    }
+
+    /// <summary>
+    /// Reads a file whose access time is two days old but newer than its last change, and looks whether the read moved
+    /// it. Null when the file system could not be asked.
+    /// </summary>
+    private bool? ProbeAccessTimes()
+    {
+        if (_options.AccessTimes is { } configured)
+        {
+            return configured;
+        }
+
+        if (!_fs.RootExists())
+        {
+            return null;
+        }
+
+        var probe = TempPrefix + "atime-" + Guid.NewGuid().ToString("N")[..8];
+        try
+        {
+            var now = DateTime.UtcNow;
+            using (var handle = _fs.CreateNew(probe))
+            {
+                RandomAccess.Write(handle, "x"u8, 0);
+                File.SetLastWriteTimeUtc(handle, now - TimeSpan.FromDays(3));
+                File.SetLastAccessTimeUtc(handle, now - TimeSpan.FromDays(2));
+            }
+
+            using (var handle = _fs.OpenRead(probe))
+            {
+                var buffer = new byte[1];
+                _ = RandomAccess.Read(handle, buffer, 0);
+            }
+
+            return _fs.Stat(probe) is { ATimeTicks: var accessed } && accessed > (now - TimeSpan.FromDays(1)).Ticks;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.LogWarning(ex, "Could not ask {Root} whether it records reads; not evicting files for age for now.", _root);
+            return null;
         }
         finally
         {
@@ -996,7 +1076,9 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
 
         var dirty = clean is null || clean.Value.Size != entry.Length || clean.Value.MTimeTicks != ticks;
-        return new LocalState(true, NodeKind.File, true, dirty, entry.Length, modified, movedFrom, Generation: GenerationOf(entry));
+        return new LocalState(
+            true, NodeKind.File, true, dirty, entry.Length, modified, movedFrom, Generation: GenerationOf(entry),
+            AccessedAt: entry.ATimeTicks > 0 && ReportsAccess ? new DateTimeOffset(entry.ATimeTicks, TimeSpan.Zero) : null);
     }
 
     /// <summary>

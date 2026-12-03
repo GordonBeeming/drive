@@ -4,6 +4,7 @@ using Drive.Contracts.Client;
 using Drive.Contracts.Errors;
 using Drive.Contracts.Mounts;
 using Drive.Contracts.Nodes;
+using Drive.Contracts.Sync;
 using Drive.Sync.Chunking;
 using Drive.Sync.Platform;
 using Drive.Sync.Rules;
@@ -27,6 +28,9 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private readonly FastCdcChunker _chunker = new();
     private readonly SemaphoreSlim _treeLock = new(1, 1);
     private readonly SemaphoreSlim _slots;
+
+    /// <summary>Slots for what a person is waiting on (an open), so background transfers never queue it.</summary>
+    private readonly SemaphoreSlim _interactiveSlots = new(4);
     private readonly Signal _eventSignal = new();
     private readonly Signal _workSignal = new();
     private readonly Signal _doneSignal = new();
@@ -37,6 +41,9 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     /// <summary>The version number each running hydration is fetching, so the feed's notice of that very version is not taken for a newer one.</summary>
     private readonly ConcurrentDictionary<NodeId, long> _hydratingVersion = new();
     private readonly ConcurrentDictionary<NodeId, SemaphoreSlim> _hydrationGates = new();
+
+    /// <summary>How many lease grants this engine has received per file since it started.</summary>
+    private readonly ConcurrentDictionary<NodeId, long> _grants = new();
     private readonly ConcurrentDictionary<ContentHash, Task> _sending = new();
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ChunkDownloader _downloader;
@@ -404,4 +411,31 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
         }, ct);
 
     private static DriveApiException ApiError(string code) => new(ApiProblem.For(code));
+
+    /// <summary>
+    /// Called with a step name between the steps of an operation whose interleaving with another matters
+    /// ("evict:released-tree", ...). Tests run the competing operation from it to make that interleaving happen every time.
+    /// </summary>
+    internal Func<string, CancellationToken, Task>? Steps { get; set; }
+
+    private Task StepAsync(string step, CancellationToken ct) => Steps is { } steps ? steps(step, ct) : Task.CompletedTask;
+
+    /// <summary>
+    /// Records a lease the server has just granted, inside the write gate and before anything else can look at it: its
+    /// generation, and that a grant happened at all, because a grant of the lease this device already holds carries the
+    /// same generation and only the count tells it from no grant.
+    /// </summary>
+    private void NoteGranted(NodeId nodeId, LeaseInfo? lease)
+    {
+        if (lease is null)
+        {
+            return;
+        }
+
+        _grants.AddOrUpdate(nodeId, 1, (_, count) => count + 1);
+        if (lease.Generation > 0)
+        {
+            Store.SetLeaseGeneration(MountId, nodeId, lease.Generation);
+        }
+    }
 }
