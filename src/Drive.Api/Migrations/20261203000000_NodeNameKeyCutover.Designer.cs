@@ -12,8 +12,8 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 namespace Drive.Api.Migrations;
 
 [DbContext(typeof(DriveDbContext))]
-[Migration("20261202055005_NodeNameKeyCutover")]
-partial class _20261202055005_NodeNameKeyCutover
+[Migration("20261203000000_NodeNameKeyCutover")]
+partial class _20261203000000_NodeNameKeyCutover
 {
     /// <inheritdoc />
     protected override void BuildTargetModel(ModelBuilder modelBuilder)

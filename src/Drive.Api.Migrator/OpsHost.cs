@@ -12,7 +12,11 @@ namespace Drive.Api.Migrator;
 public static class OpsHost
 {
     public const string MigrateVerb = "migrate";
+    public const string CutoverVerb = "cutover";
     public const string SweepVerb = "sweep";
+
+    /// <summary>Makes <c>migrate</c> run the cutover as well, for an environment with no old writer to wait for.</summary>
+    public const string CutoverFlag = "--cutover";
 
     public static HostApplicationBuilder CreateBuilder(string[] args)
     {

@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
-# Runs the database migration job to completion, then (and only then) rolls the API to the new image.
+# Runs the database migration job to completion, rolls the API to the new image, and only once that revision is
+# serving and healthy runs the cutover step.
+#
+# The schema change is staged so the API revision still serving while the job runs keeps working: the job's
+# `migrate` verb only adds and fills; the `cutover` verb, started afterwards with an argument override, makes the new
+# name key unique and drops the old index, and refuses while an old writer is still creating nodes.
 #
 # The migrate job runs inside the VNet, so the runner never touches SQL: every call here is an ARM
-# call. The API is never touched unless the execution ends in Succeeded.
+# call. The API is never touched unless the migrate execution ends in Succeeded.
 #
 # The images are digest references (name@sha256:...), never tags.
 #
-# Exit codes: 0 rolled, 1 migration failed or API unhealthy, 2 timed out, 64 bad usage.
+# Exit codes: 0 rolled and cut over, 1 migration failed or API unhealthy, 2 timed out, 3 the cutover failed or timed out
+# (the API is serving and the schema is expanded, which every revision can use; run the cutover again), 64 bad usage.
 set -euo pipefail
 
 : "${RESOURCE_GROUP:?RESOURCE_GROUP is required}"
@@ -90,47 +96,63 @@ print_job_logs() {
   fi
 }
 
+# Starts the job (with the given container arguments, if any) and waits for the execution to end.
+# Sets $execution; returns 0 on Succeeded, 1 on a failed end state, 2 on a timeout.
+run_job_execution() {
+  local label="$1"
+  shift
+  local start_args=("$@")
+  execution="$(az containerapp job start \
+    --resource-group "$RESOURCE_GROUP" --name "$MIGRATE_JOB_NAME" \
+    ${start_args[@]+"${start_args[@]}"} \
+    --query name --output tsv)"
+  if [[ -z "$execution" ]]; then
+    echo "deploy: the $label job start returned no execution name" >&2
+    return 1
+  fi
+  echo "deploy: started $label execution $execution"
+
+  local status="" deadline=$((SECONDS + MIGRATE_TIMEOUT_SECONDS))
+  while :; do
+    status="$(az containerapp job execution show \
+      --resource-group "$RESOURCE_GROUP" --name "$MIGRATE_JOB_NAME" \
+      --job-execution-name "$execution" \
+      --query properties.status --output tsv)"
+    echo "deploy: $label execution $execution is $status"
+
+    case "$status" in
+      Succeeded) return 0 ;;
+      Failed | Stopped | Degraded | Cancelled)
+        echo "deploy: $label ended as $status" >&2
+        summary "The $label execution \`$execution\` ended as **$status**."
+        print_job_logs "$execution"
+        return 1
+        ;;
+    esac
+
+    if ((SECONDS >= deadline)); then
+      echo "deploy: $label still $status after ${MIGRATE_TIMEOUT_SECONDS}s, giving up." >&2
+      echo "deploy: execution $execution is left running; check it before deploying again." >&2
+      summary "The $label execution \`$execution\` timed out (last status **$status**)."
+      return 2
+    fi
+    sleep "$POLL_INTERVAL_SECONDS"
+  done
+}
+
 echo "deploy: pointing job $MIGRATE_JOB_NAME at $MIGRATOR_IMAGE"
 az containerapp job update \
   --resource-group "$RESOURCE_GROUP" --name "$MIGRATE_JOB_NAME" \
   --image "$MIGRATOR_IMAGE" --only-show-errors --output none
 
-execution="$(az containerapp job start \
-  --resource-group "$RESOURCE_GROUP" --name "$MIGRATE_JOB_NAME" \
-  --query name --output tsv)"
-if [[ -z "$execution" ]]; then
-  echo "deploy: the job start returned no execution name" >&2
-  exit 1
+execution=""
+migrate_code=0
+run_job_execution migration || migrate_code=$?
+if ((migrate_code != 0)); then
+  echo "deploy: the API will not be rolled" >&2
+  summary "The API was not rolled."
+  exit "$migrate_code"
 fi
-echo "deploy: started execution $execution"
-
-status=""
-deadline=$((SECONDS + MIGRATE_TIMEOUT_SECONDS))
-while :; do
-  status="$(az containerapp job execution show \
-    --resource-group "$RESOURCE_GROUP" --name "$MIGRATE_JOB_NAME" \
-    --job-execution-name "$execution" \
-    --query properties.status --output tsv)"
-  echo "deploy: execution $execution is $status"
-
-  case "$status" in
-    Succeeded) break ;;
-    Failed | Stopped | Degraded | Cancelled)
-      echo "deploy: migration ended as $status, the API will not be rolled" >&2
-      summary "Migration execution \`$execution\` ended as **$status**. The API was not rolled."
-      print_job_logs "$execution"
-      exit 1
-      ;;
-  esac
-
-  if ((SECONDS >= deadline)); then
-    echo "deploy: migration still $status after ${MIGRATE_TIMEOUT_SECONDS}s, giving up. The API will not be rolled." >&2
-    echo "deploy: execution $execution is left running; check it before deploying again." >&2
-    summary "Migration execution \`$execution\` timed out (last status **$status**). The API was not rolled."
-    exit 2
-  fi
-  sleep "$POLL_INTERVAL_SECONDS"
-done
 
 summary "Migration execution \`$execution\` succeeded."
 
@@ -169,8 +191,7 @@ while :; do
   case "$state" in
     "Provisioned Running Healthy")
       summary "API revision \`$revision\` is healthy on \`$API_IMAGE\`."
-      echo "deploy: done"
-      exit 0
+      break
       ;;
     Failed* | *" Failed "*)
       # Unhealthy is not terminal: probes report it while the container is still starting, so only the timeout ends that case.
@@ -188,3 +209,18 @@ while :; do
   fi
   sleep "$POLL_INTERVAL_SECONDS"
 done
+
+# The revision that writes name keys is serving and the previous one has been replaced, so nothing is left that needs
+# the old index. A failure here leaves a working system: the expanded schema suits every revision, and the step can be
+# run again.
+echo "deploy: running the cutover"
+cutover_code=0
+run_job_execution cutover --args cutover || cutover_code=$?
+if ((cutover_code != 0)); then
+  echo "deploy: the cutover did not complete; the API is serving on the expanded schema. Run the cutover again." >&2
+  summary "The cutover did not complete. The API is serving and the schema is expanded; run the cutover again."
+  exit 3
+fi
+
+summary "Cutover execution \`$execution\` succeeded."
+echo "deploy: done"

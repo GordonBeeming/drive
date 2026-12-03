@@ -63,31 +63,127 @@ public sealed class MigrationUpgradeTests
         return await host.Services.GetRequiredService<MigrateCommand>().RunAsync(CancellationToken.None);
     }
 
+    private static async Task<int> CutoverVerbAsync(string connection)
+    {
+        var builder = OpsHost.CreateBuilder([]);
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:drivedb"] = connection });
+        using var host = builder.Build();
+        return await host.Services.GetRequiredService<MigrateCommand>().CutoverAsync(CancellationToken.None);
+    }
+
+    private static async Task<List<string>> IndexesAsync(DriveDbContext db) =>
+        await db.Database.SqlQuery<string>($"SELECT name AS Value FROM sys.indexes WHERE object_id = OBJECT_ID('Nodes') AND name LIKE 'IX_Nodes_%'").ToListAsync();
+
+    private static bool CutoverPending(DriveDbContext db) =>
+        db.Database.GetPendingMigrations().Any(m => m.EndsWith("_NodeNameKeyCutover", StringComparison.Ordinal));
+
     [Fact]
-    public async Task A_database_at_the_previous_schema_with_data_upgrades_and_a_second_run_changes_nothing()
+    public async Task Migrate_expands_and_keys_the_rows_and_leaves_the_old_index_so_an_old_writer_keeps_working_until_the_cutover()
     {
         await using var old = await StartAtPreviousSchemaAsync();
         var now = DateTimeOffset.UtcNow;
         var names = new[] { "Dup.txt", "dup.txt", "Other.txt", "Straße.txt", "STRASSE.txt" };
         foreach (var name in names)
         {
-            await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, Guid.NewGuid(), name, now);
+            await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, Guid.NewGuid(), name, now.AddMinutes(-10));
         }
 
         Assert.Equal(0, await MigrateVerbAsync(old.Connection));
 
         await using var after = new DriveDbContext(new DbContextOptionsBuilder<DriveDbContext>().UseSqlServer(old.Connection).Options);
-        Assert.Empty(await after.Database.GetPendingMigrationsAsync());
-        Assert.Equal(names.Length + 1, await after.Nodes.CountAsync());
+        Assert.True(CutoverPending(after));
+        Assert.Single(await after.Database.GetPendingMigrationsAsync());
         Assert.Equal(0, await after.Nodes.CountAsync(n => n.NameKey == ""));
-        var children = await after.Nodes.Where(n => n.ParentId == old.RootId).ToListAsync();
-        Assert.Equal(names.Length, children.Select(c => c.NameKey).Distinct().Count());
-        Assert.Equal(names.Length, children.Count);
+        Assert.Equal(names.Length + 1, await after.Nodes.CountAsync());
+        var indexes = await IndexesAsync(after);
+        Assert.Contains("IX_Nodes_MountId_ParentId_Name", indexes);
+        Assert.DoesNotContain("IX_Nodes_MountId_ParentId_NameKey", indexes);
 
+        // The old API revision, still serving: it names no NameKey, and two siblings it creates are both accepted.
+        await InsertOldNodeAsync(after, old.MountId, old.RootId, Guid.NewGuid(), "late-one.txt", now);
+        await InsertOldNodeAsync(after, old.MountId, old.RootId, Guid.NewGuid(), "late-two.txt", now);
+
+        // Running migrate again changes nothing about the schema and keys what the old writer added.
         var applied = (await after.Database.GetAppliedMigrationsAsync()).ToList();
         Assert.Equal(0, await MigrateVerbAsync(old.Connection));
         Assert.Equal(applied, (await after.Database.GetAppliedMigrationsAsync()).ToList());
-        Assert.Equal(names.Length + 1, await after.Nodes.CountAsync());
+        Assert.Equal(0, await after.Nodes.CountAsync(n => n.NameKey == ""));
+    }
+
+    [Fact]
+    public async Task The_cutover_refuses_while_an_old_writer_is_still_creating_nodes_and_then_dedupes_and_makes_the_key_unique()
+    {
+        await using var old = await StartAtPreviousSchemaAsync();
+        var now = DateTimeOffset.UtcNow;
+        foreach (var name in new[] { "Dup.txt", "dup.txt", "Other.txt" })
+        {
+            await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, Guid.NewGuid(), name, now.AddMinutes(-10));
+        }
+
+        Assert.Equal(0, await MigrateVerbAsync(old.Connection));
+
+        // The old revision is still serving: it creates a node without a key after the backfill.
+        var straggler = Guid.NewGuid();
+        await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, straggler, "straggler.txt", DateTimeOffset.UtcNow);
+
+        Assert.Equal(1, await CutoverVerbAsync(old.Connection));
+        Assert.True(CutoverPending(old.Context));
+        Assert.DoesNotContain("IX_Nodes_MountId_ParentId_NameKey", await IndexesAsync(old.Context));
+        Assert.Equal(1, await old.Context.Nodes.CountAsync(n => n.NameKey == ""));
+
+        // The old revision is gone and a minute has passed.
+        await old.Context.Database.ExecuteSqlAsync($"UPDATE Nodes SET CreatedAt = {DateTimeOffset.UtcNow.AddMinutes(-5)} WHERE Id = {straggler}");
+        Assert.Equal(0, await CutoverVerbAsync(old.Connection));
+
+        Assert.Empty(await old.Context.Database.GetPendingMigrationsAsync());
+        var keys = await old.Context.Nodes.Where(n => n.ParentId == old.RootId).Select(n => n.NameKey).ToListAsync();
+        Assert.Equal(4, keys.Distinct().Count());
+        Assert.DoesNotContain("", keys);
+        var indexes = await IndexesAsync(old.Context);
+        Assert.Contains("IX_Nodes_MountId_ParentId_NameKey", indexes);
+        Assert.DoesNotContain("IX_Nodes_MountId_ParentId_Name", indexes);
+
+        // This is why the cutover waits for the old writer to be gone: from here a writer that sets no key gets its first
+        // sibling in and is refused on the second.
+        await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, Guid.NewGuid(), "x", DateTimeOffset.UtcNow);
+        await Assert.ThrowsAsync<SqlException>(() => InsertOldNodeAsync(old.Context, old.MountId, old.RootId, Guid.NewGuid(), "y", DateTimeOffset.UtcNow));
+        await old.Context.Database.ExecuteSqlRawAsync("DELETE FROM Nodes WHERE NameKey = N''");
+
+        // Safe to run again.
+        Assert.Equal(0, await CutoverVerbAsync(old.Connection));
+        Assert.Equal(0, await MigrateVerbAsync(old.Connection));
+    }
+
+    [Fact]
+    public async Task A_database_that_ran_the_superseded_one_step_migration_upgrades_through_migrate_and_cutover()
+    {
+        await using var old = await StartAtPreviousSchemaAsync();
+        var now = DateTimeOffset.UtcNow;
+        foreach (var name in new[] { "One.txt", "two.txt" })
+        {
+            await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, Guid.NewGuid(), name, now.AddMinutes(-10));
+        }
+
+        // What the earlier version of the change left behind: the column, keys, the unique key index, no old index,
+        // and a history row under an id this build no longer has.
+        await old.Context.Database.ExecuteSqlRawAsync("DROP INDEX [IX_Nodes_MountId_ParentId_Name] ON [Nodes]");
+        await old.Context.Database.ExecuteSqlRawAsync("ALTER TABLE [Nodes] ADD [NameKey] nvarchar(510) COLLATE Latin1_General_100_BIN2 NOT NULL CONSTRAINT [DF_Nodes_NameKey] DEFAULT N''");
+        await old.Context.Database.ExecuteSqlRawAsync("UPDATE Nodes SET NameKey = LOWER(Name)");
+        await old.Context.Database.ExecuteSqlRawAsync(
+            "CREATE UNIQUE INDEX [IX_Nodes_MountId_ParentId_NameKey] ON [Nodes] ([MountId], [ParentId], [NameKey]) WHERE [DeletedAt] IS NULL");
+        await old.Context.Database.ExecuteSqlRawAsync(
+            "INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion]) VALUES (N'20261201183011_NodeNameKeys', N'11.0.0')");
+
+        Assert.Equal(0, await MigrateVerbAsync(old.Connection));
+        Assert.Equal(0, await CutoverVerbAsync(old.Connection));
+
+        Assert.Empty(await old.Context.Database.GetPendingMigrationsAsync());
+        var keys = await old.Context.Nodes.Where(n => n.ParentId == old.RootId).Select(n => n.NameKey).OrderBy(k => k).ToListAsync();
+        Assert.Equal(["one.txt", "two.txt"], keys);
+        var indexes = await IndexesAsync(old.Context);
+        Assert.Single(indexes, i => i == "IX_Nodes_MountId_ParentId_NameKey");
+        Assert.DoesNotContain("IX_Nodes_MountId_ParentId_Name", indexes);
+        Assert.DoesNotContain("IX_Nodes_KeylessNames", indexes);
     }
 
     [Fact]
@@ -106,9 +202,9 @@ public sealed class MigrationUpgradeTests
 
         Assert.Equal(0, await MigrateVerbAsync(old.Connection));
 
-        Assert.Empty(await old.Context.Database.GetPendingMigrationsAsync());
+        Assert.True(CutoverPending(old.Context));
         var keys = await old.Context.Nodes.Where(n => n.ParentId == old.RootId).Select(n => n.NameKey).ToListAsync();
-        Assert.Equal(2, keys.Distinct().Count());
+        Assert.Equal(2, keys.Count);
         Assert.DoesNotContain("", keys);
     }
 
@@ -138,7 +234,7 @@ public sealed class MigrationUpgradeTests
         Assert.True(await old.Context.Nodes.AnyAsync(n => n.NameKey == "" && n.ParentId == old.RootId));
 
         Assert.Equal(0, await MigrateVerbAsync(old.Connection));
-        Assert.Empty(await old.Context.Database.GetPendingMigrationsAsync());
+        Assert.True(CutoverPending(old.Context));
         Assert.Equal(0, await old.Context.Nodes.CountAsync(n => n.NameKey == ""));
     }
 
