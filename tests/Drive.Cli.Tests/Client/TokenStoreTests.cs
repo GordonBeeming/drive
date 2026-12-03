@@ -189,7 +189,22 @@ public sealed class TokenStoreTests
         var store = new KeychainTokenStore(service, Path.Combine(Path.GetTempPath(), service + ".lock"));
         try
         {
-            await Task.WhenAll(Enumerable.Range(0, 12).Select(i => Task.Run(() => KeychainCall.Run(() => store.Save(Sample with { AccessToken = $"token-{i}" })))));
+            // Saves, reads and clears from many threads: the Security framework can deadlock inside itself when a process
+            // enters it from several threads at once, which showed up as a stall with no prompt on screen.
+            await Task.WhenAll(Enumerable.Range(0, 12).Select(i => Task.Run(() =>
+            {
+                for (var round = 0; round < 3; round++)
+                {
+                    KeychainCall.Run(() => store.Save(Sample with { AccessToken = $"token-{i}" }));
+                    KeychainCall.Run(store.Load);
+                    if (i % 4 == 0)
+                    {
+                        KeychainCall.Run(store.Clear);
+                    }
+                }
+
+                KeychainCall.Run(() => store.Save(Sample with { AccessToken = $"token-{i}" }));
+            })));
 
             var stored = KeychainCall.Run(store.Load);
             Assert.NotNull(stored);
