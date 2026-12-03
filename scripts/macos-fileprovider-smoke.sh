@@ -216,11 +216,14 @@ echo "== 2b. an empty file lists, opens and stays empty"
 ctl "seed empty.txt 0 9" > /dev/null
 rc=1
 if wait_until 90 test -e "$link/empty.txt"; then
-  empty_sha="$(run_t 120 cat "$link/empty.txt" | shasum -a 256 | cut -c1-16)"
+  # A read that fails also prints nothing, which would match the hash of an empty file, so the command's own status is required.
+  empty_bytes="$work/empty.read"
+  run_t 120 cat "$link/empty.txt" > "$empty_bytes"; empty_read=$?
+  empty_sha="$(shasum -a 256 < "$empty_bytes" | cut -c1-16)"
   empty_size="$(stat -f %z "$link/empty.txt" 2>/dev/null)"
-  [[ "$empty_sha" == "$(printf '' | shasum -a 256 | cut -c1-16)" && "$empty_size" == 0 ]] && rc=0
+  [[ "$empty_read" == 0 && "$empty_sha" == "$(printf '' | shasum -a 256 | cut -c1-16)" && "$empty_size" == 0 ]] && rc=0
 fi
-check empty-file-opens "$rc" "empty.txt listed, cat returned no bytes and no error, size ${empty_size:-unknown}"
+check empty-file-opens "$rc" "empty.txt listed, cat exited ${empty_read:-unread} with no bytes, size ${empty_size:-unknown}"
 
 echo "== 3. a second device taking a file evicts it here"
 ctl "seed take.txt 4000 3" > /dev/null
