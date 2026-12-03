@@ -35,6 +35,7 @@ public static class WireFields
     public const string Name = "name";
     public const string Parent = "parent";
     public const string Mtime = "mtime";
+    public const string LastUsed = "lastUsed";
 }
 
 /// <summary>The identifier the extension uses for the domain's root folder.</summary>
@@ -89,6 +90,9 @@ public sealed class WireRequest
     /// <summary>On create of a file: whether the system handed over content (false for a dataless re-import).</summary>
     public bool? HasContents { get; set; }
 
+    /// <summary>On modify with <c>lastUsed</c>: when the user last used the item, seconds since the Unix epoch.</summary>
+    public double? LastUsed { get; set; }
+
     public List<string>? Fields { get; set; }
 
     public ulong Payload { get; set; }
@@ -113,6 +117,13 @@ public sealed class WireItem
     public string ContentVersion { get; set; } = string.Empty;
 
     public string MetaVersion { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Set to false while this device still holds content of the item that the server does not have. The system
+    /// never evicts an item that is not uploaded, so a save is not turned back into a placeholder before it is sent.
+    /// Absent means uploaded.
+    /// </summary>
+    public bool? Uploaded { get; set; }
 }
 
 /// <summary>The two item kinds on the wire.</summary>

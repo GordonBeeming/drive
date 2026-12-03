@@ -147,6 +147,27 @@ if ! wait_until 90 grep -q READY "$host_out"; then
 fi
 echo "   ready; $mount_name is linked at $link"
 
+# SMOKE_ONLY=access prints which time values move when ordinary programs read a materialised file, then stops.
+if [[ "${SMOKE_ONLY:-}" == access ]]; then
+  times() { echo "   $1: atime=$(stat -f %a "$link/probe.txt") mtime=$(stat -f %m "$link/probe.txt") ctime=$(stat -f %c "$link/probe.txt") lastused=$(mdls -raw -name kMDItemLastUsedDate "$link/probe.txt" 2>&1 | head -1) now=$(date +%s)"; }
+  ctl "seed probe.txt 3000 11" > /dev/null
+  wait_until 90 test -e "$link/probe.txt"
+  times "placeholder"
+  run_t 120 cat "$link/probe.txt" > /dev/null; times "after first cat (hydrated)"
+  sleep 20; times "20 s later, untouched"
+  run_t 60 cat "$link/probe.txt" > /dev/null; times "right after a second cat"
+  sleep 20; run_t 60 cp "$link/probe.txt" "$work/probe.copy"; times "right after cp"
+  sleep 20; run_t 60 head -c 10 "$link/probe.txt" > /dev/null; times "right after head"
+  sleep 30; times "30 s later"
+  if [[ "${SMOKE_PROBE_APP:-}" == 1 ]]; then
+    open -g -a TextEdit "$link/probe.txt"; sleep 10; times "after TextEdit opened it"; osascript -e 'tell application "TextEdit" to quit' 2>/dev/null
+    sleep 5; times "after TextEdit quit"
+  fi
+  echo "   requests the extension sent while the file was read and opened:"
+  grep -E "Request [0-9]+ (modify|fetch)" "$DRIVE_TEST_LOG" | sed 's/^/     /' | cut -c1-200
+  exit 0
+fi
+
 # ---------------------------------------------------------------------------------------------------------------
 # checks
 

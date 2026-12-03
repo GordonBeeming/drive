@@ -295,6 +295,37 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
     }
 
     [Fact]
+    public async Task An_item_is_not_uploaded_until_its_save_is_on_the_server_and_the_system_is_told_when_it_is()
+    {
+        var created = await UserCreatesAsync(WireIds.Root, string.Empty, "evictable.txt", TestDevice.Random(2000, 4));
+        Assert.False(created.Uploaded ?? true);
+        var anchor = await Extension.AnchorAsync();
+
+        await Wait.UntilAsync(() => mount.ServerVersion("evictable.txt") == 1, "evictable.txt on the server");
+        await Wait.UntilAsync(async () => (await Extension.StatAsync(created.Id)).Item?.Uploaded is null, "the item to count as uploaded");
+
+        // The flag changed after the system last saw the item, so the change feed carries it.
+        var changes = await Extension.ChangesAsync(anchor);
+        Assert.Contains(changes.Items ?? [], i => i.Id == created.Id && i.Uploaded is null);
+    }
+
+    [Fact]
+    public async Task The_system_saying_a_file_was_used_is_accepted_without_changing_it()
+    {
+        var item = await UserCreatesAsync(WireIds.Root, string.Empty, "used.txt", TestDevice.Random(1000, 5));
+        await Wait.UntilAsync(() => mount.ServerVersion("used.txt") == 1, "used.txt on the server");
+        var before = (await Extension.StatAsync(item.Id)).Item ?? throw new InvalidDataException("No item.");
+
+        var reply = await Extension.OkAsync(new WireRequest
+        {
+            Op = WireOps.Modify, Item = item.Id, Fields = [WireFields.LastUsed], LastUsed = 1.0, BaseContentVersion = before.ContentVersion, BaseMetaVersion = before.MetaVersion,
+        });
+
+        Assert.Equal(before.ContentVersion, reply.Item?.ContentVersion);
+        Assert.Equal(1, mount.ServerVersion("used.txt"));
+    }
+
+    [Fact]
     public async Task A_modification_request_the_system_could_not_take_is_asked_again()
     {
         var item = await UserCreatesAsync(WireIds.Root, string.Empty, "retry.txt", TestDevice.Random(2000, 1));

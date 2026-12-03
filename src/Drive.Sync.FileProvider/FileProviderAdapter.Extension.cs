@@ -104,7 +104,18 @@ public sealed partial class FileProviderAdapter
         Mtime = row.Mtime,
         ContentVersion = row.ContentVersion,
         MetaVersion = "m" + row.MetaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        Uploaded = IsUploaded(row) ? null : false,
     };
+
+    /// <summary>
+    /// A file is not uploaded while it holds a save the engine has not committed, or while the system made it here and the
+    /// engine does not know it yet. Folders hold nothing of their own.
+    /// </summary>
+    private static bool IsUploaded(ItemRow row) =>
+        row.IsDirectory
+        || (row.StagedKind != StagedKind.Pending
+            && !IsUnconfirmed(row)
+            && (row.CurrentHash is null || string.Equals(row.CurrentHash, row.CleanHash, StringComparison.Ordinal)));
 
     // ---- anchors ----
 
@@ -534,6 +545,13 @@ public sealed partial class FileProviderAdapter
         if (fields.Contains(WireFields.Mtime, StringComparer.Ordinal) && request.Mtime is { } mtime)
         {
             row = _catalog.Update(id, r => r with { Mtime = mtime }) ?? row;
+        }
+
+        if (fields.Contains(WireFields.LastUsed, StringComparer.Ordinal) && !row.IsDirectory)
+        {
+            // The system saying the user used the file (not a read by a program, which it does not report): a file in use
+            // is not one to evict as cold.
+            await ReportAsync(new LocalEvent(LocalEventKind.Accessed, path), ct).ConfigureAwait(false);
         }
 
         return ExtensionReply.Of(new WireReply { Id = request.Id, Item = ToWire(row) });
