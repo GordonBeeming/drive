@@ -498,7 +498,7 @@ public sealed class SafetyTests : IAsyncLifetime
         Assert.Equal(expected[hidden], File.ReadAllBytes(Directory.GetFiles(_a.Root, "*.md").Single()));
     }
 
-    // ---- round 2 ----
+    // ---- deletions decided as a set ----
 
     [Fact]
     public async Task A_mount_folder_swapped_for_an_unmarked_copy_holds_even_one_deletion()
@@ -604,7 +604,7 @@ public sealed class SafetyTests : IAsyncLifetime
         await _a.EventuallyStateAsync("race.txt", "hot");
     }
 
-    // ---- round 2, the running daemon (fable N1) ----
+    // ---- the root going away while the daemon runs ----
 
     private async Task<(string, byte[])[]> ManyAsync(int count)
     {

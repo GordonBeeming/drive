@@ -14,7 +14,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Drive.Api.Tests;
 
-/// <summary>Regressions for the second reviewer's findings: rate limiting, refresh grace, folded names, retryable races.</summary>
+/// <summary>Rate limiting, refresh grace, folded names and retryable races.</summary>
 public sealed class ReviewTwoTests(ApiFactory factory) : IClassFixture<ApiFactory>
 {
     private static async Task<ApiFactory> StartAsync(Dictionary<string, string?> settings)

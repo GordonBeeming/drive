@@ -357,7 +357,7 @@ public sealed class FolderAdapterSafetyTests : IAsyncLifetime
         Assert.Empty(Directory.GetFileSystemEntries(Outside));
     }
 
-    // ---- round 2: a save that replaces the file at the last moment ----
+    // ---- a save that replaces the file at the last moment ----
 
     /// <summary>What an editor's atomic save does: write a new file beside, then rename it over the original.</summary>
     private void SaveByRename(string rel, byte[] content)
