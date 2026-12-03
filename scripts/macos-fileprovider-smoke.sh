@@ -173,8 +173,12 @@ SWIFT
   sleep 20; run_t 60 head -c 10 "$probe" > /dev/null; times "right after head"
   sleep 30; times "30 s later"
   if [[ "${SMOKE_PROBE_APP:-}" == 1 ]]; then
-    open -g -a TextEdit "$probe"; sleep 10; times "after TextEdit opened it"; osascript -e 'tell application "TextEdit" to quit' 2>/dev/null
-    sleep 5; times "after TextEdit quit"
+    # The first open also downloads the file; the later ones open a file that is already on disk.
+    for n in 1 2 3; do
+      sleep 20; open -g -a TextEdit "$probe"; sleep 10; times "TextEdit open $n"
+      osascript -e 'tell application "TextEdit" to quit' 2>/dev/null
+    done
+    sleep 20; times "20 s after the last quit"
   fi
   echo "   requests the extension sent while the file was read and opened:"
   grep -E "Request [0-9]+ (modify|fetch)" "$DRIVE_TEST_LOG" | sed 's/^/     /' | cut -c1-200
@@ -385,6 +389,14 @@ evict_out="$(run_t 60 "$drive_bin" evict "$link/evictexp.txt" 2>&1)"
 echo "   Drive evict said: ${evict_out:-nothing}"
 rc=1; wait_until 30 grep -q "saved just before evict" "$link/evictexp.txt" && rc=0
 check evict-keeps-unsynced-save "$rc" "the save is still readable after the system was asked to evict (evict said: ${evict_out:-nothing})"
+
+# The save above must be on the server before the domain goes: macOS keeps the folder of a domain that is removed while it
+# holds a change it has not seen uploaded, under a dated name in ~/Library/CloudStorage, and nothing removes it after.
+if s="$(wait_commit evictexp.txt 2 "$(now_ms)" "$wait_secs")" || [[ "$(ctl "server-file evictexp.txt" | sed -n 's/.*version=\([0-9]*\).*/\1/p')" -ge 2 ]]; then
+  check evict-save-uploads 0 "the saved line reached the server, so detaching has nothing unsynced to keep"
+else
+  check evict-save-uploads 1 "the saved line did not reach the server within $wait_secs s"
+fi
 
 echo "== 12. detach removes the domain and the link, and a later attach lists the server again"
 ctl "a-detach force" | sed 's/^/   /'
