@@ -19,7 +19,8 @@ public sealed class TokenService(
     UserManager<AppUser> users,
     JwtKeys keys,
     IOptions<DriveOptions> options,
-    TimeProvider clock)
+    TimeProvider clock,
+    ILogger<TokenService> logger)
 {
     private static readonly JsonWebTokenHandler Handler = new();
 
@@ -104,7 +105,7 @@ public sealed class TokenService(
     /// waiting can no longer mint a live successor.
     /// </para>
     /// </summary>
-    public async Task<TokenResponse> RefreshAsync(string presented, CancellationToken ct)
+    public async Task<TokenResponse> RefreshAsync(string presented, string clientAddress, CancellationToken ct)
     {
         var hash = Hash(presented);
         var peek = await db.RefreshTokens.AsNoTracking()
@@ -139,6 +140,42 @@ public sealed class TokenService(
                 return null;
             }
 
+            // Inside the grace a replay is allowed, but not unnoticed: a thief of one refresh token would otherwise get the
+            // newest token every cycle for as long as it kept presenting the one before. Each replay is counted and logged,
+            // and the family is revoked when there are more than a lost response can explain or one comes from an address
+            // other than the one the rotation came from.
+            if (token.UsedAt is not null)
+            {
+                var limit = options.Value.Auth.RefreshReplayLimit;
+                var elsewhere = token.RotatedFromAddress is { } original && !string.Equals(original, clientAddress, StringComparison.Ordinal);
+                if (elsewhere || token.ReplayCount + 1 > limit)
+                {
+                    logger.LogWarning(
+                        "Refresh token replay refused and its family revoked: device {DeviceId}, address {Address}, replay {Replay} of at most {Limit}, from the rotation's own address {SameAddress}",
+                        token.DeviceId,
+                        clientAddress,
+                        token.ReplayCount + 1,
+                        limit,
+                        !elsewhere);
+                    await RevokeFamilyAsync(token.FamilyId, now, ct).ConfigureAwait(false);
+                    await tx.CommitAsync(ct).ConfigureAwait(false);
+                    return null;
+                }
+
+                logger.LogWarning(
+                    "Refresh token shown again inside the grace: device {DeviceId}, address {Address}, replay {Replay} of at most {Limit}",
+                    token.DeviceId,
+                    clientAddress,
+                    token.ReplayCount + 1,
+                    limit);
+                await db.RefreshTokens
+                    .Where(t => t.Id == token.Id)
+                    .ExecuteUpdateAsync(
+                        u => u.SetProperty(t => t.ReplayCount, t => t.ReplayCount + 1).SetProperty(t => t.LastReplayAt, now),
+                        ct)
+                    .ConfigureAwait(false);
+            }
+
             var user = await users.FindByIdAsync(token.UserId.ToString("D")).ConfigureAwait(false);
             if (user is null || await users.IsLockedOutAsync(user).ConfigureAwait(false))
             {
@@ -159,7 +196,7 @@ public sealed class TokenService(
 
             await db.RefreshTokens
                 .Where(t => t.Id == token.Id)
-                .ExecuteUpdateAsync(s => s.SetProperty(t => t.UsedAt, now), ct)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.UsedAt, now).SetProperty(t => t.RotatedFromAddress, clientAddress), ct)
                 .ConfigureAwait(false);
 
             if (token.DeviceId is { } deviceId)
@@ -257,9 +294,9 @@ public sealed class TokenService(
     /// The refresh token for a row: its id and a keyed hash of it. Unguessable without the signing key, and the same
     /// every time it is derived, so a replay inside the grace can return the successor it first returned.
     /// </summary>
-    private string Derive(Guid id) => Derive(id, keys.Current);
+    private string Derive(Guid id) => Derive(id, keys.RefreshDerivation[0]);
 
-    private IEnumerable<SymmetricSecurityKey> DerivationKeys() => keys.Previous is { } previous ? [keys.Current, previous] : [keys.Current];
+    private IEnumerable<SymmetricSecurityKey> DerivationKeys() => keys.RefreshDerivation;
 
     private static string Derive(Guid id, SymmetricSecurityKey key)
     {

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Threading.RateLimiting;
 using Drive.Contracts;
 using Drive.Contracts.Errors;
@@ -14,6 +15,7 @@ public static class RateLimiting
     /// </summary>
     public static IServiceCollection AddDriveRateLimiting(this IServiceCollection services)
     {
+        services.AddSingleton<AddressObservation>();
         services.AddRateLimiter(limiter =>
         {
             limiter.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -78,38 +80,114 @@ public static class RateLimiting
         });
 }
 
-/// <summary>Works out which address a request really came from, believing the tunnel's header only from a trusted peer.</summary>
+/// <summary>What the API worked out about who sent a request, for the rate limiter and for the one-time log line.</summary>
+/// <param name="Bucket">The address the request is limited as.</param>
+/// <param name="Peer">The TCP peer, with an IPv4-mapped IPv6 address turned into IPv4.</param>
+/// <param name="Forwarded">The rightmost <c>X-Forwarded-For</c> entry (the one the platform's ingress adds), if there is one and it parses.</param>
+/// <param name="Trusted">Whether the sender (the forwarded entry, or the peer when there is no forwarded header) is inside a trusted range.</param>
+/// <param name="TunnelHeaderPresent">Whether <c>CF-Connecting-IP</c> was sent. Its value is never logged.</param>
+public sealed record AddressDecision(string Bucket, IPAddress Peer, IPAddress? Forwarded, bool Trusted, bool TunnelHeaderPresent);
+
+/// <summary>
+/// Works out which address a request really came from. The tunnel's <c>CF-Connecting-IP</c> is believed only when whoever
+/// delivered the request is inside a configured trusted range. Behind Container Apps ingress that is the rightmost
+/// <c>X-Forwarded-For</c> entry, the one the ingress itself adds (any entry to its left was sent by the caller and is never
+/// read), because the TCP peer there is not documented. With no forwarded header at all (local runs, tests, a direct
+/// connection) the TCP peer is what delivered it. An IPv4-mapped IPv6 address is turned into IPv4 before any comparison,
+/// since a range of one family never contains an address of the other.
+/// </summary>
 public static class ClientAddress
 {
     public const string TunnelHeader = "CF-Connecting-IP";
 
+    public const string ForwardedHeader = "X-Forwarded-For";
+
+    /// <summary>Written once, on the first API request after start, so a deployment can check which range its proxy connects from.</summary>
+    public const string ObservedTemplate =
+        "Rate limit address check: peer {Peer}, rightmost forwarded entry {Forwarded}, within the trusted range {Trusted}, tunnel header present {TunnelHeaderPresent}";
+
     public static string Resolve(HttpContext context, RateLimitOptions options)
     {
-        // A peer-less in-memory request has no address; it is treated as 0.0.0.0, which a test can name as trusted.
-        var peer = context.Connection.RemoteIpAddress ?? System.Net.IPAddress.Any;
-        if (options.TrustedProxies.Count > 0
-            && IsTrusted(peer, options.TrustedProxies)
-            && System.Net.IPAddress.TryParse(context.Request.Headers[TunnelHeader].ToString(), out var client))
-        {
-            return Normalise(client);
-        }
-
-        return Normalise(peer);
+        var decision = Decide(
+            context.Connection.RemoteIpAddress,
+            context.Request.Headers[ForwardedHeader].ToString(),
+            context.Request.Headers[TunnelHeader].ToString(),
+            options.TrustedProxies);
+        context.RequestServices.GetService<AddressObservation>()?.Observe(context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Drive.Api.RateLimit"), decision);
+        return decision.Bucket;
     }
 
-    private static bool IsTrusted(System.Net.IPAddress peer, List<string> trusted)
+    public static AddressDecision Decide(System.Net.IPAddress? remote, string? forwardedFor, string? tunnelHeader, IReadOnlyList<string> trustedRanges)
+    {
+        // A peer-less in-memory request has no address; it is treated as 0.0.0.0, which a test can name as trusted.
+        var peer = ToIPv4IfMapped(remote ?? System.Net.IPAddress.Any);
+        var forwardedPresent = !string.IsNullOrWhiteSpace(forwardedFor);
+        var forwarded = forwardedPresent ? RightmostEntry(forwardedFor!) : null;
+
+        // A forwarded header that cannot be read names nobody, so nobody is trusted; it is not a reason to fall back to the peer.
+        var sender = forwardedPresent ? forwarded : peer;
+        var trusted = sender is not null && trustedRanges.Count > 0 && IsTrusted(sender, trustedRanges);
+        var tunnelPresent = !string.IsNullOrWhiteSpace(tunnelHeader);
+
+        string bucket;
+        if (trusted && tunnelPresent && System.Net.IPAddress.TryParse(tunnelHeader!.Trim(), out var client))
+        {
+            bucket = Normalise(client);
+        }
+        else
+        {
+            bucket = Normalise(trusted ? sender! : peer);
+        }
+
+        return new AddressDecision(bucket, peer, forwarded, trusted, tunnelPresent);
+    }
+
+    private static System.Net.IPAddress? RightmostEntry(string header)
+    {
+        var last = header.Split(',')[^1].Trim();
+        return System.Net.IPAddress.TryParse(last, out var address) ? ToIPv4IfMapped(address) : null;
+    }
+
+    private static System.Net.IPAddress ToIPv4IfMapped(System.Net.IPAddress address) =>
+        address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+
+    private static bool IsTrusted(System.Net.IPAddress sender, IReadOnlyList<string> trusted)
     {
         foreach (var entry in trusted)
         {
-            if (System.Net.IPNetwork.TryParse(entry, out var network) && network.Contains(peer))
+            if (TryParseRange(entry, out var network, out var single))
             {
-                return true;
-            }
+                if (network is { } range && range.Contains(sender))
+                {
+                    return true;
+                }
 
-            if (System.Net.IPAddress.TryParse(entry, out var single) && single.Equals(peer))
-            {
-                return true;
+                if (single is { } one && one.Equals(sender))
+                {
+                    return true;
+                }
             }
+        }
+
+        return false;
+    }
+
+    /// <summary>Reads a trusted entry: a CIDR range or a single address, either family; an IPv4-mapped IPv6 single address is read as IPv4.</summary>
+    public static bool TryParseRange(string entry, out System.Net.IPNetwork? network, out System.Net.IPAddress? single)
+    {
+        network = null;
+        single = null;
+        var text = entry.Trim();
+        if (System.Net.IPNetwork.TryParse(text, out var parsed))
+        {
+            network = parsed;
+            return true;
+        }
+
+        if (System.Net.IPAddress.TryParse(text, out var address))
+        {
+            single = ToIPv4IfMapped(address);
+            return true;
         }
 
         return false;
@@ -130,6 +208,20 @@ public static class ClientAddress
         }
 
         return address.ToString();
+    }
+}
+
+/// <summary>Logs what the API saw about the sender on the first request after start, once per process.</summary>
+public sealed class AddressObservation
+{
+    private int _logged;
+
+    public void Observe(ILogger log, AddressDecision decision)
+    {
+        if (Interlocked.Exchange(ref _logged, 1) == 0)
+        {
+            log.LogInformation(ClientAddress.ObservedTemplate, decision.Peer, decision.Forwarded?.ToString() ?? "none", decision.Trusted, decision.TunnelHeaderPresent);
+        }
     }
 }
 

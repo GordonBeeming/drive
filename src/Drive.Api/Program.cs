@@ -80,7 +80,7 @@ var app = builder.Build();
 StartupChecks.Validate(app.Configuration, app.Environment);
 foreach (var key in StartupChecks.MissingRecommended(app.Configuration))
 {
-    app.Logger.LogWarning("The setting {Key} is not set. Behind a proxy, rate limits then share the proxy's address.", key);
+    app.Logger.LogWarning("The setting {Key} is not set. Without a previous signing key, rotating the signing key signs every device out at once.", key);
 }
 
 // A short signing key is refused here too.
