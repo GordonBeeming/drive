@@ -78,11 +78,18 @@ public static class AuthEndpoints
         return TypedResults.Ok(await tokens.IssueAsync(user, device, null, ct).ConfigureAwait(false));
     }
 
-    private static async Task<IResult> RefreshAsync(RefreshRequest request, TokenService tokens, RefreshThrottle throttle, CancellationToken ct)
+    private static async Task<IResult> RefreshAsync(
+        RefreshRequest request,
+        HttpContext context,
+        TokenService tokens,
+        RefreshThrottle throttle,
+        Microsoft.Extensions.Options.IOptions<Drive.Api.Infrastructure.DriveOptions> options,
+        CancellationToken ct)
     {
         var presented = request.RefreshToken ?? string.Empty;
         throttle.Enforce(presented);
-        return TypedResults.Ok(await tokens.RefreshAsync(presented, ct).ConfigureAwait(false));
+        var address = ClientAddress.Resolve(context, options.Value.RateLimit);
+        return TypedResults.Ok(await tokens.RefreshAsync(presented, address, ct).ConfigureAwait(false));
     }
 
     private static async Task<IResult> LogoutAsync(LogoutRequest request, TokenService tokens, CancellationToken ct)

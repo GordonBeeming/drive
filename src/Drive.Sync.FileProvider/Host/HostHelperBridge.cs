@@ -232,6 +232,21 @@ public sealed class HostHelperBridge : IHostBridge
             {
                 return;
             }
+            catch (SocketException ex)
+            {
+                // A failed accept (out of descriptors, an aborted connection) must not end the loop for the life of the daemon.
+                _log.LogWarning(ex, "Accepting a connection on the helper socket failed; trying again.");
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(250), ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                continue;
+            }
 
             if (!PeerCredentials.IsSameUser(client))
             {
@@ -240,8 +255,55 @@ public sealed class HostHelperBridge : IHostBridge
                 continue;
             }
 
+            if (!await IsTheHelperWeStartedAsync(client, ct).ConfigureAwait(false))
+            {
+                _log.LogWarning("Refused a connection on the helper socket from a process this daemon did not start.");
+                client.Dispose();
+                continue;
+            }
+
             _ = Task.Run(() => ServeAsync(client, ct), CancellationToken.None);
         }
+    }
+
+    /// <summary>
+    /// When this daemon starts the helper itself, the only process that may be the helper is the one it started: the
+    /// daemon trusts the paths the helper returns, and any process of the same user could otherwise connect first and say
+    /// hello. A helper started by hand (development, tests) is vouched for by the user check alone.
+    /// </summary>
+    private async Task<bool> IsTheHelperWeStartedAsync(Socket client, CancellationToken ct)
+    {
+        if (_options.HostExecutable is null)
+        {
+            return true;
+        }
+
+        var peer = PeerCredentials.ProcessId(client);
+        for (var attempt = 0; attempt < 40; attempt++)
+        {
+            int? started;
+            lock (_gate)
+            {
+                started = _process?.Id;
+            }
+
+            if (started is not null)
+            {
+                return peer == started;
+            }
+
+            // The process object is stored a moment after it starts, and a quick helper can connect in between.
+            try
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(50), ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+        }
+
+        return false;
     }
 
     private async Task ServeAsync(Socket client, CancellationToken ct)

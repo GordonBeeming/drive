@@ -97,6 +97,35 @@ public sealed class HostBridgeTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_process_the_daemon_did_not_start_is_not_taken_for_the_helper()
+    {
+        // The daemon starts "sleep" as its helper (which exits at once); this test process is the stranger on the socket.
+        var supervised = Path.Combine(_dir, "s.sock");
+        await using var bridge = new HostHelperBridge(new HostHelperOptions
+        {
+            SocketPath = supervised, HostExecutable = "/bin/sleep", ConnectTimeout = TimeSpan.FromSeconds(2), RestartDelay = TimeSpan.FromMinutes(1), RestartDelayCap = TimeSpan.FromMinutes(1),
+        });
+        bridge.Start();
+        using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        await Wait.UntilAsync(() => File.Exists(supervised), "the helper socket");
+        await socket.ConnectAsync(new UnixDomainSocketEndPoint(supervised));
+        var stream = new NetworkStream(socket, ownsSocket: false);
+        await WireFraming.WriteHeaderAsync(stream, new HelperRequest { Id = 0, Op = HelperOps.Hello }, HelperJsonContext.Default.HelperRequest, CancellationToken.None);
+
+        HelperReply? greeting = null;
+        try
+        {
+            greeting = await WireFraming.ReadHeaderAsync(stream, HelperJsonContext.Default.HelperReply, CancellationToken.None);
+        }
+        catch (IOException)
+        {
+            // The daemon closed the connection before saying anything, which is the refusal.
+        }
+
+        Assert.Null(greeting);
+    }
+
+    [Fact]
     public async Task Adding_a_domain_asks_the_helper_and_returns_the_folder_it_made()
     {
         await using var helper = await ConnectHelperAsync(r => new HelperReply { Path = $"/cloud/Drive-{r.DisplayName}" });

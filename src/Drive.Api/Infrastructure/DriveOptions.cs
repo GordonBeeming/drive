@@ -60,6 +60,23 @@ public sealed class AuthOptions
     /// Later reuse revokes the family.
     /// </summary>
     public int RefreshReuseGraceSeconds { get; set; } = 60;
+
+    /// <summary>
+    /// How many times a rotated token may be shown again inside the grace. A lost response needs the client's retries
+    /// minus the first attempt, which is two with its default of three attempts. One more than that is a second holder of
+    /// the token, so the family is revoked.
+    /// </summary>
+    public int RefreshReplayLimit { get; set; } = 2;
+
+    /// <summary>
+    /// Key the refresh tokens are derived from, base64 or plain text of at least 32 bytes. Optional: when unset the signing
+    /// keys are used, which means anyone holding the signing key and the row ids can compute every live refresh token. Set
+    /// it, and keep the one before a change in <see cref="PreviousRefreshDerivationKey"/> while a grace window may still be open.
+    /// </summary>
+    public string? RefreshDerivationKey { get; set; }
+
+    /// <summary>The derivation key before the last change.</summary>
+    public string? PreviousRefreshDerivationKey { get; set; }
 }
 
 public sealed class RateLimitOptions

@@ -41,6 +41,16 @@ public static class StartupChecks
                 + "the address range the proxy in front of the API connects from, which Production needs so each client is limited on its own address");
         }
 
+        // Every entry must be a range or an address: one that cannot be read would trust nobody while the check above passes.
+        var unreadable = configuration.GetSection("Drive:RateLimit:TrustedProxies").GetChildren()
+            .Select(c => c.Value)
+            .Where(v => !string.IsNullOrWhiteSpace(v) && !ClientAddress.TryParseRange(v, out _, out _))
+            .ToList();
+        if (unreadable.Count > 0)
+        {
+            missing.Add("Drive:RateLimit:TrustedProxies entries that are not an address or a CIDR range: " + string.Join(", ", unreadable.Select(u => $"'{u}'")));
+        }
+
         if (missing.Count > 0)
         {
             throw new InvalidOperationException("The API cannot start without: " + string.Join("; ", missing) + ".");

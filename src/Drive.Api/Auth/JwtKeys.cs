@@ -19,7 +19,17 @@ public sealed class JwtKeys
         Current = Build(auth.SigningKey, "Drive:Auth:SigningKey")
             ?? throw new InvalidOperationException("Drive:Auth:SigningKey is not configured.");
         Previous = Build(auth.PreviousSigningKey, "Drive:Auth:PreviousSigningKey");
+
+        // Refresh tokens come from a key of their own when one is set, so the access-token signing key alone never yields a refresh token.
+        var refresh = Build(auth.RefreshDerivationKey, "Drive:Auth:RefreshDerivationKey");
+        var refreshPrevious = Build(auth.PreviousRefreshDerivationKey, "Drive:Auth:PreviousRefreshDerivationKey");
+        RefreshDerivation = refresh is not null
+            ? refreshPrevious is null ? [refresh] : [refresh, refreshPrevious]
+            : Previous is null ? [Current] : [Current, Previous];
     }
+
+    /// <summary>The keys refresh tokens are derived with, newest first: new tokens use the first, a replay may match any.</summary>
+    public IReadOnlyList<SymmetricSecurityKey> RefreshDerivation { get; }
 
     public SymmetricSecurityKey Current { get; }
 

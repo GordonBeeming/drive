@@ -8,6 +8,8 @@ public sealed class WriteGateTests
     private sealed class ConnectionFailure(string reason) : Exception(reason), Drive.Contracts.Errors.IConnectionFailure
     {
         public string Reason => Message;
+
+        public bool IsTimeout { get; init; }
     }
 
     [Fact]

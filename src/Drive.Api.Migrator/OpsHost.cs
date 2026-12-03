@@ -8,6 +8,57 @@ using Microsoft.Extensions.Logging;
 
 namespace Drive.Api.Migrator;
 
+/// <summary>The lines the ops console prints that alerts and queries key on.</summary>
+public static class OpsConsole
+{
+    /// <summary>Starts the line printed on stderr whenever a verb exits non-zero or throws.</summary>
+    public const string FailureMarker = "Job failed";
+
+    /// <summary>Starts the log line a finished sweep writes.</summary>
+    public const string SweepDoneMarker = "Sweep done";
+}
+
+/// <summary>Runs one verb and reports a failure in a form the job's alerts can match.</summary>
+public static class OpsRunner
+{
+    public static async Task<int> RunAsync(string[] args, TextWriter error, CancellationToken ct, Action<HostApplicationBuilder>? configure = null)
+    {
+        if (args.Length == 0 || args[0] is not (OpsHost.MigrateVerb or OpsHost.CutoverVerb or OpsHost.SweepVerb))
+        {
+            await error.WriteLineAsync($"{OpsConsole.FailureMarker}: usage: Drive.Api.Migrator <{OpsHost.MigrateVerb} [{OpsHost.CutoverFlag}]|{OpsHost.CutoverVerb}|{OpsHost.SweepVerb}>").ConfigureAwait(false);
+            return 2;
+        }
+
+        var verb = args[0];
+        try
+        {
+            var cutoverFlag = args.Skip(1).Contains(OpsHost.CutoverFlag);
+            var builder = OpsHost.CreateBuilder(args[1..].Where(a => a != OpsHost.CutoverFlag).ToArray());
+            configure?.Invoke(builder);
+            using var host = builder.Build();
+            var code = verb switch
+            {
+                OpsHost.MigrateVerb => await host.Services.GetRequiredService<MigrateCommand>().RunAsync(ct, cutoverFlag).ConfigureAwait(false),
+                OpsHost.CutoverVerb => await host.Services.GetRequiredService<MigrateCommand>().CutoverAsync(ct).ConfigureAwait(false),
+                _ => await host.Services.GetRequiredService<SweepCommand>().RunAsync(ct).ConfigureAwait(false),
+            };
+            if (code != 0)
+            {
+                await error.WriteLineAsync($"{OpsConsole.FailureMarker}: {verb} exited with code {code}; the lines above say why.").ConfigureAwait(false);
+            }
+
+            return code;
+        }
+        catch (Exception ex)
+        {
+            // The top of a one-shot job: whatever went wrong is reported once, in full, and the exit code carries it on.
+            await error.WriteLineAsync($"{OpsConsole.FailureMarker}: {verb} threw {ex.GetType().Name}: {ex.Message}").ConfigureAwait(false);
+            await error.WriteLineAsync(ex.ToString()).ConfigureAwait(false);
+            return 1;
+        }
+    }
+}
+
 /// <summary>The ops console's host: the same database and storage setup as the API, plus its two commands.</summary>
 public static class OpsHost
 {
