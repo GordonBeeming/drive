@@ -16,7 +16,7 @@ template="${CASK_TEMPLATE:-$here/../packaging/drive.rb.in}"
 : "${SHA256:?SHA256 is required}"
 : "${BUNDLE_ID:?BUNDLE_ID is required}"
 : "${REPO:?REPO is required (owner/name)}"
-MIN_MACOS="${MIN_MACOS:-sonoma}"
+MIN_MACOS="${MIN_MACOS:-sequoia}"
 
 check() {
   local name="$1" value="$2" pattern="$3"

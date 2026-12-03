@@ -27,8 +27,12 @@ func fileProviderError(from error: Error) -> Error {
                 // the item as conflicting instead of the daemon uploading it over the newer version.
                 let info = [NSLocalizedDescriptionKey: remote.message]
                 if #available(macOS 26.0, *) {
-                    return NSFileProviderError(.localVersionConflictingWithServer, userInfo: info)
+                    // Built from the raw code of NSFileProviderErrorLocalVersionConflictingWithServer (-2015, macOS 26): the
+                    // Swift case only exists in newer SDKs, and naming it would stop the extension building on an older Xcode.
+                    return NSError(domain: NSFileProviderErrorDomain, code: -2015, userInfo: info)
                 }
+                // Before macOS 26 there is no code for this. `.unsyncedEdits` makes the system keep the local edit and try
+                // again; `.noSuchItem` would have it delete the file.
                 return NSFileProviderError(.unsyncedEdits, userInfo: info)
             case .notEmpty:
                 // The system re-creates the folder from the extension's latest metadata and enumerates what it missed.
