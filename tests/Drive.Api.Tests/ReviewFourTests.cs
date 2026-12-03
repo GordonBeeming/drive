@@ -1,6 +1,7 @@
 using System.Net;
 using Drive.Api.Tests.Infrastructure;
 using Drive.Contracts;
+using Drive.Contracts.Auth;
 using Drive.Contracts.Errors;
 using Drive.Contracts.Mounts;
 using Drive.Contracts.Nodes;
@@ -388,5 +389,44 @@ public sealed class ReviewFourTests(ApiFactory factory) : IClassFixture<ApiFacto
         Assert.Empty(Drive.Api.Endpoints.BatchEndpoints.ReplayCandidates([Stored(s => s.DeviceId = Guid.NewGuid())], prepared, mount, device));
         Assert.Empty(Drive.Api.Endpoints.BatchEndpoints.ReplayCandidates([Stored(s => s.MountId = Guid.NewGuid())], prepared, mount, device));
         Assert.Empty(Drive.Api.Endpoints.BatchEndpoints.ReplayCandidates([Stored(s => s.Id = Guid.NewGuid())], prepared, mount, device));
+    }
+
+    // ---- 12: key rotation does not fork a refresh family ----
+
+    [Fact]
+    public async Task A_replay_inside_the_grace_after_a_signing_key_rotation_gets_the_same_successor_not_a_sibling()
+    {
+        var user = await TestUser.CreateAsync(factory);
+        var first = user.Tokens.RefreshToken;
+        var before = new ApiClient(factory.CreateClient());
+        var second = await before.PostAsync<TokenResponse>(Routes.Refresh, new RefreshRequest(first));
+
+        // The deployment moves to a new signing key, keeping the old one as the previous key.
+        const string NewKey = "rotated-signing-key-for-tests-0123456789abcdef0123";
+        using var rotated = factory.WithWebHostBuilder(host => host
+            .UseSetting("Drive:Auth:SigningKey", NewKey)
+            .UseSetting("Drive:Auth:PreviousSigningKey", ApiFactory.CurrentKey));
+        var after = new ApiClient(rotated.CreateClient());
+
+        var retry = await after.PostAsync<TokenResponse>(Routes.Refresh, new RefreshRequest(first));
+
+        Assert.Equal(second.RefreshToken, retry.RefreshToken);
+        Assert.Equal(1, factory.WithDb(db => db.RefreshTokens.Count(t => t.UserId == user.UserId.Value && t.DeviceId == user.DeviceId.Value && t.UsedAt == null && t.RevokedAt == null)));
+    }
+
+    [Fact]
+    public async Task A_rotated_token_whose_chain_is_gone_inside_the_grace_mints_nothing()
+    {
+        var user = await TestUser.CreateAsync(factory);
+        var first = user.Tokens.RefreshToken;
+        var client = new ApiClient(factory.CreateClient());
+        await client.PostAsync<TokenResponse>(Routes.Refresh, new RefreshRequest(first));
+        var live = factory.WithDb(db => db.RefreshTokens.Count(t => t.UserId == user.UserId.Value && t.RevokedAt == null));
+
+        // The successor can no longer be reproduced (here it expired); a new one must not be issued beside it.
+        await factory.ExecuteAsync($"UPDATE RefreshTokens SET ExpiresAt = '{factory.Clock.GetUtcNow().AddMinutes(-1).UtcDateTime:yyyy-MM-ddTHH:mm:ss}' WHERE UserId = '{user.UserId.Value}' AND UsedAt IS NULL");
+        await client.ExpectAsync(HttpMethod.Post, Routes.Refresh, 401, ErrorCodes.Unauthorized, new RefreshRequest(first));
+
+        Assert.Equal(live, factory.WithDb(db => db.RefreshTokens.Count(t => t.UserId == user.UserId.Value && t.RevokedAt == null)));
     }
 }

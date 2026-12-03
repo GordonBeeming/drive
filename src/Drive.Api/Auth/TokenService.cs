@@ -149,20 +149,18 @@ public sealed class TokenService(
 
             if (token.UsedAt is not null)
             {
+                // Once a token has been rotated, the only answer inside the grace is the successor it already has. If that
+                // cannot be reproduced (the chain was revoked or expired), nothing new is minted: a second successor would
+                // fork the family into two live chains that reuse detection can no longer tell apart.
                 var same = await SameSuccessorAsync(token, user, now, ct).ConfigureAwait(false);
-                if (same is not null)
-                {
-                    await tx.CommitAsync(ct).ConfigureAwait(false);
-                    return same;
-                }
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return same;
             }
-            else
-            {
-                await db.RefreshTokens
-                    .Where(t => t.Id == token.Id)
-                    .ExecuteUpdateAsync(s => s.SetProperty(t => t.UsedAt, now), ct)
-                    .ConfigureAwait(false);
-            }
+
+            await db.RefreshTokens
+                .Where(t => t.Id == token.Id)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.UsedAt, now), ct)
+                .ConfigureAwait(false);
 
             if (token.DeviceId is { } deviceId)
             {
@@ -170,13 +168,10 @@ public sealed class TokenService(
             }
 
             var (response, successorId) = await IssueCoreAsync(user, token.DeviceId, token.FamilyId, ct).ConfigureAwait(false);
-            if (token.SuccessorId is null)
-            {
-                await db.RefreshTokens
-                    .Where(t => t.Id == token.Id)
-                    .ExecuteUpdateAsync(s => s.SetProperty(t => t.SuccessorId, (Guid?)successorId), ct)
-                    .ConfigureAwait(false);
-            }
+            await db.RefreshTokens
+                .Where(t => t.Id == token.Id)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.SuccessorId, (Guid?)successorId), ct)
+                .ConfigureAwait(false);
 
             await tx.CommitAsync(ct).ConfigureAwait(false);
             return response;
@@ -231,8 +226,11 @@ public sealed class TokenService(
             return null;
         }
 
-        var derived = Derive(current.Id);
-        if (!string.Equals(Hash(derived), current.TokenHash, StringComparison.Ordinal))
+        // Derived with the key that was current when the successor was issued, which after a rotation is the previous one.
+        var derived = DerivationKeys()
+            .Select(key => Derive(current.Id, key))
+            .FirstOrDefault(candidate => string.Equals(Hash(candidate), current.TokenHash, StringComparison.Ordinal));
+        if (derived is null)
         {
             return null;
         }
@@ -259,10 +257,14 @@ public sealed class TokenService(
     /// The refresh token for a row: its id and a keyed hash of it. Unguessable without the signing key, and the same
     /// every time it is derived, so a replay inside the grace can return the successor it first returned.
     /// </summary>
-    private string Derive(Guid id)
+    private string Derive(Guid id) => Derive(id, keys.Current);
+
+    private IEnumerable<SymmetricSecurityKey> DerivationKeys() => keys.Previous is { } previous ? [keys.Current, previous] : [keys.Current];
+
+    private static string Derive(Guid id, SymmetricSecurityKey key)
     {
         var bytes = id.ToByteArray();
-        var mac = HMACSHA256.HashData(keys.Current.Key, bytes);
+        var mac = HMACSHA256.HashData(key.Key, bytes);
         return Base64Url.EncodeToString(bytes) + "." + Base64Url.EncodeToString(mac);
     }
 
