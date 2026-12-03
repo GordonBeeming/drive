@@ -1163,6 +1163,15 @@ public sealed class FolderAdapter : IPlatformAdapter
             placeholder = _index.GetPlaceholder(from);
         }
 
+        // A record kept for a path that is empty now and then holds an empty file with another time is not that
+        // placeholder: a new empty file is never taken for one, so it is not mistaken for content the server has.
+        if (placeholder is not null && movedFrom is null && entry.Length == 0
+            && _index.GetPlaceholderStamp(path) is var own and > 0 && own != ticks)
+        {
+            _index.RemovePlaceholder(path);
+            placeholder = null;
+        }
+
         if (placeholder is { } cold)
         {
             if (entry.Length == 0)
@@ -1218,15 +1227,12 @@ public sealed class FolderAdapter : IPlatformAdapter
         {
             var stamp = _index.GetPlaceholderStamp(path);
             var found = stamp > 0 ? FindFile(info => info.Length == 0 && info.LastWriteTimeUtc.Ticks == stamp) : null;
-            if (found is not null)
-            {
-                return LocalState.Missing with { MovedTo = found };
-            }
-
-            _index.RemovePath(path);
-            return LocalState.Missing;
+            return found is not null ? LocalState.Missing with { MovedTo = found } : LocalState.Missing;
         }
 
+        // The record is kept: a missing path is not yet a deletion (the engine may hold it, or the root may be going
+        // away), and a file put back must still be known for what it was. A record that no longer fits what turns up at
+        // the path later is dropped then.
         if (_index.GetClean(path) is { } clean)
         {
             var found = FindFile(info => info.Length == clean.Size && info.LastWriteTimeUtc.Ticks == clean.MTimeTicks);
@@ -1234,8 +1240,6 @@ public sealed class FolderAdapter : IPlatformAdapter
             {
                 return LocalState.Missing with { MovedTo = found };
             }
-
-            _index.RemovePath(path);
         }
 
         return LocalState.Missing;

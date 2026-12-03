@@ -117,4 +117,41 @@ public sealed class LeaseEvidenceTests
         Assert.Equal(other.Device, server.LeaseHolder(mount.Id, "c.txt"));
         Assert.Empty(Directory.GetFiles(a.Root, "c (conflict*"));
     }
+
+    [Fact]
+    public async Task A_device_back_after_its_lease_was_swept_does_not_take_the_file_from_the_device_now_editing_it()
+    {
+        var server = new FakeDriveServer { LeaseLength = TimeSpan.FromDays(1) };
+        var mount = server.CreateMount("weekend");
+        var friday = TestDevice.Random(2000, seed: 11);
+        await server.SeedFileAsync(mount.Id, "report.txt", friday);
+
+        // Friday: a pulls the file, then is shut for the weekend and the sweep takes its lapsed lease.
+        var a = await TestDevice.StartAsync(server, "a");
+        await using var _ = a;
+        await a.AttachAsync(mount);
+        await a.Daemon.PullAsync(null, a.PathOf("report.txt"), true, CancellationToken.None);
+        await a.StopDaemonAsync();
+        server.ExpireLease(mount.Id, "report.txt", a.Id);
+
+        // Monday: b opens the file, takes the lease and edits it; nothing is committed while a starts.
+        await using var b = await TestDevice.StartAsync(server, "b", tweak: o => o.QuietPeriod = TimeSpan.FromSeconds(8));
+        await b.AttachAsync(mount);
+        await b.Daemon.PullAsync(null, b.PathOf("report.txt"), true, CancellationToken.None);
+        Assert.Equal(b.Id, server.LeaseHolder(mount.Id, "report.txt"));
+        var monday = TestDevice.Random(2500, seed: 12);
+        File.WriteAllBytes(b.PathOf("report.txt"), monday);
+
+        await a.StartDaemonAsync();
+        await a.Daemon.WaitUntilReadyAsync(CancellationToken.None);
+        await a.Daemon.EngineFor(mount.Id.ToString()).RenewLeasesAsync(CancellationToken.None);
+
+        // a gives its copy up; b keeps the lease and its edit becomes the next version, not a conflict copy.
+        await a.EventuallyStateAsync("report.txt", "placeholder");
+        Assert.Equal(b.Id, server.LeaseHolder(mount.Id, "report.txt"));
+        await TestDevice.EventuallyAsync(() => server.Find(mount.Id, "report.txt")?.Version?.Number == 2, "b's edit as version 2", 60);
+        Assert.Equal(monday, server.ReadFile(mount.Id, "report.txt"));
+        Assert.Empty(Directory.GetFiles(b.Root, "report (conflict*"));
+        Assert.DoesNotContain(server.AllPaths(mount.Id), p => p.Contains("conflict", StringComparison.Ordinal));
+    }
 }

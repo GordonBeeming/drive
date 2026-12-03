@@ -255,15 +255,30 @@ internal sealed partial class MountEngine
             }).ConfigureAwait(false);
 
         var items = ready.OrderBy(i => i.Transfer.Id).ToList();
+        var dropped = new List<UploadItem>();
         Store.InTransaction(() =>
         {
             foreach (var item in items)
             {
+                // Only a file that is still an edit of content this device holds goes up: the feed may have made it a
+                // placeholder or a conflict while it was hashed. Its lease-lost mark, if any, is kept.
+                if (Store.GetNode(MountId, item.Node.NodeId) is not { State: NodeState.Hot or NodeState.Dirty or NodeState.Uploading } current)
+                {
+                    dropped.Add(item);
+                    continue;
+                }
+
                 // The session id is written down before the server hears of it, so a crash resumes the same session.
                 SavePlan(item.Transfer.Id, item.Plan);
-                Store.SetState(MountId, item.Node.NodeId, NodeState.Uploading);
+                Store.SetState(MountId, item.Node.NodeId, NodeState.Uploading, current.Aux);
             }
         });
+        foreach (var item in dropped)
+        {
+            FinishDone(state, item.Transfer);
+            items.Remove(item);
+        }
+
         return items;
     }
 
@@ -325,7 +340,11 @@ internal sealed partial class MountEngine
             plan = new UploadPlan(UploadSessionId.New(), node.VersionNumber, chunks.Hash, chunks.Size, ToRefs(chunks), false);
         }
 
-        return new UploadItem(transfer, node, path, chunks, after, plan) { HeldLease = Store.GetChunks(MountId, node.NodeId).Count > 0 };
+        // Synced content (chunks) or a recorded grant: an empty file has no chunks but was held all the same.
+        return new UploadItem(transfer, node, path, chunks, after, plan)
+        {
+            HeldLease = Store.GetChunks(MountId, node.NodeId).Count > 0 || Store.GetLeaseGeneration(MountId, node.NodeId) > 0,
+        };
     }
 
     /// <summary>
