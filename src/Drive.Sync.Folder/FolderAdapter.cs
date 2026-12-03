@@ -94,6 +94,10 @@ public sealed class FolderAdapter : IPlatformAdapter
     private (bool Case, bool Normalization)? _folding;
     private bool? _accessTimes;
 
+    // Set once the adapter starts reporting and the engine starts changing files. Recovering interrupted replacements
+    // after that could see a journal written a moment before its file moves and drop it; it only runs before.
+    private volatile bool _started;
+
     private readonly record struct Entry(bool IsFolder, long Size, long MTimeTicks);
 
     /// <summary>
@@ -165,7 +169,11 @@ public sealed class FolderAdapter : IPlatformAdapter
             return Task.FromResult(new LocalRootState(LocalRootStatus.Foreign, $"The folder '{_root}' belongs to another mount ({marker})."));
         }
 
-        RecoverAsides();
+        if (!_started)
+        {
+            RecoverAsides();
+        }
+
         return Task.FromResult(_index.GetMeta(MountMetaKey) == _mountId
             ? LocalRootState.ReadyState
             : new LocalRootState(LocalRootStatus.Reset, $"The adapter's records for '{_root}' were lost; rebuilding them from the server."));
@@ -186,7 +194,11 @@ public sealed class FolderAdapter : IPlatformAdapter
             WriteMarker();
         }
 
-        RecoverAsides();
+        if (!_started)
+        {
+            RecoverAsides();
+        }
+
         _index.SetMeta(MountMetaKey, _mountId);
         return Task.CompletedTask;
     }
@@ -351,6 +363,7 @@ public sealed class FolderAdapter : IPlatformAdapter
     {
         ArgumentNullException.ThrowIfNull(sink);
         _sink = sink;
+        _started = true;
         lock (_snapshotLock)
         {
             // Nothing of the adapter's own is in flight before it starts, so staging files left by a crash can go.
@@ -669,15 +682,27 @@ public sealed class FolderAdapter : IPlatformAdapter
         {
             long length;
             long mtime;
+            string hash;
+            long stagedIno;
             // Beside a file that is there: a folder the user deleted meanwhile is not made again for it.
             var handle = _fs.CreateNew(staging, createParents: false);
             await using (var output = new FileStream(handle, FileAccess.Write, 81920))
             {
-                await content.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
+                using var hasher = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+                var buffer = new byte[81920];
+                int read;
+                while ((read = await content.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    hasher.AppendData(buffer, 0, read);
+                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                }
+
                 await output.FlushAsync(cancellationToken).ConfigureAwait(false);
                 output.Flush(flushToDisk: true);
                 length = output.Length;
                 mtime = File.GetLastWriteTimeUtc(handle).Ticks;
+                hash = Convert.ToHexStringLower(hasher.GetHashAndReset());
+                stagedIno = FolderFs.IdentityOf(handle).Ino;
             }
 
             // Checked as late as possible: a write that lands after the engine looked but before this point is kept.
@@ -687,17 +712,18 @@ public sealed class FolderAdapter : IPlatformAdapter
             var clean = _index.GetClean(path);
 
             // The clean record goes first and the content second: a crash between them leaves the old file (a
-            // placeholder, or the old clean copy, which then reads as changed and is hashed, never lost).
-            _index.SetClean(path, length, mtime);
+            // placeholder, or the old clean copy, which then reads as changed and is hashed, never lost). Which file
+            // object it is gets recorded once it is in place.
+            _index.SetClean(path, new CleanRecord(length, mtime, stagedIno, 0, hash));
             recorded = true;
             Step?.Invoke("hydrate:recorded");
 
             // Replaced only if what is there is still the placeholder or the clean copy that was checked: an editor's
             // save that lands at any moment is moved back, never overwritten.
             // Nothing there means the user deleted or moved the placeholder: it is not brought back.
-            var outcome = ReplaceContent(staging, path, expected, displaced =>
+            var outcome = ReplaceContent(staging, path, expected, (displaced, open) =>
                 (displaced is { IsFolder: false, Length: 0 } d && stamp == d.MTimeTicks)
-                || (displaced is { IsFolder: false } c && clean is { } k && k.Size == c.Length && k.MTimeTicks == c.MTimeTicks));
+                || DisplacedIsClean(clean, displaced, open));
             if (outcome == ReplaceOutcome.Refused)
             {
                 throw new ConcurrentEditException(path);
@@ -716,21 +742,58 @@ public sealed class FolderAdapter : IPlatformAdapter
 
         Step?.Invoke("hydrate:swapped");
         _index.RemovePlaceholder(path);
+        RecordIdentity(path);
         Remember(path);
+    }
+
+    /// <summary>Adds which file object is at <paramref name="path"/> to its clean record, when it is still the recorded content.</summary>
+    private void RecordIdentity(string path)
+    {
+        if (_fs.Stat(path) is { IsFolder: false } entry && _index.GetClean(path) is { } clean
+            && clean.Size == entry.Length && clean.MTimeTicks == entry.MTimeTicks
+            && (clean.Ino == 0 || clean.Ino == entry.Ino))
+        {
+            _index.SetClean(path, clean with { Ino = entry.Ino, CTimeTicks = entry.CTimeTicks });
+        }
+    }
+
+    /// <summary>
+    /// Whether an entry just moved out of the way (read through <paramref name="open"/>) is the clean copy and may go. Length
+    /// and time are not proof: a save can put both back. It must be the same file object, and its bytes must hash to
+    /// what was recorded; without a recorded hash it is not known, and stays.
+    /// </summary>
+    private static bool DisplacedIsClean(CleanRecord? clean, FsEntry? displaced, Func<Stream> open)
+    {
+        if (clean is not { Hash: { } hash } k || displaced is not { IsFolder: false, IsOther: false } d
+            || k.Size != d.Length || k.MTimeTicks != d.MTimeTicks || (k.Ino != 0 && k.Ino != d.Ino))
+        {
+            return false;
+        }
+
+        using var stream = open();
+        var actual = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(stream));
+        return string.Equals(actual, hash, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
     /// Swaps <paramref name="staging"/> in for <paramref name="path"/> through <see cref="FolderFs.ReplaceChecked"/>,
     /// with the aside name journalled first so a crash between its steps is finished by <see cref="RecoverAsides"/>.
     /// </summary>
-    private ReplaceOutcome ReplaceContent(string staging, string path, FsEntry? expected, Func<FsEntry?, bool> displacedIsExpected)
+    private ReplaceOutcome ReplaceContent(string staging, string path, FsEntry? expected, Func<FsEntry?, Func<Stream>, bool> displacedIsExpected)
     {
-        var aside = StagingBeside(path);
-        _index.AddAside(aside, path, expected?.Length ?? -1, expected?.MTimeTicks ?? -1);
+        var aside = AsideBeside(path);
+        _index.AddAside(aside, path, expected?.Length ?? -1, expected?.MTimeTicks ?? -1, ino: expected?.Ino ?? 0);
         try
         {
             Step?.Invoke("replace:journalled");
             return _fs.ReplaceChecked(staging, path, aside, displacedIsExpected);
+        }
+        catch
+        {
+            // Failed part way and put back: the clean copy was moved twice, which moved its change time, and nothing
+            // judged its content. The record follows it when it is still the same object, length and time.
+            RecordIdentity(path);
+            throw;
         }
         finally
         {
@@ -748,11 +811,11 @@ public sealed class FolderAdapter : IPlatformAdapter
     /// </summary>
     private void RecoverAsides()
     {
-        foreach (var (aside, target, size, mtime, removing) in _index.ListAsides())
+        foreach (var (aside, target, size, mtime, removing, ino) in _index.ListAsides())
         {
             if (_fs.Stat(aside) is { IsFolder: false } displaced)
             {
-                var expected = displaced.Length == size && displaced.MTimeTicks == mtime;
+                var expected = displaced.Length == size && displaced.MTimeTicks == mtime && (ino == 0 || displaced.Ino == ino);
                 if (removing && expected)
                 {
                     // A removal of the checked entry that stopped halfway: finish it.
@@ -761,6 +824,7 @@ public sealed class FolderAdapter : IPlatformAdapter
                 else if (_fs.Stat(target) is null)
                 {
                     _fs.Rename(aside, target);
+                    RecordIdentity(target);
                 }
                 else if (expected)
                 {
@@ -780,11 +844,11 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
     }
 
-    private void RestoreClean(string path, (long Size, long MTimeTicks)? previous)
+    private void RestoreClean(string path, CleanRecord? previous)
     {
         if (previous is { } clean)
         {
-            _index.SetClean(path, clean.Size, clean.MTimeTicks);
+            _index.SetClean(path, clean);
         }
         else
         {
@@ -806,8 +870,14 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
     }
 
+    /// <summary>
+    /// Whether the file at <paramref name="path"/> is still the clean copy: the same file object, unchanged since it was
+    /// recorded. A record without the file object (from before it was kept, or a hydrate interrupted after the swap)
+    /// does not match, so the file is hashed and recorded again rather than taken on its length and time.
+    /// </summary>
     private bool MatchesClean(string path, FsEntry entry) =>
-        _index.GetClean(path) is { } clean && clean.Size == entry.Length && clean.MTimeTicks == entry.MTimeTicks;
+        _index.GetClean(path) is { } clean && clean.Size == entry.Length && clean.MTimeTicks == entry.MTimeTicks
+        && clean.Ino != 0 && clean.Ino == entry.Ino && (clean.CTimeTicks == 0 || clean.CTimeTicks == entry.CTimeTicks);
 
     /// <inheritdoc />
     public Task EvictAsync(PlaceholderSpec placeholder, CancellationToken cancellationToken)
@@ -862,7 +932,8 @@ public sealed class FolderAdapter : IPlatformAdapter
 
             // And the swap itself checks again what it displaces, so a save that replaces the file after that look
             // (an editor's atomic rename) goes back where it was instead of being overwritten.
-            var outcome = ReplaceContent(staging, path, now, displaced => displaced is { IsFolder: false } d && MatchesClean(path, d));
+            var clean = _index.GetClean(path);
+            var outcome = ReplaceContent(staging, path, now, (displaced, open) => DisplacedIsClean(clean, displaced, open));
             if (outcome == ReplaceOutcome.Refused)
             {
                 throw new ConcurrentEditException(path);
@@ -906,14 +977,16 @@ public sealed class FolderAdapter : IPlatformAdapter
 
             // Removed only if what is there at the moment of removal is still the placeholder or the clean copy: a
             // save that replaced the file after the look above is put back, never deleted.
-            var aside = StagingBeside(path);
+            var aside = AsideBeside(path);
             var expected = entry.Value;
-            _index.AddAside(aside, path, expected.Length, expected.MTimeTicks, removing: true);
+            var clean = _index.GetClean(path);
+            _index.AddAside(aside, path, expected.Length, expected.MTimeTicks, removing: true, ino: expected.Ino);
             ReplaceOutcome outcome;
             try
             {
-                outcome = _fs.RemoveChecked(path, aside, displaced =>
-                    displaced is { IsFolder: false, IsOther: false } d && d.Length == expected.Length && d.MTimeTicks == expected.MTimeTicks);
+                outcome = _fs.RemoveChecked(path, aside, (displaced, open) => placeholder
+                    ? displaced is { IsFolder: false, IsOther: false, Length: 0 } p && p.MTimeTicks == expected.MTimeTicks && p.Ino == expected.Ino
+                    : DisplacedIsClean(clean, displaced, open));
             }
             finally
             {
@@ -962,8 +1035,31 @@ public sealed class FolderAdapter : IPlatformAdapter
             return Task.CompletedTask;
         }
 
-        _fs.Rename(fromPath, toPath);
+        var wasClean = _fs.Stat(fromPath) is { IsFolder: false } before && MatchesClean(fromPath, before);
+        string? journalled = null;
+        try
+        {
+            _fs.Rename(fromPath, toPath, aside =>
+            {
+                journalled = aside;
+                _index.AddAside(aside, fromPath, -1, -1);
+            });
+        }
+        finally
+        {
+            if (journalled is not null && _fs.Stat(journalled) is null)
+            {
+                _index.RemoveAside(journalled);
+            }
+        }
+
         _index.MoveTree(fromPath, toPath);
+
+        // A rename moves the file's change time; a copy that was clean a moment ago is still the same object and bytes.
+        if (wasClean)
+        {
+            RecordIdentity(toPath);
+        }
         lock (_snapshotLock)
         {
             RenameInSnapshot(fromPath, toPath);
@@ -1012,7 +1108,7 @@ public sealed class FolderAdapter : IPlatformAdapter
             return Task.FromResult(false);
         }
 
-        _index.SetClean(path, entry.Length, entry.MTimeTicks);
+        _index.SetClean(path, new CleanRecord(entry.Length, entry.MTimeTicks, entry.Ino, entry.CTimeTicks, committedHash.Hex));
         _index.RemovePlaceholder(path);
         return Task.FromResult(true);
     }
@@ -1022,7 +1118,9 @@ public sealed class FolderAdapter : IPlatformAdapter
     {
         if (_fs.Stat(path) is { IsFolder: false } entry)
         {
-            _index.SetClean(path, entry.Length, entry.MTimeTicks);
+            // No hash to keep: a later replacement of this file is checked by its file object alone, and refused when
+            // that is not enough to tell.
+            _index.SetClean(path, new CleanRecord(entry.Length, entry.MTimeTicks, entry.Ino, entry.CTimeTicks, null));
         }
 
         return Task.CompletedTask;
@@ -1088,7 +1186,10 @@ public sealed class FolderAdapter : IPlatformAdapter
             }
         }
 
-        var dirty = clean is null || clean.Value.Size != entry.Length || clean.Value.MTimeTicks != ticks;
+        // Clean only while it is the recorded file object, unchanged; a file that moved here changed its change time by
+        // moving, so for it the object and its length and time decide. Anything else is hashed by the engine.
+        var dirty = clean is not { } k || k.Size != entry.Length || k.MTimeTicks != ticks || k.Ino == 0 || k.Ino != entry.Ino
+            || (movedFrom is null && k.CTimeTicks != 0 && k.CTimeTicks != entry.CTimeTicks);
         return new LocalState(
             true, NodeKind.File, true, dirty, entry.Length, modified, movedFrom, Generation: GenerationOf(entry),
             AccessedAt: entry.ATimeTicks > 0 && ReportsAccess ? new DateTimeOffset(entry.ATimeTicks, TimeSpan.Zero) : null);
@@ -1140,7 +1241,7 @@ public sealed class FolderAdapter : IPlatformAdapter
 
     /// <summary>The folder adapter's content generation: a file's length and modification time, the same pair its clean record keeps.</summary>
     private static string GenerationOf(FsEntry entry) =>
-        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{entry.Length}:{entry.MTimeTicks}");
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{entry.Length}:{entry.MTimeTicks}:{entry.Ino}:{entry.CTimeTicks}");
 
     /// <summary>The first file with no index entry of its own that satisfies <paramref name="match"/>.</summary>
     private string? FindFile(Func<FileInfo, bool> match)
@@ -1249,6 +1350,14 @@ public sealed class FolderAdapter : IPlatformAdapter
         || rel.StartsWith(TempPrefix, StringComparison.Ordinal)
         || rel.Contains("/" + TempPrefix, StringComparison.Ordinal);
 
+    /// <summary>A private name beside <paramref name="path"/> for an entry of the user's moved out of the way; see <see cref="FolderFs.AsideName"/>.</summary>
+    private static string AsideBeside(string path)
+    {
+        var slash = path.LastIndexOf('/');
+        var name = FolderFs.AsideName();
+        return slash < 0 ? name : path[..slash] + "/" + name;
+    }
+
     private static string StagingBeside(string path)
     {
         var slash = path.LastIndexOf('/');
@@ -1305,9 +1414,9 @@ public sealed class FolderAdapter : IPlatformAdapter
 
                 if (IsInternal(child.Name))
                 {
-                    if (removeStaging && child is FileInfo && child.Name.StartsWith(TempPrefix, StringComparison.Ordinal))
+                    if (removeStaging && child is FileInfo file && child.Name.StartsWith(TempPrefix, StringComparison.Ordinal))
                     {
-                        TryUnlink(rel);
+                        ClearLeftover(rel, folder, file);
                     }
 
                     continue;
@@ -1331,6 +1440,32 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
 
         return snapshot;
+    }
+
+    /// <summary>
+    /// A private file a crash left behind, after recovery has put back everything journalled. The adapter's own staging
+    /// holds nothing that is not on the server or recorded elsewhere, and goes. An entry of the user's that was moved
+    /// aside and is not in the journal is unrecognised: if it has content it is kept under a visible name, never deleted.
+    /// </summary>
+    private void ClearLeftover(string rel, string folder, FileInfo file)
+    {
+        if (!file.Name.StartsWith(FolderFs.AsidePrefix, StringComparison.Ordinal) || file.Length == 0)
+        {
+            TryUnlink(rel);
+            return;
+        }
+
+        var recovered = FolderFs.RecoveredName("drive-recovered");
+        var target = folder.Length == 0 ? recovered : folder + "/" + recovered;
+        try
+        {
+            _fs.Rename(rel, target);
+            _log.LogWarning("Kept an unrecognised file found under a private name as {Path}.", target);
+        }
+        catch (IOException ex)
+        {
+            _log.LogError(ex, "Could not move the unrecognised file {Path} to a visible name; it is left where it is.", rel);
+        }
     }
 
     private void TryUnlink(string rel)

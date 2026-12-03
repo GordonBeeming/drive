@@ -587,4 +587,146 @@ public sealed class FolderAdapterSafetyTests : IAsyncLifetime
 
         Assert.False(File.Exists(Full("e.bin")));
     }
+
+    /// <summary>Writes new bytes over a file in place, keeping its length and putting its modification time back.</summary>
+    private void OverwriteKeepingLengthAndTime(string rel, byte[] content)
+    {
+        var info = new FileInfo(Full(rel));
+        Assert.Equal(info.Length, content.Length);
+        var mtime = info.LastWriteTimeUtc;
+        using (var stream = new FileStream(Full(rel), FileMode.Open, FileAccess.Write))
+        {
+            stream.Write(content);
+        }
+
+        File.SetLastWriteTimeUtc(Full(rel), mtime);
+    }
+
+    [Fact]
+    public async Task A_save_with_the_old_length_and_time_is_not_taken_for_the_clean_copy_by_evict_or_remove()
+    {
+        await HydratedAsync("e.bin", [1, 2, 3]);
+        await HydratedAsync("r.bin", [1, 2, 3]);
+        var saved = new HashSet<string>();
+        _adapter.FileSystem.BeforeChange = rel =>
+        {
+            // After the adapter's last look, before the file moves: a save that leaves length and time as they were.
+            if (rel is "e.bin" or "r.bin" && saved.Add(rel))
+            {
+                OverwriteKeepingLengthAndTime(rel, [7, 8, 9]);
+            }
+        };
+
+        await Assert.ThrowsAsync<ConcurrentEditException>(() => _adapter.EvictAsync(new PlaceholderSpec("e.bin", NodeKind.File, 3, 1), default));
+        await Assert.ThrowsAsync<ConcurrentEditException>(() => _adapter.RemoveAsync("r.bin", default));
+
+        Assert.Equal([7, 8, 9], File.ReadAllBytes(Full("e.bin")));
+        Assert.Equal([7, 8, 9], File.ReadAllBytes(Full("r.bin")));
+        Assert.True((await _adapter.GetStateAsync("e.bin", default)).IsDirty);
+        Assert.Empty(Directory.GetFiles(Root, ".drive-tmp-*"));
+    }
+
+    [Fact]
+    public async Task A_save_with_the_old_length_and_time_reads_as_changed()
+    {
+        await HydratedAsync("f.bin", [1, 2, 3]);
+        var before = await _adapter.GetStateAsync("f.bin", default);
+
+        OverwriteKeepingLengthAndTime("f.bin", [4, 5, 6]);
+
+        var after = await _adapter.GetStateAsync("f.bin", default);
+        Assert.True(after.IsDirty);
+        Assert.NotEqual(before.Generation, after.Generation);
+    }
+
+    [Fact]
+    public async Task A_kill_while_a_case_only_rename_has_the_file_aside_puts_it_back_under_its_own_name()
+    {
+        await HydratedAsync("foo.txt", [1, 2, 3]);
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var killed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _adapter.FileSystem.AfterDisplace = rel =>
+        {
+            if (rel == "foo.txt")
+            {
+                reached.TrySetResult();
+                killed.Task.GetAwaiter().GetResult();
+            }
+        };
+        var running = Task.Run(() => _adapter.MoveAsync("foo.txt", "FOO.txt", default));
+        if (await Task.WhenAny(reached.Task, running).WaitAsync(TimeSpan.FromSeconds(20)) == running)
+        {
+            // This file system renamed the file's case in one step; nothing was ever moved aside.
+            await running;
+            Assert.Equal([1, 2, 3], File.ReadAllBytes(Full("FOO.txt")));
+            return;
+        }
+
+        // The next start, while the killed one holds the file under its private name.
+        var restarted = Open();
+        Assert.Equal(LocalRootStatus.Ready, (await restarted.CheckRootAsync(default)).Status);
+        await restarted.StartAsync(new NullSink(), default);
+
+        killed.SetException(new OperationCanceledException("killed"));
+        await Assert.ThrowsAnyAsync<Exception>(() => running);
+        Assert.Equal([1, 2, 3], File.ReadAllBytes(Full("foo.txt")));
+        Assert.Empty(Directory.GetFiles(Root, ".drive-tmp-*"));
+        Assert.Empty(Directory.GetFiles(Root, "*recovered*"));
+    }
+
+    [Fact]
+    public async Task A_root_check_while_the_daemon_runs_never_drops_a_replacement_journal()
+    {
+        await HydratedAsync("f.bin", [1, 2, 3]);
+        await _adapter.StartAsync(new NullSink(), default);
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var killed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _adapter.Step = step =>
+        {
+            // The journal is written and the file has not moved yet: a root check now must leave the journal alone.
+            if (step == "replace:journalled")
+            {
+                _adapter.CheckRootAsync(default).GetAwaiter().GetResult();
+            }
+        };
+        _adapter.FileSystem.AfterDisplace = rel =>
+        {
+            if (rel == "f.bin")
+            {
+                reached.TrySetResult();
+                killed.Task.GetAwaiter().GetResult();
+            }
+        };
+        var running = Task.Run(() => _adapter.EvictAsync(new PlaceholderSpec("f.bin", NodeKind.File, 3, 1), default));
+        await reached.Task.WaitAsync(TimeSpan.FromSeconds(20));
+
+        var restarted = Open();
+        Assert.Equal(LocalRootStatus.Ready, (await restarted.CheckRootAsync(default)).Status);
+        await restarted.StartAsync(new NullSink(), default);
+
+        killed.SetException(new OperationCanceledException("killed"));
+        await Assert.ThrowsAnyAsync<Exception>(() => running);
+        Assert.Equal([1, 2, 3], File.ReadAllBytes(Full("f.bin")));
+        Assert.Empty(Directory.GetFiles(Root, ".drive-tmp-*"));
+    }
+
+    [Fact]
+    public async Task An_unrecognised_moved_aside_file_with_content_is_kept_under_a_visible_name_at_start()
+    {
+        File.WriteAllBytes(Full(".drive-tmp-aside-0123456789abcdef0123456789abcdef"), [5, 5, 5]);
+        File.WriteAllBytes(Full(".drive-tmp-0123456789abcdef0123456789abcdef"), [6, 6]);
+
+        await _adapter.StartAsync(new NullSink(), default);
+
+        var kept = Assert.Single(Directory.GetFiles(Root, "drive-recovered (recovered *)"));
+        Assert.Equal([5, 5, 5], File.ReadAllBytes(kept));
+        Assert.Empty(Directory.GetFiles(Root, ".drive-tmp-*"));
+    }
+
+    private sealed class NullSink : ILocalEventSink
+    {
+        public bool IsIgnored(string path) => false;
+
+        public Task ReportAsync(LocalEvent localEvent, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
 }

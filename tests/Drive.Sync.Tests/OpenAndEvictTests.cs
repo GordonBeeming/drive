@@ -13,6 +13,28 @@ public sealed class OpenAndEvictTests
     private static ChunkRef[] ToRefs(FileChunks chunks) =>
         chunks.Chunks.Select(c => new ChunkRef(c.Hash, c.Length)).ToArray();
 
+    /// <summary>
+    /// Setting a file's access time by hand moves its change time, which a real read does not: the copy is recorded clean
+    /// again, as the engine would after hashing it, so the test sees only what a read changes.
+    /// </summary>
+    /// <summary>
+    /// Access times are taken as usable, and the adapter neither watches nor scans: setting a time by hand would otherwise
+    /// be reported as a change and looked at while the test is still putting the files in place.
+    /// </summary>
+    private static void NoLooksOfItsOwn(Drive.Sync.Folder.FolderAdapterOptions options)
+    {
+        options.AccessTimes = true;
+        options.UseWatcher = false;
+        options.ScanInterval = TimeSpan.FromHours(1);
+    }
+
+    private static async Task StillCleanAsync(TestDevice device, string rel, byte[] content)
+    {
+        var adapter = device.Adapters?.Latest ?? throw new InvalidOperationException("No adapter.");
+        var state = await adapter.GetStateAsync(rel, CancellationToken.None);
+        Assert.True(await adapter.MarkCleanAsync(rel, ContentHash.Compute(content), state.Generation, CancellationToken.None));
+    }
+
     [Fact]
     public async Task Opening_a_hot_file_with_a_good_lease_asks_the_server_nothing()
     {
@@ -117,7 +139,7 @@ public sealed class OpenAndEvictTests
         var mount = server.CreateMount("cold");
         await server.SeedFileAsync(mount.Id, "read.txt", TestDevice.Random(1000, seed: 1));
         await server.SeedFileAsync(mount.Id, "idle.txt", TestDevice.Random(1000, seed: 2));
-        await using var device = await TestDevice.StartAsync(server, "b", adapterTweak: o => o.AccessTimes = true);
+        await using var device = await TestDevice.StartAsync(server, "b", adapterTweak: NoLooksOfItsOwn);
         await device.AttachAsync(mount);
         await device.Daemon.PullAsync(null, device.PathOf("read.txt"), true, CancellationToken.None);
         await device.Daemon.PullAsync(null, device.PathOf("idle.txt"), true, CancellationToken.None);
@@ -127,6 +149,8 @@ public sealed class OpenAndEvictTests
         // read.txt was read through the file system (the engine never saw it); idle.txt was not touched since the pull.
         File.SetLastAccessTimeUtc(device.PathOf("read.txt"), device.Clock.GetUtcNow().UtcDateTime);
         File.SetLastAccessTimeUtc(device.PathOf("idle.txt"), device.Clock.GetUtcNow().UtcDateTime - TimeSpan.FromDays(40));
+        await StillCleanAsync(device, "read.txt", TestDevice.Random(1000, seed: 1));
+        await StillCleanAsync(device, "idle.txt", TestDevice.Random(1000, seed: 2));
         await device.Daemon.RunColdSweepAsync(mount.Id.ToString(), CancellationToken.None);
 
         Assert.Equal("hot", device.StateOf("read.txt"));
@@ -139,11 +163,12 @@ public sealed class OpenAndEvictTests
         var server = new FakeDriveServer();
         var mount = server.CreateMount("cold");
         await server.SeedFileAsync(mount.Id, "idle.txt", TestDevice.Random(1000, seed: 2));
-        await using var device = await TestDevice.StartAsync(server, "b", adapterTweak: o => o.AccessTimes = true);
+        await using var device = await TestDevice.StartAsync(server, "b", adapterTweak: NoLooksOfItsOwn);
         await device.AttachAsync(mount);
         await device.Daemon.PullAsync(null, device.PathOf("idle.txt"), true, CancellationToken.None);
         device.Clock.Advance(TimeSpan.FromDays(31));
         File.SetLastAccessTimeUtc(device.PathOf("idle.txt"), device.Clock.GetUtcNow().UtcDateTime - TimeSpan.FromDays(40));
+        await StillCleanAsync(device, "idle.txt", TestDevice.Random(1000, seed: 2));
         var adapter = device.Adapters?.Latest ?? throw new InvalidOperationException("No adapter.");
 
         adapter.ReportsAccessOverride = false;

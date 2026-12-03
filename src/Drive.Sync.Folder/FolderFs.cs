@@ -10,7 +10,11 @@ namespace Drive.Sync.Folder;
 /// <param name="MTimeTicks">The last write time, UTC ticks.</param>
 /// <param name="IsOther">Something that is neither a regular file nor a folder (a link, a pipe): never the mount's.</param>
 /// <param name="ATimeTicks">The last access time, UTC ticks; 0 when not read.</param>
-internal readonly record struct FsEntry(bool IsFolder, long Length, long MTimeTicks, bool IsOther = false, long ATimeTicks = 0);
+/// <param name="Ino">The file's inode number: which file object this is, whatever its name. 0 when not read.</param>
+/// <param name="CTimeTicks">The inode change time, UTC ticks: moves on any write, even one that puts the old length and
+/// modification time back. 0 when not read.</param>
+internal readonly record struct FsEntry(
+    bool IsFolder, long Length, long MTimeTicks, bool IsOther = false, long ATimeTicks = 0, long Ino = 0, long CTimeTicks = 0);
 
 /// <summary>Raised when reaching a path would mean passing through something that is not a real folder.</summary>
 /// <summary>What <see cref="FolderFs.Access"/> found at a folder.</summary>
@@ -163,7 +167,8 @@ internal sealed partial class FolderFs
             return null;
         }
 
-        return new FsEntry(false, file.Length, file.LastWriteTimeUtc.Ticks, ATimeTicks: file.LastAccessTimeUtc.Ticks);
+        var (ino, ctime) = Platform?.IdentityOfPath(full) ?? (0, 0);
+        return new FsEntry(false, file.Length, file.LastWriteTimeUtc.Ticks, ATimeTicks: file.LastAccessTimeUtc.Ticks, Ino: ino, CTimeTicks: ctime);
     }
 
     /// <summary>Creates the folder at <paramref name="rel"/> and any missing folders above it.</summary>
@@ -266,7 +271,7 @@ internal sealed partial class FolderFs
     /// when anything else is at the destination. A change of case or normalisation only is allowed when the
     /// destination is the source itself (a file system that folds names), never over a different file.
     /// </summary>
-    public void Rename(string fromRel, string toRel)
+    public void Rename(string fromRel, string toRel, Action<string>? journalAside = null)
     {
         Validate(fromRel);
         Validate(toRel);
@@ -287,7 +292,10 @@ internal sealed partial class FolderFs
         // The destination "exists" and differs from the source only in case or normalisation. Whether it is the source
         // itself (a folding file system) or a different file (a case-sensitive one) shows once the source is out of
         // the way: move it to a private name, and the destination is gone exactly when it was the source.
-        var aside = StagingName();
+        // The source is about to sit under a private name: journalled first, so a crash before it moves on puts it back.
+        var aside = AsideName();
+        var slash = fromRel.LastIndexOf('/');
+        journalAside?.Invoke(slash < 0 ? aside : fromRel[..slash] + "/" + aside);
         if (!native.TryRenameExclusive(Fd(fromParent), fromLeaf, Fd(fromParent), aside, out errno, () => false))
         {
             throw native.Error("move", fromRel, errno);
@@ -330,7 +338,7 @@ internal sealed partial class FolderFs
     /// name) and nothing is replaced. A save that lands at any moment is therefore never overwritten. The caller
     /// records <paramref name="asideRel"/> before calling, so a crash between the steps can be finished.
     /// </summary>
-    public ReplaceOutcome ReplaceChecked(string stagingRel, string targetRel, string asideRel, Func<FsEntry?, bool> displacedIsExpected)
+    public ReplaceOutcome ReplaceChecked(string stagingRel, string targetRel, string asideRel, Func<FsEntry?, Func<Stream>, bool> displacedIsExpected)
     {
         Validate(stagingRel);
         Validate(targetRel);
@@ -355,7 +363,7 @@ internal sealed partial class FolderFs
 
             // Read through the folder's descriptor, never by path: the folder could have been swapped since it was opened.
             entry = displaced ? StatAt(native, parent, aside) : null;
-            expected = displacedIsExpected(entry);
+            expected = displacedIsExpected(entry, () => OpenAt(native, parent, aside));
         }
         catch when (displaced)
         {
@@ -409,7 +417,7 @@ internal sealed partial class FolderFs
     /// <paramref name="asideRel"/> (journalled by the caller), checked there, and then unlinked, or put back when it is
     /// something else. A save that replaced the file just before is therefore never deleted.
     /// </summary>
-    public ReplaceOutcome RemoveChecked(string targetRel, string asideRel, Func<FsEntry?, bool> displacedIsExpected)
+    public ReplaceOutcome RemoveChecked(string targetRel, string asideRel, Func<FsEntry?, Func<Stream>, bool> displacedIsExpected)
     {
         Validate(targetRel);
         Validate(asideRel);
@@ -438,7 +446,7 @@ internal sealed partial class FolderFs
             try
             {
                 AfterDisplace?.Invoke(targetRel);
-                expected = displacedIsExpected(StatAt(native, parent, aside));
+                expected = displacedIsExpected(StatAt(native, parent, aside), () => OpenAt(native, parent, aside));
             }
             catch
             {
@@ -461,6 +469,30 @@ internal sealed partial class FolderFs
         }
     }
 
+    /// <summary>Opens <paramref name="leaf"/> inside an open folder for reading, through the folder's descriptor.</summary>
+    private static FileStream OpenAt(Native native, SafeFileHandle folder, string leaf)
+    {
+        var fd = native.OpenAt(Fd(folder), leaf, native.NoFollow | native.CloseOnExec, 0);
+        if (fd < 0)
+        {
+            throw native.Error("open", leaf);
+        }
+
+        var handle = new SafeFileHandle(fd, ownsHandle: true);
+        try
+        {
+            return new FileStream(handle, FileAccess.Read, 81920);
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The inode number and change time of an open file; (0, 0) where they cannot be read.</summary>
+    public static (long Ino, long CTimeTicks) IdentityOf(SafeFileHandle handle) => Platform?.IdentityOf(handle) ?? (0, 0);
+
     /// <summary>What is at <paramref name="leaf"/> inside an open folder, read through the folder's descriptor.</summary>
     private static FsEntry? StatAt(Native native, SafeFileHandle folder, string leaf)
     {
@@ -481,7 +513,8 @@ internal sealed partial class FolderFs
 
         // Anything else that is not a folder (a pipe, a device) reads as a file here; its length and time will not
         // match the entry the caller expected, so it is put back rather than treated as the mount's.
-        return new FsEntry(false, RandomAccess.GetLength(handle), File.GetLastWriteTimeUtc(handle).Ticks);
+        var (ino, ctime) = native.IdentityOf(handle);
+        return new FsEntry(false, RandomAccess.GetLength(handle), File.GetLastWriteTimeUtc(handle).Ticks, Ino: ino, CTimeTicks: ctime);
     }
 
     /// <summary>Puts a displaced entry back at its name, or under a visible recovered name when the name is taken.</summary>
@@ -509,7 +542,15 @@ internal sealed partial class FolderFs
         return (stem.Length > budget ? stem[..Math.Max(1, budget)] : stem) + tag + extension;
     }
 
-    private static string StagingName() => ".drive-tmp-" + Guid.NewGuid().ToString("N");
+    /// <summary>The prefix of a name an entry of the user's is moved to while it is checked; see <see cref="AsideName"/>.</summary>
+    public const string AsidePrefix = ".drive-tmp-aside-";
+
+    /// <summary>
+    /// A private name for an entry of the user's that is moved out of the way for a moment. Unlike the adapter's own
+    /// staging files, what sits under such a name may be the only copy of something, so it is always journalled first
+    /// and never deleted unrecognised.
+    /// </summary>
+    public static string AsideName() => AsidePrefix + Guid.NewGuid().ToString("N");
 
     private static string Leaf(string rel)
     {
@@ -850,6 +891,33 @@ internal sealed partial class FolderFs
             return true;
         }
 
+        /// <summary>The inode number and change time of an open file, from fstat; (0, 0) when it cannot be read.</summary>
+        public (long Ino, long CTimeTicks) IdentityOf(SafeFileHandle handle)
+        {
+            Span<byte> buffer = stackalloc byte[StatBufferBytes];
+            var result = _mac ? (_appleArm64 ? FStatApple(Fd(handle), buffer) : FStatAppleX64(Fd(handle), buffer)) : FStatLinux(Fd(handle), buffer);
+            return result == 0 ? Read(buffer) : (0, 0);
+        }
+
+        /// <summary>The same for a path, without following a link at its end (lstat). Read-only use.</summary>
+        public (long Ino, long CTimeTicks) IdentityOfPath(string full)
+        {
+            Span<byte> buffer = stackalloc byte[StatBufferBytes];
+            var result = _mac ? (_appleArm64 ? LStatApple(full, buffer) : LStatAppleX64(full, buffer)) : LStatLinux(full, buffer);
+            return result == 0 ? Read(buffer) : (0, 0);
+        }
+
+        // struct stat: st_ino is at 8 on both. The change time is st_ctimespec at 64 on Darwin (64-bit inode layout) and
+        // st_ctim at 104 on Linux (x86_64 and the generic arm64 layout alike), each seconds then nanoseconds.
+        private (long Ino, long CTimeTicks) Read(ReadOnlySpan<byte> stat)
+        {
+            var ino = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(stat[8..]);
+            var at = _mac ? 64 : 104;
+            var seconds = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(stat[at..]);
+            var nanos = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(stat[(at + 8)..]);
+            return (ino, DateTime.UnixEpoch.Ticks + (seconds * TimeSpan.TicksPerSecond) + (nanos / 100));
+        }
+
         public IOException Error(string what, string rel) => Error(what, rel, Marshal.GetLastPInvokeError());
 
         public IOException Error(string what, string rel, int errno)
@@ -883,6 +951,27 @@ internal sealed partial class FolderFs
 
     [LibraryImport(Libc, EntryPoint = "renameat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int RenameAtNative(int fromFd, string from, int toFd, string to);
+
+    // Larger than struct stat on every supported platform (144 bytes on Darwin and Linux x86_64, 128 on Linux arm64).
+    private const int StatBufferBytes = 256;
+
+    [LibraryImport(Libc, EntryPoint = "fstat", SetLastError = true)]
+    private static partial int FStatApple(int fd, Span<byte> buffer);
+
+    [LibraryImport(Libc, EntryPoint = "fstat$INODE64", SetLastError = true)]
+    private static partial int FStatAppleX64(int fd, Span<byte> buffer);
+
+    [LibraryImport(Libc, EntryPoint = "fstat", SetLastError = true)]
+    private static partial int FStatLinux(int fd, Span<byte> buffer);
+
+    [LibraryImport(Libc, EntryPoint = "lstat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int LStatApple(string path, Span<byte> buffer);
+
+    [LibraryImport(Libc, EntryPoint = "lstat$INODE64", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int LStatAppleX64(string path, Span<byte> buffer);
+
+    [LibraryImport(Libc, EntryPoint = "lstat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int LStatLinux(string path, Span<byte> buffer);
 
     [LibraryImport(Libc, EntryPoint = "linkat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int LinkAtNative(int fromFd, string from, int toFd, string to, int flags);
