@@ -307,12 +307,12 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     }
 
     /// <inheritdoc />
-    public async Task DetachAsync(CancellationToken cancellationToken)
+    public async Task<DetachResult> DetachAsync(CancellationToken cancellationToken)
     {
         _detached = true;
         if (!_runtime.IsStarted)
         {
-            return;
+            return DetachResult.None;
         }
 
         var domainPath = _domainPath ?? await _host.GetDomainPathAsync(_domain, cancellationToken).ConfigureAwait(false);
@@ -323,6 +323,8 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         {
             _log.LogWarning("Changes the system had not uploaded for domain {Domain} were kept in {Path}.", _domain, preserved);
         }
+
+        return new DetachResult(preserved);
     }
 
     /// <summary>Deletes the link this adapter made, and only a link that points into the domain's folder.</summary>

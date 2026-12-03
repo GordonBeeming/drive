@@ -14,7 +14,7 @@ internal interface IDaemonClient : IAsyncDisposable
 
     Task<AttachResult> AttachAsync(string mount, string localPath, RuleSet? rules, CancellationToken cancellationToken);
 
-    Task DetachAsync(string mount, bool force, CancellationToken cancellationToken);
+    Task<Drive.Sync.Platform.DetachResult> DetachAsync(string mount, bool force, CancellationToken cancellationToken);
 
     Task<RuleSet> GetRulesAsync(string mount, CancellationToken cancellationToken);
 
@@ -92,7 +92,7 @@ internal sealed class SocketDaemonClient(DaemonControlClient inner) : IDaemonCli
     public Task<AttachResult> AttachAsync(string mount, string localPath, RuleSet? rules, CancellationToken cancellationToken) =>
         inner.AttachAsync(mount, localPath, rules, cancellationToken);
 
-    public Task DetachAsync(string mount, bool force, CancellationToken cancellationToken) => inner.DetachAsync(mount, cancellationToken, force);
+    public Task<Drive.Sync.Platform.DetachResult> DetachAsync(string mount, bool force, CancellationToken cancellationToken) => inner.DetachAsync(mount, cancellationToken, force);
 
     public Task<RuleSet> GetRulesAsync(string mount, CancellationToken cancellationToken) => inner.GetRulesAsync(mount, cancellationToken);
 

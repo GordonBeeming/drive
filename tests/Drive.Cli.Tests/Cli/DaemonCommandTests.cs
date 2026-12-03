@@ -347,4 +347,28 @@ public sealed class DaemonCommandTests
         Assert.Equal(0, await cli.RunAsync("mount", "detach", "work"));
         Assert.Equal(["detach:work"], cli.Daemon.Calls);
     }
+
+    [Fact]
+    public async Task Mount_detach_says_where_changes_the_platform_kept_were_put()
+    {
+        using var cli = new CliHarness();
+        cli.Daemon.DetachResult = new Drive.Sync.Platform.DetachResult("/Users/someone/Kept Changes");
+
+        Assert.Equal(0, await cli.RunAsync("mount", "detach", "work"));
+
+        Assert.Contains("Changes that were not uploaded were kept in /Users/someone/Kept Changes.", cli.Console.StdOut, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Mount_detach_json_carries_the_kept_path()
+    {
+        using var cli = new CliHarness();
+        cli.Daemon.DetachResult = new Drive.Sync.Platform.DetachResult("/Users/someone/Kept Changes");
+
+        Assert.Equal(0, await cli.RunAsync("mount", "detach", "work", "--json"));
+
+        using var doc = System.Text.Json.JsonDocument.Parse(cli.Console.StdOut);
+        Assert.Equal("work", doc.RootElement.GetProperty("mount").GetString());
+        Assert.Equal("/Users/someone/Kept Changes", doc.RootElement.GetProperty("preservedPath").GetString());
+    }
 }
