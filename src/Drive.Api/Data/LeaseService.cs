@@ -173,7 +173,7 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
             lease.UploadSessionId = null;
             lease.ExpiresAt = expires;
             lease.CreatedAt = txn.Now;
-            txn.Append(new ChangeSpec(ChangeKind.LeaseRevoked, deviceId, nodeId, TargetDeviceId: previous));
+            txn.Append(new ChangeSpec(ChangeKind.LeaseRevoked, deviceId, nodeId, TargetDeviceId: previous, LeaseGeneration: node.LeaseGeneration));
         }
 
         return new LeaseOutcome(nodeId, ToInfo(set, set.Nodes[nodeId], lease, previous), null);

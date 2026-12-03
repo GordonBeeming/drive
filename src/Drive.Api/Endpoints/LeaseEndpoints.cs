@@ -137,7 +137,8 @@ public static class LeaseEndpoints
             }
 
             txn.Db.Leases.Remove(lease);
-            txn.Append(new ChangeSpec(ChangeKind.LeaseRevoked, caller.Device, nodeId.Value, TargetDeviceId: lease.DeviceId));
+            var generation = await txn.Db.Nodes.Where(n => n.Id == nodeId.Value).Select(n => n.LeaseGeneration).SingleAsync(ct).ConfigureAwait(false);
+            txn.Append(new ChangeSpec(ChangeKind.LeaseRevoked, caller.Device, nodeId.Value, TargetDeviceId: lease.DeviceId, LeaseGeneration: generation));
             return true;
         }, ct).ConfigureAwait(false);
 

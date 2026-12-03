@@ -401,4 +401,57 @@ public sealed class ReviewThreeTests(ApiFactory factory) : IClassFixture<ApiFact
         // Nothing was applied, and the same request goes through once the lock is free.
         await user.CreateNodeAsync(mount, mount.RootNodeId, "late");
     }
+
+    // ---- a revocation says which grant it revokes ----
+
+    [Fact]
+    public async Task Every_lease_revocation_carries_the_generation_of_the_lease_it_revokes()
+    {
+        var (owner, mount) = await StartAsync();
+        var writer = await TestUser.CreateAsync(factory);
+        var other = await TestUser.CreateAsync(factory);
+        await owner.ShareAsync(mount, writer, MountRole.Writer);
+        await owner.ShareAsync(mount, other, MountRole.Writer);
+
+        static Change Revocation(ChangePage page, NodeId node) =>
+            page.Changes.Single(c => c.Kind == ChangeKind.LeaseRevoked && c.NodeId == node);
+
+        // A takeover revokes the previous holder's generation, not the new one.
+        var taken = await owner.CreateNodeAsync(mount, mount.RootNodeId, "taken");
+        var first = await owner.LeaseAsync(taken.Id);
+        var head = (await owner.ChangesAsync(mount.Id, 0, 200)).HeadSeq;
+        var second = await writer.LeaseAsync(taken.Id);
+        Assert.Equal(first.Generation + 1, second.Generation);
+        Assert.Equal(first.Generation, Revocation(await owner.ChangesAsync(mount.Id, head), taken.Id).LeaseGeneration);
+
+        // An owner's unlock revokes the generation that was held.
+        head = (await owner.ChangesAsync(mount.Id, 0, 200)).HeadSeq;
+        await owner.Client.NoContentAsync(HttpMethod.Post, Routes.NodeUnlock(taken.Id));
+        Assert.Equal(second.Generation, Revocation(await owner.ChangesAsync(mount.Id, head), taken.Id).LeaseGeneration);
+
+        // Demotion, then removal, of a member who holds leases.
+        var demoted = await owner.CreateNodeAsync(mount, mount.RootNodeId, "demoted");
+        var demotedLease = await writer.LeaseAsync(demoted.Id);
+        head = (await owner.ChangesAsync(mount.Id, 0, 200)).HeadSeq;
+        await owner.ShareAsync(mount, writer, MountRole.Reader);
+        Assert.Equal(demotedLease.Generation, Revocation(await owner.ChangesAsync(mount.Id, head), demoted.Id).LeaseGeneration);
+
+        var removed = await owner.CreateNodeAsync(mount, mount.RootNodeId, "removed");
+        var removedLease = await other.LeaseAsync(removed.Id);
+        head = (await owner.ChangesAsync(mount.Id, 0, 200)).HeadSeq;
+        await owner.Client.NoContentAsync(HttpMethod.Delete, Routes.MountMember(mount.Id, other.UserId));
+        Assert.Equal(removedLease.Generation, Revocation(await owner.ChangesAsync(mount.Id, head), removed.Id).LeaseGeneration);
+
+        // The sweep's expiry of a lapsed lease does too.
+        var lapsing = await owner.CreateNodeAsync(mount, mount.RootNodeId, "lapsing");
+        var lapsingLease = await owner.LeaseAsync(lapsing.Id);
+        head = (await owner.ChangesAsync(mount.Id, 0, 200)).HeadSeq;
+        await factory.AdvanceAsync(TimeSpan.FromHours(25), owner);
+        await factory.SweepAsync();
+        Assert.Equal(lapsingLease.Generation, Revocation(await owner.ChangesAsync(mount.Id, head), lapsing.Id).LeaseGeneration);
+
+        // And no other kind of change has one.
+        var all = await owner.ChangesAsync(mount.Id, 0, 200);
+        Assert.All(all.Changes.Where(c => c.Kind != ChangeKind.LeaseRevoked), c => Assert.Null(c.LeaseGeneration));
+    }
 }

@@ -19,7 +19,8 @@ public sealed record ChangeSpec(
     string? Name = null,
     NodeKind? NodeKind = null,
     FileVersion? Version = null,
-    Guid? TargetDeviceId = null);
+    Guid? TargetDeviceId = null,
+    long? LeaseGeneration = null);
 
 /// <summary>What a unit of work sees inside a mount transaction.</summary>
 public sealed class MountTxn(DriveDbContext db, Guid mountId, DateTimeOffset now, long head)
@@ -204,6 +205,7 @@ public static class ChangeWriter
         VersionCreatedAt = spec.Version?.CreatedAt,
         OriginDeviceId = spec.OriginDeviceId,
         TargetDeviceId = spec.TargetDeviceId,
+        LeaseGeneration = spec.LeaseGeneration,
         At = at,
     };
 }

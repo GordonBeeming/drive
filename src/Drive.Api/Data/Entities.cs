@@ -279,6 +279,9 @@ public sealed class ChangeRow
 
     public Guid? TargetDeviceId { get; set; }
 
+    /// <summary>For a lease revocation, the generation of the lease that was revoked.</summary>
+    public long? LeaseGeneration { get; set; }
+
     public DateTimeOffset At { get; set; }
 }
 

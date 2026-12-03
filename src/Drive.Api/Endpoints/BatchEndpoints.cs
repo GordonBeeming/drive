@@ -601,29 +601,25 @@ public static class BatchEndpoints
 
         var (stored, already) = await UploadEndpoints.StoreEntriesAsync(db, store, mountId.Value, entries, now, ct, loggers.CreateLogger("Drive.Api.Chunks")).ConfigureAwait(false);
 
-        // Progress keeps the uploads that list these chunks, and the leases they hold, alive: one transaction, and
-        // never backwards, so two packs finishing out of order cannot shorten what the later one set.
+        // A pack is progress for the device, so every upload it has open in this mount is extended, not only the ones
+        // that list these chunks: the sessions are found by the (mount, device, state) index and no manifest rows are
+        // read. Session and leases move in one transaction, only while the session is still open and live, and never
+        // backwards, so two packs finishing out of order cannot shorten what the later one set.
         var expires = now.AddHours(DriveLimits.IntentExpiryHours);
-        var hashesJson = JsonSerializer.Serialize(hashes);
         await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
             await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
             await db.Database.ExecuteSqlAsync($"""
-                UPDATE s SET ExpiresAt = {expires}
-                FROM UploadSessions s
-                WHERE s.MountId = {mountId.Value} AND s.DeviceId = {device} AND s.State = {(int)UploadState.Open}
-                  AND s.ExpiresAt > {now} AND s.ExpiresAt < {expires}
-                  AND EXISTS (SELECT 1 FROM UploadSessionChunks u WHERE u.SessionId = s.Id
-                              AND u.Sha256 IN (SELECT [value] FROM OPENJSON({hashesJson})))
+                UPDATE UploadSessions SET ExpiresAt = {expires}
+                WHERE MountId = {mountId.Value} AND DeviceId = {device} AND State = {(int)UploadState.Open}
+                  AND ExpiresAt > {now} AND ExpiresAt < {expires}
                 """, ct).ConfigureAwait(false);
             await db.Database.ExecuteSqlAsync($"""
                 UPDATE l SET ExpiresAt = s.ExpiresAt
-                FROM Leases l
-                JOIN UploadSessions s ON s.Id = l.UploadSessionId
+                FROM UploadSessions s
+                JOIN Leases l ON l.NodeId = s.NodeId AND l.UploadSessionId = s.Id
                 WHERE s.MountId = {mountId.Value} AND s.DeviceId = {device} AND s.State = {(int)UploadState.Open}
                   AND s.ExpiresAt > {now} AND l.ExpiresAt < s.ExpiresAt
-                  AND EXISTS (SELECT 1 FROM UploadSessionChunks u WHERE u.SessionId = s.Id
-                              AND u.Sha256 IN (SELECT [value] FROM OPENJSON({hashesJson})))
                 """, ct).ConfigureAwait(false);
             await tx.CommitAsync(ct).ConfigureAwait(false);
         }).ConfigureAwait(false);
