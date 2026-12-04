@@ -61,6 +61,16 @@ public sealed class FolderAdapterTests : IDisposable
     }
 
     [Fact]
+    public void Names_that_differ_only_in_how_an_accent_is_written_share_a_key_exactly_when_this_file_system_folds_them()
+    {
+        File.WriteAllBytes(Path.Combine(_root, "n\u00E9.txt"), [1]);
+        var folds = File.Exists(Path.Combine(_root, "ne\u0301.txt"));
+
+        Assert.True(Drive.Sync.Platform.UnicodeNames.NormalizationWorks);
+        Assert.Equal(folds, _adapter.NameKey("n\u00E9.txt") == _adapter.NameKey("ne\u0301.txt"));
+    }
+
+    [Fact]
     public async Task A_placeholder_is_a_zero_byte_file_that_is_not_materialised()
     {
         await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("a/b.txt", NodeKind.File, 1234, 3), default);
