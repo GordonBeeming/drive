@@ -155,6 +155,70 @@ public sealed class MigrationUpgradeTests
     }
 
     [Fact]
+    public async Task A_node_an_old_writer_renamed_after_the_backfill_gets_the_key_of_its_new_name_at_the_cutover()
+    {
+        await using var old = await StartAtPreviousSchemaAsync();
+        var renamed = Guid.NewGuid();
+        await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, renamed, "old.txt", DateTimeOffset.UtcNow.AddMinutes(-10));
+        Assert.Equal(0, await MigrateVerbAsync(old.Connection));
+        Assert.Equal("old.txt", await old.Context.Nodes.Where(n => n.Id == renamed).Select(n => n.NameKey).SingleAsync());
+
+        // The old revision renames the node and, knowing no key, leaves the old one behind. It has since stopped.
+        await old.Context.Database.ExecuteSqlAsync($"UPDATE Nodes SET Name = N'New.TXT', UpdatedAt = {DateTimeOffset.UtcNow.AddMinutes(-5)} WHERE Id = {renamed}");
+
+        Assert.Equal(0, await CutoverVerbAsync(old.Connection));
+
+        Assert.Equal("new.txt", await old.Context.Nodes.Where(n => n.Id == renamed).Select(n => n.NameKey).SingleAsync());
+        var now = DateTimeOffset.UtcNow;
+
+        // The old name is free again, and the current one is held.
+        await old.Context.Database.ExecuteSqlAsync($"""
+            INSERT INTO Nodes (Id, MountId, ParentId, Name, NameKey, Kind, CurrentVersionNumber, CreatedAt, UpdatedAt)
+            VALUES ({Guid.NewGuid()}, {old.MountId}, {old.RootId}, N'old.txt', N'old.txt', 0, 0, {now}, {now})
+            """);
+        await Assert.ThrowsAsync<SqlException>(() => old.Context.Database.ExecuteSqlAsync($"""
+            INSERT INTO Nodes (Id, MountId, ParentId, Name, NameKey, Kind, CurrentVersionNumber, CreatedAt, UpdatedAt)
+            VALUES ({Guid.NewGuid()}, {old.MountId}, {old.RootId}, N'NEW.txt', N'new.txt', 0, 0, {now}, {now})
+            """));
+    }
+
+    [Fact]
+    public async Task A_rename_by_a_writer_that_is_still_running_corrects_the_key_but_refuses_the_cutover()
+    {
+        await using var old = await StartAtPreviousSchemaAsync();
+        var renamed = Guid.NewGuid();
+        await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, renamed, "before.txt", DateTimeOffset.UtcNow.AddMinutes(-10));
+        Assert.Equal(0, await MigrateVerbAsync(old.Connection));
+        await old.Context.Database.ExecuteSqlAsync($"UPDATE Nodes SET Name = N'after.txt', UpdatedAt = {DateTimeOffset.UtcNow} WHERE Id = {renamed}");
+
+        Assert.Equal(1, await CutoverVerbAsync(old.Connection));
+
+        Assert.True(CutoverPending(old.Context));
+        Assert.Equal("after.txt", await old.Context.Nodes.Where(n => n.Id == renamed).Select(n => n.NameKey).SingleAsync());
+    }
+
+    [Fact]
+    public async Task A_generated_key_never_equals_a_siblings_own_key_even_when_a_name_looks_like_one()
+    {
+        await using var old = await StartAtPreviousSchemaAsync();
+        var now = DateTimeOffset.UtcNow;
+
+        // "a" and "A" fold together; the second is given its id as a suffix. The third sibling is named exactly like that
+        // suffixed key (an id with no letters in it reads the same in either case), which a "#" separator would collide with.
+        var second = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, Guid.NewGuid(), "a", now.AddMinutes(-30));
+        await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, second, "A", now.AddMinutes(-20));
+        await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, Guid.NewGuid(), "a#11111111-1111-1111-1111-111111111111", now.AddMinutes(-10));
+
+        Assert.Equal(0, await MigrateVerbAsync(old.Connection));
+        Assert.Equal(0, await CutoverVerbAsync(old.Connection));
+
+        Assert.Empty(await old.Context.Database.GetPendingMigrationsAsync());
+        var keys = await old.Context.Nodes.Where(n => n.ParentId == old.RootId).Select(n => n.NameKey).ToListAsync();
+        Assert.Equal(3, keys.Distinct().Count());
+    }
+
+    [Fact]
     public async Task A_database_that_ran_the_superseded_one_step_migration_upgrades_through_migrate_and_cutover()
     {
         await using var old = await StartAtPreviousSchemaAsync();
