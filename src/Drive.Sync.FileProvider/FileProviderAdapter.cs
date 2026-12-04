@@ -429,6 +429,23 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
 
     private static string ContentVersionOf(long serverVersion) => "s" + serverVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
+    /// <summary>
+    /// A folder's content version moves whenever the engine changes what is in it. The system's delete of a folder carries the
+    /// version of the folder it last placed on disk; a child the engine added after that makes the delete a stale one, which is
+    /// refused (and the system puts the folder back and lists it), instead of taking a child that the person deleting the folder
+    /// could not have seen. The change is not published in the change feed: moving the folder's place in it would put it after
+    /// children the system has not taken yet, and the system learns the new version the next time it reads the folder.
+    /// </summary>
+    private void TouchFolder(string folderId)
+    {
+        if (folderId == ItemCatalog.RootId)
+        {
+            return;
+        }
+
+        _catalog.Update(folderId, r => r with { ContentVersion = "c" + Guid.NewGuid().ToString("N")[..12] });
+    }
+
     private static string ContentVersionOfHash(string hash) => "h" + hash[..16];
 
     /// <summary>Finds or creates the folder rows down to <paramref name="folderPath"/>.</summary>
@@ -671,6 +688,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
                 ChangeSeq = seq,
                 EngineId = engineId,
             });
+            TouchFolder(parent.Id);
             return true;
         }
 
@@ -952,6 +970,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             DeleteStaged(removed);
         }
 
+        TouchFolder(row.Parent);
         NotifyChanged();
         return true;
     }
