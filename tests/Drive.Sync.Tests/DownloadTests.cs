@@ -150,8 +150,9 @@ public sealed class DownloadTests : IAsyncLifetime
 
         await PullAsync("app/App.sln");
 
-        await TestDevice.EventuallyAsync(() => StateOf("app/src/f249.cs") == "hot", "the whole project", seconds: 60);
-        Assert.Equal(251, _b.Daemon.GetStatus(null, null).Mounts[0].FileStates["hot"]);
+        // Downloads run in parallel, so the last file by name going hot does not mean every file has.
+        await TestDevice.EventuallyAsync(
+            () => _b.Daemon.GetStatus(null, null).Mounts[0].FileStates.GetValueOrDefault("hot") == 251, "the whole project", seconds: 60);
         Assert.True(_server.LargestBatchLease > 4, $"largest batch was {_server.LargestBatchLease}");
         Assert.True(_server.BatchLeaseCalls < 50);
 
