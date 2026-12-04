@@ -32,6 +32,9 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
     private readonly DriveClientOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger _logger;
+
+    /// <summary>Scheme, host and port of the API this client talks to; the only address stored tokens may be bound to.</summary>
+    private readonly string _origin;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private int _sessionState = -1;
 
@@ -52,6 +55,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
 
         _options = options ?? new DriveClientOptions();
         _options.Validate();
+        _origin = http.BaseAddress.GetLeftPart(UriPartial.Authority);
         _http = http;
         _tokens = tokens;
         _time = timeProvider ?? TimeProvider.System;
@@ -696,7 +700,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
                 return true;
             }
 
-            _tokens.Save(new StoredTokens(fresh.AccessToken, fresh.RefreshToken, fresh.AccessTokenExpiresAt, current.ApiUrl));
+            _tokens.Save(new StoredTokens(fresh.AccessToken, fresh.RefreshToken, fresh.AccessTokenExpiresAt, _origin));
             return true;
         }
         catch (DriveApiException ex) when (ex.Code == ErrorCodes.Unauthorized)
@@ -827,16 +831,18 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
     {
         if (tokens.ApiUrl is null)
         {
-            return;
+            ReportSession(SessionState.SignedOut, null);
+            throw new DriveApiException(ApiProblem.For(
+                ErrorCodes.Unauthorized,
+                $"The stored session is not tied to an API address. Run 'drive login --api {_origin}' again."));
         }
 
-        var here = _http.BaseAddress!.GetLeftPart(UriPartial.Authority);
-        if (!string.Equals(tokens.ApiUrl, here, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(tokens.ApiUrl, _origin, StringComparison.OrdinalIgnoreCase))
         {
             ReportSession(SessionState.SignedOut, null);
             throw new DriveApiException(ApiProblem.For(
                 ErrorCodes.Unauthorized,
-                $"The stored session belongs to {tokens.ApiUrl}, not {here}. Run 'drive login --api {here}'."));
+                $"The stored session belongs to {tokens.ApiUrl}, not {_origin}. Run 'drive login --api {_origin}'."));
         }
     }
 

@@ -30,7 +30,7 @@ public sealed class DriveApiClientTests
         };
         configure?.Invoke(options);
 
-        var tokens = new InMemoryTokenStore(initial ?? new StoredTokens("access-1", "refresh-1", Samples.Now.AddMinutes(10)));
+        var tokens = new InMemoryTokenStore(initial ?? new StoredTokens("access-1", "refresh-1", Samples.Now.AddMinutes(10), Samples.ApiUrl));
         var http = new HttpClient(handler) { BaseAddress = BaseAddress, Timeout = Timeout.InfiniteTimeSpan };
         return (new DriveApiClient(http, tokens, options, clock ?? new ManualClock(Samples.Now)), tokens);
     }
@@ -66,6 +66,20 @@ public sealed class DriveApiClientTests
     }
 
     [Fact]
+    public async Task Tokens_with_no_binding_are_never_sent_either_and_the_message_says_to_sign_in_again()
+    {
+        var handler = new StubHttpHandler((_, _, _) => MountList());
+        var (client, _) = Create(handler, new StoredTokens("access-1", "refresh-1", Samples.Now.AddMinutes(10), null));
+
+        var refused = await Assert.ThrowsAsync<DriveApiException>(() => client.ListMountsAsync(CancellationToken.None));
+
+        Assert.Equal(ErrorCodes.Unauthorized, refused.Problem.Code);
+        Assert.Contains("again", refused.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("belongs to", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
     public async Task Tokens_bound_to_this_deployment_are_sent_and_the_binding_survives_a_refresh()
     {
         var handler = new StubHttpHandler((request, _, _) => request.PathAndQuery == "/v1/auth/refresh"
@@ -76,7 +90,7 @@ public sealed class DriveApiClientTests
         await client.ListMountsAsync(CancellationToken.None);
 
         Assert.Equal("access-2", tokens.Load()?.AccessToken);
-        Assert.Equal("HTTP://LOCALHOST:5000", tokens.Load()?.ApiUrl);
+        Assert.Equal(Samples.ApiUrl, tokens.Load()?.ApiUrl);
     }
 
     [Fact]
@@ -157,7 +171,7 @@ public sealed class DriveApiClientTests
         var handler = new StubHttpHandler((request, _, _) => request.PathAndQuery == "/v1/auth/refresh"
             ? StubHttpHandler.Json(HttpStatusCode.OK, fresh, DriveJsonContext.Default.TokenResponse)
             : MountList());
-        var (client, _) = Create(handler, new StoredTokens("access-1", "refresh-1", Samples.Now.AddSeconds(5)));
+        var (client, _) = Create(handler, new StoredTokens("access-1", "refresh-1", Samples.Now.AddSeconds(5), Samples.ApiUrl));
 
         await client.ListMountsAsync(CancellationToken.None);
 

@@ -33,7 +33,7 @@ public sealed class Machine : IAsyncDisposable
         Home = Path.Combine(Path.GetTempPath(), "e2e" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(Root);
         Handler = new CountingHandler(new SocketsHttpHandler());
-        _tokens = new InMemoryTokenStore(new StoredTokens(user.Tokens.AccessToken, user.Tokens.RefreshToken, user.Tokens.AccessTokenExpiresAt));
+        _tokens = new InMemoryTokenStore(new StoredTokens(user.Tokens.AccessToken, user.Tokens.RefreshToken, user.Tokens.AccessTokenExpiresAt, host.BaseAddress.GetLeftPart(UriPartial.Authority)));
     }
 
     public TestUser User { get; }

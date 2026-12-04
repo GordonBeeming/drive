@@ -103,7 +103,7 @@ internal sealed class CliHarness : IDisposable
         Installer = new RecordingInstaller();
         Console = new TestConsole();
         Paths = new DrivePaths(HostPlatform.Linux, _state.Root, name => name == "DRIVE_STATE_DIR" ? _state.Root : null);
-        Tokens = new InMemoryTokenStore(signedIn ? new StoredTokens("access", "refresh", Samples.Now.AddHours(1)) : null);
+        Tokens = new InMemoryTokenStore(signedIn ? new StoredTokens("access", "refresh", Samples.Now.AddHours(1), Samples.ApiUrl) : null);
         Config = new ConfigStore(Paths.ConfigFile);
         if (apiUrlInConfig is not null)
         {

@@ -5,7 +5,7 @@ namespace Drive.Cli.Tests.Client;
 
 public sealed class TokenStoreTests
 {
-    private static readonly StoredTokens Sample = new("access-secret", "refresh-secret", Samples.Now);
+    private static readonly StoredTokens Sample = new("access-secret", "refresh-secret", Samples.Now, Samples.ApiUrl);
 
     [Fact]
     public void File_store_round_trips_and_clears()
