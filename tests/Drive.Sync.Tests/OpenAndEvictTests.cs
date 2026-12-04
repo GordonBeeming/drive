@@ -143,7 +143,11 @@ public sealed class OpenAndEvictTests
         await device.AttachAsync(mount);
         await device.Daemon.PullAsync(null, device.PathOf("read.txt"), true, CancellationToken.None);
         await device.Daemon.PullAsync(null, device.PathOf("idle.txt"), true, CancellationToken.None);
-        await TestDevice.EventuallyAsync(() => device.StateOf("read.txt") == "hot" && device.StateOf("idle.txt") == "hot", "both pulled");
+        // Pulling one queues a download of its sibling too; a file with a transfer still queued is never evicted.
+        await TestDevice.EventuallyAsync(
+            () => device.StateOf("read.txt") == "hot" && device.StateOf("idle.txt") == "hot"
+                && device.Daemon.GetStatus(null, null).Mounts[0].QueueDepth == 0,
+            "both pulled and the queue empty");
         device.Clock.Advance(TimeSpan.FromDays(31));
 
         // read.txt was read through the file system (the engine never saw it); idle.txt was not touched since the pull.

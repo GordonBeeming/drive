@@ -559,7 +559,10 @@ public sealed class SafetyTests : IAsyncLifetime
         // More goes missing: the held set changes, and the token shown for the first set no longer releases anything.
         File.Delete(_a.PathOf("f5.txt"));
         File.Delete(_a.PathOf("f6.txt"));
-        await TestDevice.EventuallyAsync(() => HeldTokenOf(_a) != first, "the held set to change");
+        // The two deletions can join the hold one at a time; the set to confirm is the one with both in it.
+        await TestDevice.EventuallyAsync(
+            () => HeldTokenOf(_a) != first && (StatusOf(_a).Error ?? string.Empty).StartsWith("7 files", StringComparison.Ordinal),
+            "the held set to change to all seven");
         var refused = await Assert.ThrowsAsync<Drive.Sync.Engine.SyncRequestException>(
             () => _a.Daemon.ConfirmDeletesAsync("work", first, CancellationToken.None));
         Assert.Contains("changed", refused.Message, StringComparison.Ordinal);
