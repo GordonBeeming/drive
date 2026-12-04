@@ -226,4 +226,39 @@ public sealed class UploadTests : IAsyncLifetime
 
         await Assert.ThrowsAsync<DaemonAlreadyRunningException>(() => second.StartAsync(CancellationToken.None));
     }
+
+    [Fact]
+    public async Task A_save_that_keeps_length_and_time_while_the_file_is_hashed_is_uploaded_not_marked_clean()
+    {
+        var original = TestDevice.Random(3000, seed: 21);
+        _a.Write("same.txt", original);
+        await TestDevice.EventuallyAsync(() => VersionOf("same.txt") == 1 && _a.StateOf("same.txt") == "hot", "the first upload");
+        var adapter = _a.Adapters?.Latest ?? throw new InvalidOperationException("No adapter.");
+        var path = _a.PathOf("same.txt");
+        var touched = DateTime.UtcNow.AddMinutes(-5);
+        var saved = TestDevice.Random(3000, seed: 22);
+        var replaced = 0;
+
+        // Once the engine has read the old bytes (which are the server's), a save writes new ones of the same length in
+        // place and puts the time back: only the file's change time says anything happened.
+        adapter.AfterRead = rel =>
+        {
+            if (rel == "same.txt" && Interlocked.Exchange(ref replaced, 1) == 0)
+            {
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write))
+                {
+                    stream.Write(saved);
+                }
+
+                File.SetLastWriteTimeUtc(path, touched);
+            }
+        };
+
+        // A touch that changes nothing makes the engine look, and hash, the file.
+        File.SetLastWriteTimeUtc(path, touched);
+
+        await TestDevice.EventuallyAsync(() => VersionOf("same.txt") == 2, "the save to go up as version 2");
+        Assert.Equal(1, Volatile.Read(ref replaced));
+        Assert.Equal(saved, _server.ReadFile(_mount.Id, "same.txt"));
+    }
 }
