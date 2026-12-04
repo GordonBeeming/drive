@@ -129,11 +129,13 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
             }
         };
 
-        var declared = mount.Server.IntentsDeclared;
         try
         {
+            // An upload of this device's own declares an intent too; waiting for any declared intent would take it for the other device's.
+            await UserCreatesAsync(WireIds.Root, string.Empty, "noise-before-busy.txt", TestDevice.Random(5000, 90));
             mount.Other.Write("busy.bin", TestDevice.Random(3 * 1024 * 1024, 5));
-            await Wait.UntilAsync(() => mount.Server.IntentsDeclared > declared, "the other device to declare its upload");
+            await Wait.UntilAsync(
+                () => mount.Server.HasDeclaredUpload(mount.Mount.Id, "busy.bin", mount.Other.Id), "the other device to declare its upload of busy.bin");
 
             var (reply, _) = await Extension.SendAsync(new WireRequest { Op = WireOps.Fetch, Item = mount.ItemId("busy.bin") });
 
