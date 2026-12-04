@@ -160,8 +160,8 @@ public sealed class ReviewThreeTests(ApiFactory factory) : IClassFixture<ApiFact
         Assert.Equal(4, await db.Nodes.CountAsync());
         var keys = await db.Nodes.Where(n => n.ParentId == rootId).Select(n => n.NameKey).ToListAsync();
         Assert.Equal(3, keys.Distinct().Count());
-        Assert.Single(keys, k => k.StartsWith("dup.txt", StringComparison.Ordinal) && !k.Contains('#'));
-        Assert.Single(keys, k => k.StartsWith("dup.txt#", StringComparison.Ordinal));
+        Assert.Single(keys, k => k.StartsWith("dup.txt", StringComparison.Ordinal) && !k.Contains('/'));
+        Assert.Single(keys, k => k.StartsWith("dup.txt/", StringComparison.Ordinal));
 
         var duplicate = await Assert.ThrowsAsync<SqlException>(() => db.Database.ExecuteSqlAsync($"""
             INSERT INTO Nodes (Id, MountId, ParentId, Name, NameKey, Kind, CurrentVersionNumber, CreatedAt, UpdatedAt)

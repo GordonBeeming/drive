@@ -88,7 +88,7 @@ public sealed class CrossProcessRefreshTests
             new DriveClientOptions { RetryBaseDelay = TimeSpan.Zero, RetryMaxDelay = TimeSpan.Zero, SessionObserver = observer, RefreshLockTimeout = refreshLockTimeout ?? TimeSpan.FromSeconds(20) },
             clock);
 
-    private static StoredTokens Stale => new("a1", "r1", Samples.Now.AddMinutes(10));
+    private static StoredTokens Stale => new("a1", "r1", Samples.Now.AddMinutes(10), Samples.ApiUrl);
 
     [Fact]
     public async Task Two_processes_refreshing_at_once_share_one_refresh_and_both_stay_signed_in()
@@ -150,7 +150,7 @@ public sealed class CrossProcessRefreshTests
             if (request.PathAndQuery == "/v1/auth/refresh")
             {
                 // Another process wins the race while this answer is on the wire.
-                store.Save(new StoredTokens("a2", "r2", Samples.Now.AddMinutes(10)));
+                store.Save(new StoredTokens("a2", "r2", Samples.Now.AddMinutes(10), Samples.ApiUrl));
                 winnerSaved.SetResult();
                 return await StubHttpHandler.Problem(ErrorCodes.Unauthorized, "The refresh token was already used.");
             }
@@ -294,6 +294,9 @@ public sealed class CrossProcessRefreshTests
         await refreshing;
 
         Assert.Equal("device-access", new FileTokenStore(path).Load()?.AccessToken);
+
+        // The tokens say which deployment issued them, so they cannot be paired with another address by a later config change.
+        Assert.Equal("http://localhost:5000", new FileTokenStore(path).Load()?.ApiUrl);
     }
 
     [Fact]
@@ -301,7 +304,7 @@ public sealed class CrossProcessRefreshTests
     {
         // A store with no cross-process lock: the only protection left is checking before saving.
         var store = new InMemoryTokenStore(Stale);
-        var replacement = new StoredTokens("a-login", "r-login", Samples.Now.AddMinutes(10));
+        var replacement = new StoredTokens("a-login", "r-login", Samples.Now.AddMinutes(10), Samples.ApiUrl);
         var handler = new StubHttpHandler(async (request, _, _) =>
         {
             if (request.PathAndQuery == "/v1/auth/refresh")

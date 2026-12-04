@@ -18,12 +18,12 @@ public partial class _20261203000000_NodeNameKeyCutover : Migration
                 THROW 51000, 'Node name keys are not backfilled yet. Run the migrate verb again: the cutover waits until no live node lacks a key.', 1;");
 
         // Live siblings whose names fold to one key (the old index allowed them) keep their first; the rest get the node
-        // id appended, so the unique index can be built without losing a row.
+        // id appended after a slash. A slash cannot be in a node name, so no sibling's own key can equal a generated one.
         migrationBuilder.Sql(@"
             WITH ranked AS (
                 SELECT Id, ROW_NUMBER() OVER (PARTITION BY MountId, ParentId, NameKey ORDER BY CreatedAt, Id) AS rn
                 FROM Nodes WHERE DeletedAt IS NULL)
-            UPDATE n SET NameKey = n.NameKey + N'#' + CONVERT(nvarchar(36), n.Id)
+            UPDATE n SET NameKey = n.NameKey + N'/' + CONVERT(nvarchar(36), n.Id)
             FROM Nodes n JOIN ranked r ON r.Id = n.Id
             WHERE r.rn > 1");
 

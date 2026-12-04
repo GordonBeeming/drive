@@ -7,6 +7,9 @@ namespace Drive.Cli.Tests.Support;
 
 public static class Samples
 {
+    /// <summary>The address the test clients and harnesses talk to, which stored tokens are bound to.</summary>
+    public const string ApiUrl = "http://localhost:5000";
+
     public static readonly DateTimeOffset Now = new(2026, 12, 1, 3, 0, 0, TimeSpan.Zero);
 
     public static TokenResponse Tokens(string access, string refresh, DateTimeOffset? expires = null, DeviceId? device = null) =>

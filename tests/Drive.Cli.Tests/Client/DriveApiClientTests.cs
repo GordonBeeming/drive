@@ -30,7 +30,7 @@ public sealed class DriveApiClientTests
         };
         configure?.Invoke(options);
 
-        var tokens = new InMemoryTokenStore(initial ?? new StoredTokens("access-1", "refresh-1", Samples.Now.AddMinutes(10)));
+        var tokens = new InMemoryTokenStore(initial ?? new StoredTokens("access-1", "refresh-1", Samples.Now.AddMinutes(10), Samples.ApiUrl));
         var http = new HttpClient(handler) { BaseAddress = BaseAddress, Timeout = Timeout.InfiniteTimeSpan };
         return (new DriveApiClient(http, tokens, options, clock ?? new ManualClock(Samples.Now)), tokens);
     }
@@ -50,6 +50,47 @@ public sealed class DriveApiClientTests
         Assert.Equal("Bearer access-1", request.Authorization);
         Assert.Equal("9.8.7", request.ClientVersion);
         Assert.Equal("/v1/mounts", request.PathAndQuery);
+    }
+
+    [Fact]
+    public async Task Tokens_issued_by_another_deployment_are_never_sent_here()
+    {
+        var handler = new StubHttpHandler((_, _, _) => MountList());
+        var (client, _) = Create(handler, new StoredTokens("access-1", "refresh-1", Samples.Now.AddMinutes(10), "https://old.example"));
+
+        var refused = await Assert.ThrowsAsync<DriveApiException>(() => client.ListMountsAsync(CancellationToken.None));
+
+        Assert.Equal(ErrorCodes.Unauthorized, refused.Problem.Code);
+        Assert.Contains("https://old.example", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Tokens_with_no_binding_are_never_sent_either_and_the_message_says_to_sign_in_again()
+    {
+        var handler = new StubHttpHandler((_, _, _) => MountList());
+        var (client, _) = Create(handler, new StoredTokens("access-1", "refresh-1", Samples.Now.AddMinutes(10), null));
+
+        var refused = await Assert.ThrowsAsync<DriveApiException>(() => client.ListMountsAsync(CancellationToken.None));
+
+        Assert.Equal(ErrorCodes.Unauthorized, refused.Problem.Code);
+        Assert.Contains("again", refused.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("belongs to", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Tokens_bound_to_this_deployment_are_sent_and_the_binding_survives_a_refresh()
+    {
+        var handler = new StubHttpHandler((request, _, _) => request.PathAndQuery == "/v1/auth/refresh"
+            ? StubHttpHandler.Json(HttpStatusCode.OK, Samples.Tokens("access-2", "refresh-2"), DriveJsonContext.Default.TokenResponse)
+            : MountList());
+        var (client, tokens) = Create(handler, new StoredTokens("access-1", "refresh-1", Samples.Now.AddSeconds(5), "HTTP://LOCALHOST:5000"));
+
+        await client.ListMountsAsync(CancellationToken.None);
+
+        Assert.Equal("access-2", tokens.Load()?.AccessToken);
+        Assert.Equal(Samples.ApiUrl, tokens.Load()?.ApiUrl);
     }
 
     [Fact]
@@ -130,7 +171,7 @@ public sealed class DriveApiClientTests
         var handler = new StubHttpHandler((request, _, _) => request.PathAndQuery == "/v1/auth/refresh"
             ? StubHttpHandler.Json(HttpStatusCode.OK, fresh, DriveJsonContext.Default.TokenResponse)
             : MountList());
-        var (client, _) = Create(handler, new StoredTokens("access-1", "refresh-1", Samples.Now.AddSeconds(5)));
+        var (client, _) = Create(handler, new StoredTokens("access-1", "refresh-1", Samples.Now.AddSeconds(5), Samples.ApiUrl));
 
         await client.ListMountsAsync(CancellationToken.None);
 

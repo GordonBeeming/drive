@@ -53,7 +53,7 @@ internal sealed class CliHarnessForHost : IDisposable
     public void SignIn()
     {
         Config.Save(Config.Load() with { DeviceId = DeviceId });
-        Tokens.Save(new StoredTokens("a", "r", Samples.Now.AddYears(10)));
+        Tokens.Save(new StoredTokens("a", "r", Samples.Now.AddYears(10), Samples.ApiUrl));
     }
 
     public SessionStatus? ReadSession() => new SessionStatusFile(Path.Combine(StateDirectory, "session.json")).Read();

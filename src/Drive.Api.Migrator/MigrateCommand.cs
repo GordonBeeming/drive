@@ -171,6 +171,19 @@ public sealed class MigrateCommand(
 
         var filled = await NameKeyBackfill.RunAsync(db, 1000, ct).ConfigureAwait(false);
         logger.LogInformation("Filled {Count} node name key(s) before the cutover.", filled);
+
+        // An old revision that renamed a node left the key of its old name; every key is made the key of its current name.
+        var reconciled = await NameKeyBackfill.ReconcileAsync(db, 1000, clock.GetUtcNow() - ActiveWriterWindow, ct).ConfigureAwait(false);
+        logger.LogInformation("Corrected {Count} node name key(s) that no longer matched their name.", reconciled.Corrected);
+        if (!skipWriterCheck && reconciled.RecentlyChanged > 0)
+        {
+            logger.LogError(
+                "{Count} node(s) were renamed in the last {Seconds} s by a writer that does not maintain name keys, so an old API revision is still serving. Their keys are corrected, but the cutover was not applied; run it again once the old revision has stopped.",
+                reconciled.RecentlyChanged,
+                (int)ActiveWriterWindow.TotalSeconds);
+            return 1;
+        }
+
         await db.Database.MigrateAsync(ct).ConfigureAwait(false);
         logger.LogInformation("Applied the cutover {Migration}.", cutoverId);
         return 0;
