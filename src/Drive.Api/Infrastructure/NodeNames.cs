@@ -11,7 +11,14 @@ public static class NodeNames
     /// shown as it was typed. Case-only renames of one node are fine; two nodes cannot differ by case or composition alone.
     /// </summary>
     public static string Key(string name) =>
-        name.Normalize(System.Text.NormalizationForm.FormC).ToLowerInvariant().Normalize(System.Text.NormalizationForm.FormC);
+        name.Normalize(System.Text.NormalizationForm.FormC).ToLowerInvariant().Normalize(System.Text.NormalizationForm.FormC) + KeyEnd;
+
+    /// <summary>
+    /// Ends every key. SQL Server pads the shorter string with spaces when it compares two, whatever the collation, so
+    /// <c>file</c> and <c>file </c> are equal to the unique index although they are different files on macOS. A key that
+    /// never ends in a space compares exactly. A control character is safe as the end marker because names cannot contain one.
+    /// </summary>
+    public const char KeyEnd = '\u0001';
 
     /// <summary>Throws <c>invalid_request</c> or <c>limit_exceeded</c> unless the name is usable as one path segment.</summary>
     public static string Validate(string? name)

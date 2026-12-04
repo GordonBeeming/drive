@@ -444,4 +444,47 @@ public sealed class ReviewFourTests(ApiFactory factory) : IClassFixture<ApiFacto
         Assert.Equal(HttpStatusCode.NoContent, checkedDelete.StatusCode);
         Assert.False(await Exists(a, file));
     }
+
+    // ---- names that differ only by trailing spaces ----
+
+    [Fact]
+    public async Task Names_that_differ_only_by_a_trailing_space_are_two_names_on_every_route_and_never_a_server_error()
+    {
+        var (a, _, mount) = await StartAsync();
+        var root = mount.RootNodeId;
+
+        // The single route: two distinct files, and each name still conflicts with itself and with its case twin.
+        var plain = await a.CreateNodeAsync(mount, root, "file");
+        var spaced = await a.CreateNodeAsync(mount, root, "file ");
+        Assert.Equal("file ", spaced.Name);
+        await a.Client.ExpectAsync(HttpMethod.Post, Routes.MountNodes(mount.Id), 409, ErrorCodes.NameConflict, new CreateNodeRequest(NodeId.New(), root, "FILE ", NodeKind.File));
+        await a.Client.ExpectAsync(HttpMethod.Post, Routes.MountNodes(mount.Id), 409, ErrorCodes.NameConflict, new CreateNodeRequest(NodeId.New(), root, "File", NodeKind.File));
+
+        // Rename and move are held to the same rule.
+        var other = await a.CreateNodeAsync(mount, root, "other");
+        await a.Client.ExpectAsync(HttpMethod.Patch, Routes.Node(other.Id), 409, ErrorCodes.NameConflict, new UpdateNodeRequest("file ", null));
+        var renamed = await a.Client.SendAsync<NodeInfo>(HttpMethod.Patch, Routes.Node(other.Id), new UpdateNodeRequest("file  ", null));
+        Assert.Equal("file  ", renamed.Name);
+
+        // One batch holding such a pair used to roll everything back with a 500; a collision inside it is that item's own answer.
+        var batch = await a.Client.PostAsync<BatchCreateNodesResponse>(Routes.MountNodesBatch(mount.Id), new BatchCreateNodesRequest(
+        [
+            new CreateNodeRequest(NodeId.New(), root, "b", NodeKind.File),
+            new CreateNodeRequest(NodeId.New(), root, "b ", NodeKind.File),
+            new CreateNodeRequest(NodeId.New(), root, "B ", NodeKind.File),
+            new CreateNodeRequest(NodeId.New(), root, "file ", NodeKind.File),
+            new CreateNodeRequest(NodeId.New(), root, "file.", NodeKind.File),
+            new CreateNodeRequest(NodeId.New(), root, "file\u00A0", NodeKind.File),
+        ]));
+        Assert.Equal([null, null, ErrorCodes.NameConflict, ErrorCodes.NameConflict, null, null], batch.Items.Select(i => i.ErrorCode));
+
+        // Declaring uploads that create files takes the same path.
+        var content = TestUser.RandomBytes(300);
+        var chunk = new ChunkRef(ContentHash.Compute(content), content.Length);
+        BatchIntentItem Create(string name) => new(UploadSessionId.New(), NodeId.New(), new NewFile(root, name), 0, chunk.Hash, content.Length, [chunk]);
+        var declared = await a.Client.PostAsync<BatchDeclareIntentsResponse>(
+            Routes.MountIntentsBatch(mount.Id), new BatchDeclareIntentsRequest([Create("c"), Create("c "), Create("file ")]));
+        Assert.Equal([null, null, ErrorCodes.NameConflict], declared.Items.Select(i => i.ErrorCode));
+        Assert.True(await Exists(a, plain));
+    }
 }

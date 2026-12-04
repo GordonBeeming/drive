@@ -1,4 +1,5 @@
 using Drive.Api.Data;
+using Drive.Api.Infrastructure;
 using Drive.Api.Migrator;
 using Drive.Api.Tests.Infrastructure;
 using Microsoft.Data.SqlClient;
@@ -161,24 +162,24 @@ public sealed class MigrationUpgradeTests
         var renamed = Guid.NewGuid();
         await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, renamed, "old.txt", DateTimeOffset.UtcNow.AddMinutes(-10));
         Assert.Equal(0, await MigrateVerbAsync(old.Connection));
-        Assert.Equal("old.txt", await old.Context.Nodes.Where(n => n.Id == renamed).Select(n => n.NameKey).SingleAsync());
+        Assert.Equal(NodeNames.Key("old.txt"), await old.Context.Nodes.Where(n => n.Id == renamed).Select(n => n.NameKey).SingleAsync());
 
         // The old revision renames the node and, knowing no key, leaves the old one behind. It has since stopped.
         await old.Context.Database.ExecuteSqlAsync($"UPDATE Nodes SET Name = N'New.TXT', UpdatedAt = {DateTimeOffset.UtcNow.AddMinutes(-5)} WHERE Id = {renamed}");
 
         Assert.Equal(0, await CutoverVerbAsync(old.Connection));
 
-        Assert.Equal("new.txt", await old.Context.Nodes.Where(n => n.Id == renamed).Select(n => n.NameKey).SingleAsync());
+        Assert.Equal(NodeNames.Key("new.txt"), await old.Context.Nodes.Where(n => n.Id == renamed).Select(n => n.NameKey).SingleAsync());
         var now = DateTimeOffset.UtcNow;
 
         // The old name is free again, and the current one is held.
         await old.Context.Database.ExecuteSqlAsync($"""
             INSERT INTO Nodes (Id, MountId, ParentId, Name, NameKey, Kind, CurrentVersionNumber, CreatedAt, UpdatedAt)
-            VALUES ({Guid.NewGuid()}, {old.MountId}, {old.RootId}, N'old.txt', N'old.txt', 0, 0, {now}, {now})
+            VALUES ({Guid.NewGuid()}, {old.MountId}, {old.RootId}, N'old.txt', {NodeNames.Key("old.txt")}, 0, 0, {now}, {now})
             """);
         await Assert.ThrowsAsync<SqlException>(() => old.Context.Database.ExecuteSqlAsync($"""
             INSERT INTO Nodes (Id, MountId, ParentId, Name, NameKey, Kind, CurrentVersionNumber, CreatedAt, UpdatedAt)
-            VALUES ({Guid.NewGuid()}, {old.MountId}, {old.RootId}, N'NEW.txt', N'new.txt', 0, 0, {now}, {now})
+            VALUES ({Guid.NewGuid()}, {old.MountId}, {old.RootId}, N'NEW.txt', {NodeNames.Key("new.txt")}, 0, 0, {now}, {now})
             """));
     }
 
@@ -194,7 +195,7 @@ public sealed class MigrationUpgradeTests
         Assert.Equal(1, await CutoverVerbAsync(old.Connection));
 
         Assert.True(CutoverPending(old.Context));
-        Assert.Equal("after.txt", await old.Context.Nodes.Where(n => n.Id == renamed).Select(n => n.NameKey).SingleAsync());
+        Assert.Equal(NodeNames.Key("after.txt"), await old.Context.Nodes.Where(n => n.Id == renamed).Select(n => n.NameKey).SingleAsync());
     }
 
     [Fact]
@@ -238,12 +239,15 @@ public sealed class MigrationUpgradeTests
         await old.Context.Database.ExecuteSqlRawAsync(
             "INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion]) VALUES (N'20261201183011_NodeNameKeys', N'11.0.0')");
 
+        // That version ran a while ago; nothing is touching the table now.
+        await old.Context.Database.ExecuteSqlAsync($"UPDATE Nodes SET UpdatedAt = {DateTimeOffset.UtcNow.AddMinutes(-30)}");
+
         Assert.Equal(0, await MigrateVerbAsync(old.Connection));
         Assert.Equal(0, await CutoverVerbAsync(old.Connection));
 
         Assert.Empty(await old.Context.Database.GetPendingMigrationsAsync());
         var keys = await old.Context.Nodes.Where(n => n.ParentId == old.RootId).Select(n => n.NameKey).OrderBy(k => k).ToListAsync();
-        Assert.Equal(["one.txt", "two.txt"], keys);
+        Assert.Equal([NodeNames.Key("one.txt"), NodeNames.Key("two.txt")], keys);
         var indexes = await IndexesAsync(old.Context);
         Assert.Single(indexes, i => i == "IX_Nodes_MountId_ParentId_NameKey");
         Assert.DoesNotContain("IX_Nodes_MountId_ParentId_Name", indexes);
