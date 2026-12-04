@@ -310,7 +310,11 @@ ctl "seed keepdir/late.txt 700 22" > /dev/null
 if rm "$link/keepdir/old.txt" 2>/dev/null && rmdir "$link/keepdir" 2>/dev/null; then
   # Watches for 30 s for a delete that wrongly reached the server; reaching the timeout is the pass.
   rc=0; wait_until 30 server_absent keepdir/late.txt && rc=1
-  check delete-keeps-unlisted-child "$rc" "keepdir/late.txt is still on the server 30 s after its parent folder was deleted here"
+  if [[ "$rc" == 0 ]]; then
+    check delete-keeps-unlisted-child 0 "keepdir/late.txt is still on the server 30 s after its parent folder was deleted here"
+  else
+    check delete-keeps-unlisted-child 1 "keepdir/late.txt, which the system had not been shown, was deleted from the server with its parent folder"
+  fi
 else
   echo "SKIP delete-keeps-unlisted-child: the system listed late.txt before the folder was removed, so the folder was not empty"
 fi

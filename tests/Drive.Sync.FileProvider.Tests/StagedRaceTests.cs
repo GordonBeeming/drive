@@ -133,4 +133,31 @@ public sealed class StagedRaceTests(MountFixture mount) : IClassFixture<MountFix
     {
         Assert.False(((IPlatformAdapter)mount.Adapter).ReportsAccess);
     }
+
+    [Fact]
+    public async Task Deleting_a_folder_the_engine_has_since_added_a_child_to_is_refused_and_the_child_survives()
+    {
+        await mount.SeedAsync("keepdir/old.txt", 500, 21);
+        await mount.WaitForPlaceholderAsync("keepdir/old.txt");
+        var folderId = mount.ItemId("keepdir");
+
+        // The system holds the folder as it is now (with old.txt) when the user removes old.txt and the folder; before the system
+        // sends its delete, another device adds late.txt, which the system is told of too late to have shown it.
+        var held = (await mount.Extension.StatAsync(folderId)).Item ?? throw new InvalidDataException("No folder.");
+        var anchor = await mount.Extension.AnchorAsync();
+        await mount.SeedAsync("keepdir/late.txt", 700, 22);
+        await Wait.UntilAsync(
+            async () => (await mount.Extension.ChangesAsync(anchor)).Items?.Any(i => i.Name == "late.txt") == true, "late.txt in a changes page");
+
+        var (reply, _) = await mount.Extension.SendAsync(new WireRequest
+        {
+            Op = WireOps.Delete, Item = folderId, Recursive = true, BaseContentVersion = held.ContentVersion, BaseMetaVersion = held.MetaVersion,
+        });
+
+        Assert.False(reply.Ok);
+        Assert.Equal(WireErrorCodes.VersionConflict, reply.Error?.Code);
+        Assert.Contains(await mount.Extension.ListAsync(folderId), i => i.Name == "late.txt");
+        Assert.NotNull(mount.Server.Find(mount.Mount.Id, "keepdir/late.txt"));
+        Assert.NotNull(mount.Server.Find(mount.Mount.Id, "keepdir"));
+    }
 }
