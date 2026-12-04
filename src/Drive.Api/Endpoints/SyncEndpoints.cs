@@ -30,6 +30,7 @@ public static class SyncEndpoints
         MountAccess access,
         DriveDbContext db,
         ChangeSignal signal,
+        LongPollGate gate,
         TimeProvider clock,
         IOptions<DriveOptions> options,
         CancellationToken ct)
@@ -55,58 +56,70 @@ public static class SyncEndpoints
         var recheck = TimeSpan.FromMilliseconds(Math.Max(50, settings.LongPollRecheckMilliseconds));
         var deadline = Environment.TickCount64 + (long)hold.TotalMilliseconds;
 
-        while (true)
+        // A place is taken only when this request is about to wait, so a request that is answered at once never counts.
+        IDisposable? place = null;
+        try
         {
-            // Subscribed before the query, so a change that commits in between still wakes the wait.
-            var woken = signal.Subscribe(mountId.Value);
-
-            var mount = await db.Mounts
-                .Where(m => m.Id == mountId.Value)
-                .Select(m => new { m.HeadSeq, m.PrunedThroughSeq })
-                .SingleOrDefaultAsync(ct)
-                .ConfigureAwait(false)
-                ?? throw ApiException.NotFound();
-
-            if (since < mount.PrunedThroughSeq || since > mount.HeadSeq)
+            while (true)
             {
-                throw new ApiException(ErrorCodes.CursorTooOld, "The cursor is outside the range the server still holds. List the tree again.");
-            }
+                // Subscribed before the query, so a change that commits in between still wakes the wait.
+                var woken = signal.Subscribe(mountId.Value);
 
-            if (mount.HeadSeq > since)
-            {
-                var rows = await db.Changes
-                    .Where(c => c.MountId == mountId.Value && c.Seq > since)
-                    .OrderBy(c => c.Seq)
-                    .Take(take)
-                    .ToListAsync(ct)
-                    .ConfigureAwait(false);
+                var mount = await db.Mounts
+                    .Where(m => m.Id == mountId.Value)
+                    .Select(m => new { m.HeadSeq, m.PrunedThroughSeq })
+                    .SingleOrDefaultAsync(ct)
+                    .ConfigureAwait(false)
+                    ?? throw ApiException.NotFound();
 
-                // The rows were read after the watermark, so a prune that committed in between is not yet in what
-                // was checked above. Asking again now, after the rows, closes that window: a prune that removed
-                // part of this page has by then moved the watermark past the cursor. The page must also begin at the
-                // next number, which is the same check made on the data itself.
-                var prunedNow = await db.Mounts.Where(m => m.Id == mountId.Value).Select(m => m.PrunedThroughSeq).SingleAsync(ct).ConfigureAwait(false);
-                if (since < prunedNow || (rows.Count > 0 && rows[0].Seq != since + 1))
+                if (since < mount.PrunedThroughSeq || since > mount.HeadSeq)
                 {
                     throw new ApiException(ErrorCodes.CursorTooOld, "The cursor is outside the range the server still holds. List the tree again.");
                 }
 
-                var next = rows.Count > 0 ? rows[^1].Seq : since;
-                return TypedResults.Ok(new ChangePage(rows.Select(r => r.ToChange()).ToList(), next, mount.HeadSeq, next < mount.HeadSeq));
-            }
+                if (mount.HeadSeq > since)
+                {
+                    var rows = await db.Changes
+                        .Where(c => c.MountId == mountId.Value && c.Seq > since)
+                        .OrderBy(c => c.Seq)
+                        .Take(take)
+                        .ToListAsync(ct)
+                        .ConfigureAwait(false);
 
-            var remaining = deadline - Environment.TickCount64;
-            if (remaining <= 0)
-            {
-                return TypedResults.Ok(new ChangePage([], since, mount.HeadSeq, false));
-            }
+                    // The rows were read after the watermark, so a prune that committed in between is not yet in what
+                    // was checked above. Asking again now, after the rows, closes that window: a prune that removed
+                    // part of this page has by then moved the watermark past the cursor. The page must also begin at the
+                    // next number, which is the same check made on the data itself.
+                    var prunedNow = await db.Mounts.Where(m => m.Id == mountId.Value).Select(m => m.PrunedThroughSeq).SingleAsync(ct).ConfigureAwait(false);
+                    if (since < prunedNow || (rows.Count > 0 && rows[0].Seq != since + 1))
+                    {
+                        throw new ApiException(ErrorCodes.CursorTooOld, "The cursor is outside the range the server still holds. List the tree again.");
+                    }
 
-            // No connection is held while waiting: each pass above is a short query on its own.
-            using var delay = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            await Task.WhenAny(woken, Task.Delay(TimeSpan.FromMilliseconds(Math.Min(remaining, recheck.TotalMilliseconds)), delay.Token))
-                .ConfigureAwait(false);
-            await delay.CancelAsync().ConfigureAwait(false);
-            ct.ThrowIfCancellationRequested();
+                    var next = rows.Count > 0 ? rows[^1].Seq : since;
+                    return TypedResults.Ok(new ChangePage(rows.Select(r => r.ToChange()).ToList(), next, mount.HeadSeq, next < mount.HeadSeq));
+                }
+
+                var remaining = deadline - Environment.TickCount64;
+                if (remaining <= 0)
+                {
+                    return TypedResults.Ok(new ChangePage([], since, mount.HeadSeq, false));
+                }
+
+                place ??= gate.TryEnter(caller.Device, mountId.Value)
+                    ?? throw new ApiException(ErrorCodes.RateLimited, "Too many change feed requests are already waiting. Keep one per mount.") { RetryAfterSeconds = 5 };
+
+                // No connection is held while waiting: each pass above is a short query on its own.
+                using var delay = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                await Task.WhenAny(woken, Task.Delay(TimeSpan.FromMilliseconds(Math.Min(remaining, recheck.TotalMilliseconds)), delay.Token))
+                    .ConfigureAwait(false);
+                await delay.CancelAsync().ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+            }
+        }
+        finally
+        {
+            place?.Dispose();
         }
     }
 

@@ -35,6 +35,7 @@ builder.Services.AddScoped<MountAccess>();
 builder.Services.AddScoped<MountWork>();
 builder.Services.AddScoped<LeaseService>();
 builder.Services.AddSingleton<ChangeSignal>();
+builder.Services.AddSingleton<LongPollGate>();
 
 builder.Services.AddBlobChunkStore();
 
