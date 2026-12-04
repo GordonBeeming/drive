@@ -294,6 +294,9 @@ public sealed class CrossProcessRefreshTests
         await refreshing;
 
         Assert.Equal("device-access", new FileTokenStore(path).Load()?.AccessToken);
+
+        // The tokens say which deployment issued them, so they cannot be paired with another address by a later config change.
+        Assert.Equal("http://localhost:5000", new FileTokenStore(path).Load()?.ApiUrl);
     }
 
     [Fact]

@@ -592,6 +592,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
     private async Task<string> GetAccessTokenAsync(CancellationToken cancellationToken)
     {
         var tokens = _tokens.Load() ?? throw NotSignedIn();
+        RequireBoundHere(tokens);
 
         if (tokens.AccessTokenExpiresAt - _time.GetUtcNow() > _options.RefreshSkew)
         {
@@ -663,6 +664,8 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
             return false;
         }
 
+        RequireBoundHere(current);
+
         if (!string.Equals(current.AccessToken, staleAccessToken, StringComparison.Ordinal))
         {
             return true;
@@ -693,7 +696,7 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
                 return true;
             }
 
-            _tokens.Save(new StoredTokens(fresh.AccessToken, fresh.RefreshToken, fresh.AccessTokenExpiresAt));
+            _tokens.Save(new StoredTokens(fresh.AccessToken, fresh.RefreshToken, fresh.AccessTokenExpiresAt, current.ApiUrl));
             return true;
         }
         catch (DriveApiException ex) when (ex.Code == ErrorCodes.Unauthorized)
@@ -814,6 +817,27 @@ public sealed class DriveApiClient : IDriveApi, IDisposable
 
         ErrorCatalog.TryGet(code, out _, out var title);
         return new ApiProblem(ErrorCatalog.TypeUri(code), title, (int)status, detail, path, code);
+    }
+
+    /// <summary>
+    /// Stored tokens that were issued by another deployment are never sent here. This is what keeps a sign-in that stored the
+    /// new tokens but failed to store the new address from sending them to the old one.
+    /// </summary>
+    private void RequireBoundHere(StoredTokens tokens)
+    {
+        if (tokens.ApiUrl is null)
+        {
+            return;
+        }
+
+        var here = _http.BaseAddress!.GetLeftPart(UriPartial.Authority);
+        if (!string.Equals(tokens.ApiUrl, here, StringComparison.OrdinalIgnoreCase))
+        {
+            ReportSession(SessionState.SignedOut, null);
+            throw new DriveApiException(ApiProblem.For(
+                ErrorCodes.Unauthorized,
+                $"The stored session belongs to {tokens.ApiUrl}, not {here}. Run 'drive login --api {here}'."));
+        }
     }
 
     private DriveApiException NotSignedIn()

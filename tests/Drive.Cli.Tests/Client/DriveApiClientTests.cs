@@ -53,6 +53,33 @@ public sealed class DriveApiClientTests
     }
 
     [Fact]
+    public async Task Tokens_issued_by_another_deployment_are_never_sent_here()
+    {
+        var handler = new StubHttpHandler((_, _, _) => MountList());
+        var (client, _) = Create(handler, new StoredTokens("access-1", "refresh-1", Samples.Now.AddMinutes(10), "https://old.example"));
+
+        var refused = await Assert.ThrowsAsync<DriveApiException>(() => client.ListMountsAsync(CancellationToken.None));
+
+        Assert.Equal(ErrorCodes.Unauthorized, refused.Problem.Code);
+        Assert.Contains("https://old.example", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Tokens_bound_to_this_deployment_are_sent_and_the_binding_survives_a_refresh()
+    {
+        var handler = new StubHttpHandler((request, _, _) => request.PathAndQuery == "/v1/auth/refresh"
+            ? StubHttpHandler.Json(HttpStatusCode.OK, Samples.Tokens("access-2", "refresh-2"), DriveJsonContext.Default.TokenResponse)
+            : MountList());
+        var (client, tokens) = Create(handler, new StoredTokens("access-1", "refresh-1", Samples.Now.AddSeconds(5), "HTTP://LOCALHOST:5000"));
+
+        await client.ListMountsAsync(CancellationToken.None);
+
+        Assert.Equal("access-2", tokens.Load()?.AccessToken);
+        Assert.Equal("HTTP://LOCALHOST:5000", tokens.Load()?.ApiUrl);
+    }
+
+    [Fact]
     public async Task Login_is_anonymous_but_still_sends_the_version()
     {
         var handler = new StubHttpHandler((_, _, _) =>

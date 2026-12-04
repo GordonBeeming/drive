@@ -44,7 +44,7 @@ internal static class LoginFlow
         var deviceId = tokens.DeviceId;
         if (deviceId is null)
         {
-            scratch.Save(ToStored(tokens));
+            scratch.Save(ToStored(tokens, apiUrl));
             var registered = await session.Api.RegisterDeviceAsync(
                 new RegisterDeviceRequest(DeviceId.New(), deviceName, context.PlatformName),
                 cancellationToken).ConfigureAwait(false);
@@ -55,15 +55,16 @@ internal static class LoginFlow
         // Wait out any refresh of the previous session that is still in flight, then replace it.
         await using (await CredentialLock.AcquireAsync(context.Tokens, cancellationToken).ConfigureAwait(false))
         {
-            context.Tokens.Save(ToStored(tokens));
+            // The tokens name the API they came from, so if the second write fails they are still never sent anywhere else.
+            context.Tokens.Save(ToStored(tokens, apiUrl));
             context.Config.Save(new DriveConfig(apiUrl.GetLeftPart(UriPartial.Authority), deviceId, deviceName));
         }
 
         return deviceId.Value;
     }
 
-    private static StoredTokens ToStored(TokenResponse tokens) =>
-        new(tokens.AccessToken, tokens.RefreshToken, tokens.AccessTokenExpiresAt);
+    private static StoredTokens ToStored(TokenResponse tokens, Uri apiUrl) =>
+        new(tokens.AccessToken, tokens.RefreshToken, tokens.AccessTokenExpiresAt, apiUrl.GetLeftPart(UriPartial.Authority));
 
     private static bool SameApi(string? stored, Uri current) =>
         stored is not null
