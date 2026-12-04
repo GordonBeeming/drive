@@ -221,25 +221,34 @@ func peRules(appsPrefix string, port string, peName string) array => [
   }
 ]
 
+// Subnets look their group up by these names, not by position in nsgs, so reordering the list below can
+// not attach one subnet's rules to another.
+var nsgNames = {
+  apps: 'nsg-drive-apps-${environmentName}'
+  peSql: 'nsg-drive-pe-sql-${environmentName}'
+  peBlob: 'nsg-drive-pe-blob-${environmentName}'
+  peKv: 'nsg-drive-pe-kv-${environmentName}'
+}
+
 var nsgs = [
   {
     key: 'apps'
-    name: 'nsg-drive-apps-${environmentName}'
+    name: nsgNames.apps
     rules: concat(appsInboundRules, appsOutboundRules)
   }
   {
     key: 'pe-sql'
-    name: 'nsg-drive-pe-sql-${environmentName}'
+    name: nsgNames.peSql
     rules: peRules(appsPrefix, '1433', 'sql')
   }
   {
     key: 'pe-blob'
-    name: 'nsg-drive-pe-blob-${environmentName}'
+    name: nsgNames.peBlob
     rules: peRules(appsPrefix, '443', 'blob')
   }
   {
     key: 'pe-kv'
-    name: 'nsg-drive-pe-kv-${environmentName}'
+    name: nsgNames.peKv
     rules: peRules(appsPrefix, '443', 'kv')
   }
 ]
@@ -267,6 +276,8 @@ resource nsgResources 'Microsoft.Network/networkSecurityGroups@2024-05-01' = [fo
 
 resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   name: 'vnet-drive-${environmentName}'
+  // resourceId() below names the groups without referencing them, so the dependency is stated.
+  dependsOn: [nsgResources]
   location: location
   tags: tags
   properties: {
@@ -278,7 +289,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
         name: 'snet-apps'
         properties: {
           addressPrefix: appsPrefix
-          networkSecurityGroup: { id: nsgResources[0].id }
+          networkSecurityGroup: { id: resourceId('Microsoft.Network/networkSecurityGroups', nsgNames.apps) }
           delegations: [
             {
               name: 'Microsoft.App.environments'
@@ -291,7 +302,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
         name: 'snet-pe-sql'
         properties: {
           addressPrefix: peSqlPrefix
-          networkSecurityGroup: { id: nsgResources[1].id }
+          networkSecurityGroup: { id: resourceId('Microsoft.Network/networkSecurityGroups', nsgNames.peSql) }
           // Enabled so the NSG applies to private endpoint traffic.
           privateEndpointNetworkPolicies: 'Enabled'
         }
@@ -300,7 +311,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
         name: 'snet-pe-blob'
         properties: {
           addressPrefix: peBlobPrefix
-          networkSecurityGroup: { id: nsgResources[2].id }
+          networkSecurityGroup: { id: resourceId('Microsoft.Network/networkSecurityGroups', nsgNames.peBlob) }
           privateEndpointNetworkPolicies: 'Enabled'
         }
       }
@@ -308,7 +319,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
         name: 'snet-pe-kv'
         properties: {
           addressPrefix: peKvPrefix
-          networkSecurityGroup: { id: nsgResources[3].id }
+          networkSecurityGroup: { id: resourceId('Microsoft.Network/networkSecurityGroups', nsgNames.peKv) }
           privateEndpointNetworkPolicies: 'Enabled'
         }
       }
