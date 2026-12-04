@@ -198,6 +198,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
         {
             Store.BackfillNameKeys(MountId);
             Store.RecoverAfterRestart(MountId);
+            BackfillUnshown();
 
             // Nothing is read from the local tree until the adapter vouches for it: a missing or replaced root would
             // otherwise look like the user deleting everything.
@@ -207,6 +208,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             await RetryForeverAsync("resume conflicts", ResumeConflictsAsync, ct).ConfigureAwait(false);
             await RetryForeverAsync("catch up", EnsureBootstrappedAsync, ct).ConfigureAwait(false);
             await _adapter.StartAsync(this, ct).ConfigureAwait(false);
+            await RetryForeverAsync("show files no longer ignored", ShowUnshownAsync, ct).ConfigureAwait(false);
             await RetryForeverAsync("scan local tree", token => ReconcileTreeAsync(confirmed: null, token), ct).ConfigureAwait(false);
             if (_viewReset)
             {
@@ -371,6 +373,11 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
         Store.SetRules(MountId, merged);
         _ruleSet = merged;
         _rules = new RuleMatcher(merged);
+
+        // Server nodes the old rules ignored were recorded but never put on disk; those the new rules let through are
+        // shown now, not left to read as deleted.
+        Interlocked.Exchange(ref _showWanted, 1);
+        _eventSignal.Set();
         return merged;
     }
 

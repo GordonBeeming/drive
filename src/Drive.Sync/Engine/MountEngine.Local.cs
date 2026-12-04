@@ -13,6 +13,9 @@ internal sealed partial class MountEngine
     private const int MaxDeviceLabel = 64;
 
     private readonly object _eventLock = new();
+
+    // Set when the rules change: nodes they no longer ignore are shown by the event loop.
+    private int _showWanted;
     private readonly Dictionary<string, long> _pendingPaths = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _eventRetries = new(StringComparer.Ordinal);
     private readonly Queue<(string Old, string New)> _pendingRenames = new();
@@ -39,6 +42,21 @@ internal sealed partial class MountEngine
         while (!ct.IsCancellationRequested)
         {
             var now = _ctx.NowMs;
+            if (Interlocked.Exchange(ref _showWanted, 0) == 1)
+            {
+                try
+                {
+                    await ShowUnshownAsync(ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _log.LogWarning(ex, "Could not show the files the rules no longer ignore; trying again.");
+                    Interlocked.Exchange(ref _showWanted, 1);
+                }
+
+                continue;
+            }
+
             if (TakeScanRequest(now) is { } scan)
             {
                 try
@@ -376,6 +394,13 @@ internal sealed partial class MountEngine
 
     private async Task HandleLocalMissingAsync(NodeRow node, string path, CancellationToken ct)
     {
+        if (!Store.IsShown(MountId, node.NodeId))
+        {
+            // Never put on disk here: its empty path is not the user deleting it. It is shown instead.
+            await ShowNodesAsync([node], ct).ConfigureAwait(false);
+            return;
+        }
+
         switch (node.State)
         {
             case NodeState.Conflict:

@@ -108,5 +108,11 @@ internal static class Schema
         """
         ALTER TABLE transfers ADD COLUMN evidence TEXT NULL;
         """,
+
+        // 7: whether a node was ever shown locally. One the engine never put on disk (it was ignored, or arrived inside
+        // an ignored folder) is not missing when its path is empty, and is shown once it is no longer ignored.
+        """
+        ALTER TABLE nodes ADD COLUMN shown INTEGER NOT NULL DEFAULT 1;
+        """,
     ];
 }

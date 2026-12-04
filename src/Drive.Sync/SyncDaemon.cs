@@ -31,6 +31,13 @@ public sealed class SyncDaemon : IAsyncDisposable
     private readonly Dictionary<MountId, MountEngine> _engines = [];
     private readonly SemaphoreSlim _mountsGate = new(1, 1);
 
+    // Mounts whose detach is still tearing down. They are reserved until it finishes: an attach of the same mount in the
+    // meantime would have its attachment, rows and adapter state removed by that teardown.
+    private readonly HashSet<MountId> _detaching = [];
+
+    /// <summary>Called with a step name between the steps of a detach; tests run a competing call from it.</summary>
+    internal Func<string, Task>? Steps { get; set; }
+
     private FileStream? _lockFile;
     private StateStore? _store;
     private SyncContext? _ctx;
@@ -304,6 +311,15 @@ public sealed class SyncDaemon : IAsyncDisposable
                 throw new SyncRequestException(ControlErrors.BadRequest, $"Mount '{info.Name}' is already attached.");
             }
 
+            lock (_engines)
+            {
+                if (_detaching.Contains(info.Id))
+                {
+                    throw new SyncRequestException(
+                        ControlErrors.BadRequest, $"Mount '{info.Name}' is still being detached here; attach it again once that has finished.");
+                }
+            }
+
             if (current.Any(e => string.Equals(e.LocalPath, fullPath, StringComparison.Ordinal)))
             {
                 throw new SyncRequestException(ControlErrors.BadRequest, $"'{fullPath}' already holds another mount.");
@@ -400,6 +416,7 @@ public sealed class SyncDaemon : IAsyncDisposable
             lock (_engines)
             {
                 _engines.Remove(engine.MountId);
+                _detaching.Add(engine.MountId);
             }
         }
         finally
@@ -407,19 +424,34 @@ public sealed class SyncDaemon : IAsyncDisposable
             _mountsGate.Release();
         }
 
-        await engine.StopAsync().ConfigureAwait(false);
-        var result = DetachResult.None;
-        if (engine.Adapter is IDetachableAdapter detachable)
+        try
         {
-            result = await detachable.DetachAsync(cancellationToken).ConfigureAwait(false);
-        }
+            if (Steps is { } steps)
+            {
+                await steps("detach:released").ConfigureAwait(false);
+            }
 
-        // The attachment goes before the adapter's own state does. A kill in between leaves state nobody owns, which the
-        // next start removes; the other order would leave an attachment whose local side is empty, which reads as "the
-        // user deleted everything".
-        Context.Store.DeleteAttachment(engine.MountId);
-        await engine.DisposeAsync().ConfigureAwait(false);
-        return result;
+            await engine.StopAsync().ConfigureAwait(false);
+            var result = DetachResult.None;
+            if (engine.Adapter is IDetachableAdapter detachable)
+            {
+                result = await detachable.DetachAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            // The attachment goes before the adapter's own state does. A kill in between leaves state nobody owns, which
+            // the next start removes; the other order would leave an attachment whose local side is empty, which reads as
+            // "the user deleted everything".
+            Context.Store.DeleteAttachment(engine.MountId);
+            await engine.DisposeAsync().ConfigureAwait(false);
+            return result;
+        }
+        finally
+        {
+            lock (_engines)
+            {
+                _detaching.Remove(engine.MountId);
+            }
+        }
     }
 
     /// <summary>Drops a mount's local state and rebuilds it from the server, adopting files that already match.</summary>

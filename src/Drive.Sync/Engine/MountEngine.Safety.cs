@@ -191,7 +191,7 @@ internal sealed partial class MountEngine
         var missing = new List<(NodeRow Row, string Path)>();
         foreach (var nodeId in pass.Missing.Keys)
         {
-            if (Store.GetNode(MountId, nodeId) is not { } row
+            if (Store.GetNode(MountId, nodeId) is not { } row || !Store.IsShown(MountId, nodeId)
                 || row.State is NodeState.Conflict or NodeState.Hydrating or NodeState.Collided
                 || Store.GetPath(MountId, nodeId) is not { } path)
             {
@@ -562,6 +562,76 @@ internal sealed partial class MountEngine
                 QueuePath(path);
             }
         }
+    }
+
+    /// <summary>
+    /// Puts on disk the nodes that were recorded but never shown here (they were ignored, or arrived inside an ignored
+    /// folder) and are no longer ignored. Runs at start, after the rules change, and when the feed moves a folder out of an
+    /// ignored path. Never reads their empty paths as deletions.
+    /// </summary>
+    private async Task ShowUnshownAsync(CancellationToken ct) =>
+        await WithTreeLockAsync(
+            () => ShowNodesAsync(
+                Store.ListUnshown(MountId)
+                    .Select(r => (Row: r, Depth: Store.GetPath(MountId, r.NodeId)?.Count(c => c == '/') ?? 0))
+                    .OrderBy(x => x.Depth)
+                    .Select(x => x.Row)
+                    .ToList(),
+                ct),
+            ct).ConfigureAwait(false);
+
+    /// <summary>Shows the given nodes, parents first, as the feed would have when they arrived. The caller holds the tree lock.</summary>
+    private async Task ShowNodesAsync(IReadOnlyList<NodeRow> rows, CancellationToken ct)
+    {
+        foreach (var listed in rows)
+        {
+            if (Store.GetNode(MountId, listed.NodeId) is not { } row || Store.IsShown(MountId, row.NodeId)
+                || row.State == NodeState.Collided || Store.GetPath(MountId, row.NodeId) is not { } path || _rules.IsIgnored(path))
+            {
+                continue;
+            }
+
+            if (row.Kind == NodeKind.Folder)
+            {
+                await MaterializeServerFolderAsync(path, row.NodeId, ct).ConfigureAwait(false);
+            }
+            else if (await MaterializeServerFileAsync(path, row, ct).ConfigureAwait(false) is { } adopted)
+            {
+                Store.InTransaction(() =>
+                {
+                    Store.SetState(MountId, row.NodeId, NodeState.Hot);
+                    Store.ReplaceChunks(MountId, row.NodeId, ToRefs(adopted));
+                });
+                AskForAdoptedLease(row.NodeId);
+            }
+
+            Store.SetShown(MountId, row.NodeId, true);
+        }
+    }
+
+    /// <summary>
+    /// Marks, once per mount, the nodes the rules ignore as never shown: rows written before that was recorded were
+    /// stored for ignored server nodes as if they were on disk.
+    /// </summary>
+    private void BackfillUnshown()
+    {
+        var key = "shown-backfilled:" + MountId;
+        if (Store.GetMeta(key) is not null)
+        {
+            return;
+        }
+
+        Store.InTransaction(() =>
+        {
+            foreach (var row in Store.ListAll(MountId))
+            {
+                if (row.ParentId is not null && Store.GetPath(MountId, row.NodeId) is { } path && _rules.IsIgnored(path))
+                {
+                    Store.SetShown(MountId, row.NodeId, false);
+                }
+            }
+        });
+        Store.SetMeta(key, "1");
     }
 
     /// <summary>Shows the collided children of a folder whose names no longer clash with anything here.</summary>

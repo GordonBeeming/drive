@@ -318,7 +318,12 @@ internal sealed partial class MountEngine
 
         var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
         var after = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
-        if (after.ModifiedAt != before.ModifiedAt || after.Size != before.Size)
+
+        // The hash is of the content the adapter named before and after it was read only if the names agree: a save that
+        // keeps the length and time (an atomic replace, a time put back) changes only the generation, and the hash of the
+        // old bytes must never be recorded as the new ones' (which would mark them clean, or commit them as uploaded).
+        if (after.ModifiedAt != before.ModifiedAt || after.Size != before.Size
+            || !string.Equals(after.Generation, before.Generation, StringComparison.Ordinal))
         {
             throw new RescheduleException(_ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
         }

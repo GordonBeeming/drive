@@ -81,7 +81,68 @@ public sealed class ScriptedAdapter(IPlatformAdapter inner) : IPlatformAdapter
         await inner.MoveAsync(fromPath, toPath, cancellationToken);
     }
 
-    public Task<Stream> OpenReadAsync(string path, CancellationToken cancellationToken) => inner.OpenReadAsync(path, cancellationToken);
+    /// <summary>Called with the path when a stream the engine opened for reading is closed: the moment it has read the file.</summary>
+    public Action<string>? AfterRead { get; set; }
+
+    public async Task<Stream> OpenReadAsync(string path, CancellationToken cancellationToken)
+    {
+        var stream = await inner.OpenReadAsync(path, cancellationToken);
+        return AfterRead is { } after ? new NotifyingStream(stream, () => after(path)) : stream;
+    }
+
+    /// <summary>A read-only pass-through that reports when it is closed.</summary>
+    private sealed class NotifyingStream(Stream inner, Action closed) : Stream
+    {
+        private int _done;
+
+        public override bool CanRead => inner.CanRead;
+
+        public override bool CanSeek => inner.CanSeek;
+
+        public override bool CanWrite => false;
+
+        public override long Length => inner.Length;
+
+        public override long Position { get => inner.Position; set => inner.Position = value; }
+
+        public override void Flush() => inner.Flush();
+
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            inner.ReadAsync(buffer, cancellationToken);
+
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                inner.Dispose();
+                if (Interlocked.Exchange(ref _done, 1) == 0)
+                {
+                    closed();
+                }
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            await inner.DisposeAsync();
+            if (Interlocked.Exchange(ref _done, 1) == 0)
+            {
+                closed();
+            }
+
+            await base.DisposeAsync();
+        }
+    }
 
     public async Task<LocalState> GetStateAsync(string path, CancellationToken cancellationToken)
     {
