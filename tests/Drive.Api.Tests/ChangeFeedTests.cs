@@ -196,7 +196,15 @@ public sealed class ChangeFeedTests(ApiFactory factory) : IClassFixture<ApiFacto
     [Fact]
     public async Task A_waiting_request_does_not_hold_a_database_connection()
     {
-        var (user, mount) = await StartAsync();
+        // The hold caps are lifted for this test, which is about connections, not about how many requests one device may park.
+        await using var wide = new ApiFactory(new Dictionary<string, string?>
+        {
+            ["Drive:RateLimit:LongPollsPerDeviceAndMount"] = "1000",
+            ["Drive:RateLimit:LongPollsInFlight"] = "1000",
+        });
+        await ((IAsyncLifetime)wide).InitializeAsync();
+        var user = await TestUser.CreateAsync(wide);
+        var mount = await user.CreateMountAsync();
         var head = (await user.Client.GetAsync<MountInfo>(Routes.Mount(mount.Id))).HeadSeq;
 
         // More waiting requests than the pool has connections (100 by default): if each held one while
