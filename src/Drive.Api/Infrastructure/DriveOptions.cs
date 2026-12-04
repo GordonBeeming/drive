@@ -108,6 +108,19 @@ public sealed class RateLimitOptions
     /// header cannot be used to dodge the limits.
     /// </summary>
     public List<string> TrustedProxies { get; set; } = [];
+
+    /// <summary>
+    /// Change-feed requests one device may hold open on one mount at once. A device needs one; the second covers the
+    /// moment its old connection is still being torn down when it reconnects. More are refused with 429 and a retry hint.
+    /// </summary>
+    public int LongPollsPerDeviceAndMount { get; set; } = 2;
+
+    /// <summary>
+    /// Change-feed requests held open at once in this process, whoever holds them. Each held request asks the database
+    /// about its mount every <c>LongPollRecheckMilliseconds</c>, so this bounds that background load. It is per replica:
+    /// the API keeps no shared state, so with three replicas the whole deployment holds up to three times this many.
+    /// </summary>
+    public int LongPollsInFlight { get; set; } = 200;
 }
 
 public sealed class StorageOptions

@@ -4,6 +4,7 @@ using Drive.Api.Migrator;
 using Drive.Api.Tests.Infrastructure;
 using Drive.Contracts;
 using Drive.Contracts.Errors;
+using Drive.Contracts.Mounts;
 using Microsoft.Data.SqlClient;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
@@ -387,5 +388,89 @@ public sealed class ReviewFiveTests
         var again = await new ApiClient(newDerivation.CreateClient()).PostAsync<Drive.Contracts.Auth.TokenResponse>(Routes.Refresh, new Drive.Contracts.Auth.RefreshRequest(first));
         Assert.Equal(second.RefreshToken, again.RefreshToken);
         Assert.Equal(1, f.WithDb(db => db.RefreshTokens.Count(t => t.UserId == user.UserId.Value && t.DeviceId == user.DeviceId.Value && t.UsedAt == null && t.RevokedAt == null)));
+    }
+
+    // ---- held change-feed requests are capped ----
+
+    private static async Task<HttpResponseMessage> PollAsync(TestUser who, MountInfo mount, long since) =>
+        await who.Client.SendAsync(HttpMethod.Get, Routes.MountChanges(mount.Id, since));
+
+    [Fact]
+    public async Task A_device_may_hold_only_so_many_feed_requests_per_mount_and_a_refused_one_says_when_to_come_back()
+    {
+        await using var f = await StartAsync(new() { ["Drive:RateLimit:LongPollsPerDeviceAndMount"] = "1" });
+        var user = await TestUser.CreateAsync(f);
+        var mount = await user.CreateMountAsync();
+        var second = await user.CreateMountAsync("second");
+        var head = (await user.ChangesAsync(mount.Id, 0)).HeadSeq;
+
+        var held = PollAsync(user, mount, head);
+        await Task.Delay(500);
+        Assert.False(held.IsCompleted, "the first poll should be waiting for a change");
+
+        using var refused = await PollAsync(user, mount, head);
+        Assert.Equal((HttpStatusCode)429, refused.StatusCode);
+        var problem = await ApiClient.ReadAsync<ApiProblem>(refused);
+        Assert.Equal(ErrorCodes.RateLimited, problem.Code);
+        Assert.Equal(5, problem.RetryAfterSeconds);
+
+        // The same device on another mount is its own count.
+        var secondHead = (await user.ChangesAsync(second.Id, 0)).HeadSeq;
+        var other = PollAsync(user, second, secondHead);
+        await Task.Delay(300);
+        Assert.False(other.IsCompleted);
+
+        // A change ends the held request, which gives its place back.
+        await user.CreateNodeAsync(mount, mount.RootNodeId, "wake");
+        using var woken = await held;
+        Assert.Equal(HttpStatusCode.OK, woken.StatusCode);
+        using var again = await PollAsync(user, mount, head + 1);
+        Assert.Equal(HttpStatusCode.OK, again.StatusCode);
+        using var endOther = await other;
+    }
+
+    [Fact]
+    public async Task The_process_holds_only_so_many_feed_requests_in_all_whoever_asks()
+    {
+        await using var f = await StartAsync(new() { ["Drive:RateLimit:LongPollsInFlight"] = "1" });
+        var one = await TestUser.CreateAsync(f);
+        var two = await one.AddDeviceAsync();
+        var mount = await one.CreateMountAsync();
+        var head = (await one.ChangesAsync(mount.Id, 0)).HeadSeq;
+
+        var held = PollAsync(one, mount, head);
+        await Task.Delay(500);
+        Assert.False(held.IsCompleted);
+
+        using var refused = await PollAsync(two, mount, head);
+        Assert.Equal((HttpStatusCode)429, refused.StatusCode);
+
+        await one.CreateNodeAsync(mount, mount.RootNodeId, "wake");
+        using var woken = await held;
+        using var admitted = await PollAsync(two, mount, head + 1);
+        Assert.Equal(HttpStatusCode.OK, admitted.StatusCode);
+    }
+
+    [Fact]
+    public void The_gate_counts_per_device_and_mount_and_in_total_and_gives_places_back_once()
+    {
+        var gate = new LongPollGate(Microsoft.Extensions.Options.Options.Create(new DriveOptions { RateLimit = { LongPollsPerDeviceAndMount = 2, LongPollsInFlight = 3 } }));
+        var device = Guid.NewGuid();
+        var mount = Guid.NewGuid();
+
+        var first = gate.TryEnter(device, mount);
+        var second = gate.TryEnter(device, mount);
+        Assert.NotNull(first);
+        Assert.NotNull(second);
+        Assert.Null(gate.TryEnter(device, mount));
+
+        var elsewhere = gate.TryEnter(device, Guid.NewGuid());
+        Assert.NotNull(elsewhere);
+        Assert.Null(gate.TryEnter(Guid.NewGuid(), Guid.NewGuid()));
+
+        first!.Dispose();
+        first.Dispose();
+        Assert.NotNull(gate.TryEnter(device, mount));
+        Assert.Null(gate.TryEnter(device, mount));
     }
 }

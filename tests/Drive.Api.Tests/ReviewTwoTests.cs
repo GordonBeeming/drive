@@ -239,7 +239,8 @@ public sealed class ReviewTwoTests(ApiFactory factory) : IClassFixture<ApiFactor
         Assert.Equal(NodeNames.Key("café"), NodeNames.Key("CAFÉ"));
         Assert.NotEqual(NodeNames.Key("a b"), NodeNames.Key("ab"));
         Assert.NotEqual(NodeNames.Key("file.txt"), NodeNames.Key("file.txt "));
-        Assert.Equal("/", NodeNames.Key("/"));
+        Assert.Equal("/" + NodeNames.KeyEnd, NodeNames.Key("/"));
+        Assert.False(NodeNames.Key("file ").EndsWith(' '), "a key that ends in a space would compare equal to the one without it in SQL");
     }
 
     // ---- L2: a race is retryable, not a version conflict ----
