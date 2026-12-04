@@ -423,6 +423,19 @@ public sealed class FakeDriveServer
         }
     }
 
+    /// <summary>Whether <paramref name="device"/> holds the file's lease with an upload declared, the state in which another device is refused.</summary>
+    public bool HasDeclaredUpload(MountId mount, string path, DeviceId device)
+    {
+        lock (_gate)
+        {
+            var info = Find(mount, path);
+            return info is not null
+                && _mounts[mount].Leases.TryGetValue(info.Id, out var lease)
+                && lease.Device == device
+                && lease.State == LeaseState.Declared;
+        }
+    }
+
     public int OpenSessions()
     {
         lock (_gate)

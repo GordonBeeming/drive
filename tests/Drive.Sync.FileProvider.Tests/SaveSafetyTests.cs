@@ -60,9 +60,8 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
         };
         try
         {
-            var declared = mount.Server.IntentsDeclared;
             await Extension.ModifyContentsAsync(item.Id, TestDevice.Random(2400, 4));
-            await Wait.UntilAsync(() => mount.Server.IntentsDeclared > declared, "the first save to start uploading");
+            await Wait.UntilAsync(() => mount.Server.HasDeclaredUpload(mount.Mount.Id, name, mount.OurDevice), "the first save to start uploading");
             var second = TestDevice.Random(2600, 5);
 
             await Extension.ModifyContentsAsync(item.Id, second);
@@ -409,10 +408,9 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
         };
         try
         {
-            var declared = mount.Server.IntentsDeclared;
             await File.WriteAllBytesAsync(mount.System.FullPath(name), TestDevice.Random(2050, 18));
             await Extension.ModifyContentsAsync(item.Id, TestDevice.Random(2050, 18), item.ContentVersion, Now());
-            await Wait.UntilAsync(() => mount.Server.IntentsDeclared > declared, "the upload to start");
+            await Wait.UntilAsync(() => mount.Server.HasDeclaredUpload(mount.Mount.Id, name, mount.OurDevice), "the upload to start");
             var newest = TestDevice.Random(2090, 19);
             await Extension.ModifyContentsAsync(item.Id, newest);
             gate.TrySetResult();
