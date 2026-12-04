@@ -5,7 +5,9 @@
     <AssemblyName>drive</AssemblyName>
     <RootNamespace>Drive.Cli</RootNamespace>
     <PublishAot>true</PublishAot>
-    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Off: file name keys fold Unicode normalisation, which invariant globalisation turns into a no-op. The binary
+         uses the system's ICU (built into macOS; libicu on Linux). -->
+    <InvariantGlobalization>false</InvariantGlobalization>
     <IsAotCompatible>true</IsAotCompatible>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>

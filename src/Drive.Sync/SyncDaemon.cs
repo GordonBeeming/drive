@@ -70,6 +70,8 @@ public sealed class SyncDaemon : IAsyncDisposable
             throw new InvalidOperationException("The daemon is already started.");
         }
 
+        UnicodeNames.RequireNormalization();
+
         var stateDirectory = Path.GetFullPath(_options.StateDirectory);
         if (OperatingSystem.IsWindows())
         {

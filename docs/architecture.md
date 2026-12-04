@@ -30,6 +30,10 @@ files upload on their own.
 | `Drive.Cli` | The `drive` binary, published with Native AOT. It is the CLI and, through `drive service run`, the daemon. |
 | `Drive.AppHost`, `Drive.ServiceDefaults` | Local orchestration with Aspire: SQL Server, Azurite, the API, the migrator and two daemons. |
 
+The `drive` binary is built with globalisation support, not invariant globalisation: file name keys fold Unicode
+normalisation the way macOS and the API do, which invariant mode silently turns off. It uses the system's ICU (part of
+macOS; the `libicu` package on Linux), and the daemon refuses to start where normalisation does not work.
+
 All sync logic lives in the .NET daemon so Windows and Linux adapters are later additions, not
 rewrites. The Swift extension only translates File Provider callbacks into requests on a Unix socket.
 

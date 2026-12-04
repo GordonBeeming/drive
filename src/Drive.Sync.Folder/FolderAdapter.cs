@@ -261,7 +261,9 @@ public sealed class FolderAdapter : IPlatformAdapter
             return (true, true);
         }
 
-        var probe = TempPrefix + "probe-" + Guid.NewGuid().ToString("N")[..8] + "aé";
+        // Both spellings are written out, not derived with Normalize: the probe must hold whatever the runtime can do.
+        var stem = TempPrefix + "probe-" + Guid.NewGuid().ToString("N")[..8] + "a";
+        var probe = stem + "\u00E9";
         try
         {
             using (_fs.CreateNew(probe))
@@ -269,7 +271,7 @@ public sealed class FolderAdapter : IPlatformAdapter
             }
 
             var foldsCase = _fs.Stat(probe.ToUpperInvariant()) is not null;
-            var foldsNormalization = _fs.Stat(probe.Normalize(NormalizationForm.FormD)) is not null;
+            var foldsNormalization = _fs.Stat(stem + "e\u0301") is not null;
             return (foldsCase, foldsNormalization);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
