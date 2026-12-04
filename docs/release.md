@@ -75,9 +75,9 @@ Deployment branches and tags for each environment (run once per environment; `re
 gh api -X PUT repos/OWNER/drive/environments/prod \
   -F 'deployment_branch_policy[protected_branches]=false' \
   -F 'deployment_branch_policy[custom_branch_policies]=true'
-gh api -X POST repos/OWNER/drive/environments/prod/deployment-branches -f name=main -f type=branch
+gh api -X POST repos/OWNER/drive/environments/prod/deployment-branch-policies -f name=main -f type=branch
 # release environment only:
-gh api -X POST repos/OWNER/drive/environments/release/deployment-branches -f name='v*' -f type=tag
+gh api -X POST repos/OWNER/drive/environments/release/deployment-branch-policies -f name='v*' -f type=tag
 ```
 
 Add required reviewers to an environment in Settings, Environments, if you want a human to approve. Approval is per job, so `release` asks once for each image, once for the macOS job and once for the cask.
