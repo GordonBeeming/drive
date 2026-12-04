@@ -11,14 +11,28 @@ var zones = {
   keyVault: 'privatelink.vaultcore.azure.net'
 }
 
-resource zoneResources 'Microsoft.Network/privateDnsZones@2020-06-01' = [for zone in items(zones): {
-  name: zone.value
+// One named resource per zone, so each output is tied to its zone by name. Looping over the object
+// would index the zones in key order (blob, keyVault, sql), not the order written above.
+resource sqlZone 'Microsoft.Network/privateDnsZones@2020-06-01' = {
+  name: zones.sql
   location: 'global'
   tags: tags
-}]
+}
 
-resource links 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2020-06-01' = [for (zone, i) in items(zones): {
-  parent: zoneResources[i]
+resource blobZone 'Microsoft.Network/privateDnsZones@2020-06-01' = {
+  name: zones.blob
+  location: 'global'
+  tags: tags
+}
+
+resource keyVaultZone 'Microsoft.Network/privateDnsZones@2020-06-01' = {
+  name: zones.keyVault
+  location: 'global'
+  tags: tags
+}
+
+resource sqlLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2020-06-01' = {
+  parent: sqlZone
   name: 'link-vnet'
   location: 'global'
   tags: tags
@@ -26,8 +40,30 @@ resource links 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2020-06-01
     registrationEnabled: false
     virtualNetwork: { id: vnetId }
   }
-}]
+}
 
-output sqlZoneId string = zoneResources[0].id
-output blobZoneId string = zoneResources[1].id
-output keyVaultZoneId string = zoneResources[2].id
+resource blobLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2020-06-01' = {
+  parent: blobZone
+  name: 'link-vnet'
+  location: 'global'
+  tags: tags
+  properties: {
+    registrationEnabled: false
+    virtualNetwork: { id: vnetId }
+  }
+}
+
+resource keyVaultLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2020-06-01' = {
+  parent: keyVaultZone
+  name: 'link-vnet'
+  location: 'global'
+  tags: tags
+  properties: {
+    registrationEnabled: false
+    virtualNetwork: { id: vnetId }
+  }
+}
+
+output sqlZoneId string = sqlZone.id
+output blobZoneId string = blobZone.id
+output keyVaultZoneId string = keyVaultZone.id
