@@ -412,6 +412,12 @@ internal sealed partial class MountEngine
         }
 
         Store.UpsertNode(row);
+        if (ignored)
+        {
+            // Recorded but never put on disk: its empty path says nothing about the user, now or once it is not ignored.
+            Store.SetShown(MountId, row.NodeId, false);
+        }
+
         if (adoptedChunks is not null)
         {
             Store.ReplaceChunks(MountId, row.NodeId, adoptedChunks);
@@ -717,13 +723,32 @@ internal sealed partial class MountEngine
             if (!oldIgnored && !newIgnored)
             {
                 await _adapter.MoveAsync(oldPath, newPath, ct).ConfigureAwait(false);
+                Store.SetParentAndName(MountId, row.NodeId, newParentId, newName);
             }
-            else if (oldIgnored && !newIgnored)
+            else if (!oldIgnored)
             {
-                await _adapter.MaterializePlaceholderAsync(SpecFor(newPath, row), ct).ConfigureAwait(false);
-            }
+                // Into an ignored path: what is on disk goes with its node, so the old name is not left holding files that
+                // would read as new ones there.
+                try
+                {
+                    await _adapter.MoveAsync(oldPath, newPath, ct).ConfigureAwait(false);
+                }
+                catch (IOException ex)
+                {
+                    _log.LogWarning(ex, "Could not move {Path} into the ignored {NewPath}; leaving it where it is.", oldPath, newPath);
+                }
 
-            Store.SetParentAndName(MountId, row.NodeId, newParentId, newName);
+                Store.SetParentAndName(MountId, row.NodeId, newParentId, newName);
+            }
+            else
+            {
+                Store.SetParentAndName(MountId, row.NodeId, newParentId, newName);
+                if (!newIgnored)
+                {
+                    // Out of an ignored path: the node and everything under it were never put on disk; they are now.
+                    await ShowNodesAsync(Store.GetSubtree(MountId, row.NodeId).Reverse().ToList(), ct).ConfigureAwait(false);
+                }
+            }
         }
 
         if (oldParentId is { } previous)

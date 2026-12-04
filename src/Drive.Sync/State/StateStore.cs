@@ -517,6 +517,44 @@ internal sealed class StateStore : IDisposable
         }
     }
 
+    /// <summary>Records whether the node has ever been put on disk here (or found there).</summary>
+    public void SetShown(MountId mountId, NodeId nodeId, bool shown)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE nodes SET shown = @s WHERE mount_id = @m AND node_id = @n", ("s", shown ? 1L : 0L), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    public bool IsShown(MountId mountId, NodeId nodeId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT shown FROM nodes WHERE mount_id = @m AND node_id = @n", ("m", mountId), ("n", nodeId));
+            return cmd.ExecuteScalar() is not long shown || shown != 0;
+        }
+    }
+
+    /// <summary>Nodes never put on disk here.</summary>
+    public IReadOnlyList<NodeRow> ListUnshown(MountId mountId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command($"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND shown = 0", ("m", mountId));
+            return ReadNodes(cmd);
+        }
+    }
+
+    /// <summary>Every node of the mount, for one-off passes over the whole tree.</summary>
+    public IReadOnlyList<NodeRow> ListAll(MountId mountId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command($"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m", ("m", mountId));
+            return ReadNodes(cmd);
+        }
+    }
+
     /// <summary>Records that the feed said this device lost the file's lease at <paramref name="generation"/>; it never goes down.</summary>
     public void NoteLeaseLost(MountId mountId, NodeId nodeId, long generation)
     {
