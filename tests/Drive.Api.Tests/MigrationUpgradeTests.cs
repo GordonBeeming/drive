@@ -134,8 +134,34 @@ public sealed class MigrationUpgradeTests
         Assert.Equal(maker, await after.Nodes.Where(n => n.Id == file).Select(n => n.CreatedByDeviceId).SingleAsync());
         Assert.Null(await after.Nodes.Where(n => n.Id == unknown).Select(n => n.CreatedByDeviceId).SingleAsync());
 
-        // The cutover and another migrate run apply nothing more and keep what was recorded.
+        // The old revision is still serving after migrate and makes a file without naming its maker.
+        var late = Guid.NewGuid();
+        var lateMaker = Guid.NewGuid();
+        await InsertOldNodeAsync(after, old.MountId, old.RootId, late, "late.txt", now.AddMinutes(-5));
+        await after.Database.ExecuteSqlAsync($"""
+            INSERT INTO Changes (MountId, Seq, Kind, NodeId, ParentId, Name, NodeKind, OriginDeviceId, At)
+            VALUES ({old.MountId}, 2, 0, {late}, {old.RootId}, N'late.txt', 0, {lateMaker}, {now})
+            """);
+
+        // The cutover runs once that revision has stopped, and records it.
         Assert.Equal(0, await CutoverVerbAsync(old.Connection));
+        Assert.Equal(lateMaker, await after.Nodes.Where(n => n.Id == late).Select(n => n.CreatedByDeviceId).SingleAsync());
+
+        // So does a later deploy's cutover, which finds the name-key cutover already applied.
+        var later = Guid.NewGuid();
+        var laterMaker = Guid.NewGuid();
+        await after.Database.ExecuteSqlAsync($"""
+            INSERT INTO Nodes (Id, MountId, ParentId, Name, NameKey, Kind, CurrentVersionNumber, CreatedAt, UpdatedAt)
+            VALUES ({later}, {old.MountId}, {old.RootId}, N'later.txt', {NodeNames.Key("later.txt")}, 0, 0, {now.AddMinutes(-5)}, {now.AddMinutes(-5)})
+            """);
+        await after.Database.ExecuteSqlAsync($"""
+            INSERT INTO Changes (MountId, Seq, Kind, NodeId, ParentId, Name, NodeKind, OriginDeviceId, At)
+            VALUES ({old.MountId}, 3, 0, {later}, {old.RootId}, N'later.txt', 0, {laterMaker}, {now})
+            """);
+        Assert.Equal(0, await CutoverVerbAsync(old.Connection));
+        Assert.Equal(laterMaker, await after.Nodes.Where(n => n.Id == later).Select(n => n.CreatedByDeviceId).SingleAsync());
+
+        // Another migrate run applies nothing more and keeps what was recorded.
         Assert.Equal(0, await MigrateVerbAsync(old.Connection));
         Assert.Empty(await after.Database.GetPendingMigrationsAsync());
         Assert.Equal(maker, await after.Nodes.Where(n => n.Id == file).Select(n => n.CreatedByDeviceId).SingleAsync());

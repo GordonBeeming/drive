@@ -504,7 +504,7 @@ public static class BatchEndpoints
                     return Fail(ErrorCodes.VersionConflict);
                 }
 
-                var outcome = leases.GrantOne(txn, set, nodeId, device);
+                var outcome = leases.GrantOne(txn, set, nodeId, device, declaring: true);
                 if (outcome.ErrorCode is { } leaseError)
                 {
                     return Fail(leaseError);

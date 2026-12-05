@@ -133,4 +133,39 @@ public sealed class VersionlessLeaseTests(ApiFactory factory) : IClassFixture<Ap
         await AssertRefusedEverywhereAsync(s);
         Assert.Equal(s.A.DeviceId, (await s.A.LeaseAsync(s.File.Id)).DeviceId);
     }
+
+    [Fact]
+    public async Task A_maker_never_recorded_whose_lease_has_gone_takes_the_file_back_by_declaring_its_upload()
+    {
+        // Made by an API revision that does not record makers, after the backfill ran; the maker's upload then stalled
+        // and the sweep removed its lease.
+        var s = await StartAsync();
+        await s.A.LeaseAsync(s.File.Id);
+        await DeclareAsync(s.A, s.File, s.Content);
+        await factory.ExecuteAsync($"UPDATE Nodes SET CreatedByDeviceId = NULL WHERE Id = '{s.File.Id.Value}'");
+        await factory.AdvanceAsync(TimeSpan.FromHours(DriveLimits.IntentExpiryHours) + TimeSpan.FromMinutes(1), s.A, s.B);
+        await factory.SweepAsync();
+        Assert.Equal(0, factory.WithDb(db => db.Leases.Count(l => l.NodeId == s.File.Id.Value)));
+
+        // Asking to read is refused to anyone: there is nothing to read yet.
+        await s.B.Client.ExpectAsync(HttpMethod.Put, Routes.NodeLease(s.File.Id), 409, ErrorCodes.PendingUpload);
+        await s.A.Client.ExpectAsync(HttpMethod.Put, Routes.NodeLease(s.File.Id), 409, ErrorCodes.PendingUpload);
+
+        // The maker's retry declares its upload, which brings the content: it is granted and recorded as the maker.
+        var parts = TestUser.Split(s.Content, 1024);
+        var retry = await s.A.Client.PostAsync<BatchDeclareIntentsResponse>(
+            Routes.MountIntentsBatch(s.Mount.Id),
+            new BatchDeclareIntentsRequest(
+            [
+                new BatchIntentItem(
+                    UploadSessionId.New(), s.File.Id, null, 0, ContentHash.Compute(s.Content), s.Content.Length, parts.Select(p => p.Ref).ToList()),
+            ]));
+        var granted = Assert.Single(retry.Items);
+        Assert.Null(granted.ErrorCode);
+        Assert.Equal(s.A.DeviceId, granted.Lease?.DeviceId);
+        Assert.Equal(s.A.DeviceId.Value, factory.WithDb(db => db.Nodes.Single(n => n.Id == s.File.Id.Value).CreatedByDeviceId));
+
+        // From then on the file is the maker's like any other made since makers were recorded.
+        await AssertRefusedEverywhereAsync(s);
+    }
 }

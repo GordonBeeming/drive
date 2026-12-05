@@ -38,6 +38,8 @@ public sealed class MigrateCommand(
     {
         await EnsureSnapshotReadsAsync(ct).ConfigureAwait(false);
         await ApplyMigrationsAsync(ct).ConfigureAwait(false);
+        await RecordMakersAsync((await db.Database.GetAppliedMigrationsAsync(ct).ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal), ct)
+            .ConfigureAwait(false);
         if (cutover && await CutoverAsync(ct, skipWriterCheck: true).ConfigureAwait(false) != 0)
         {
             return 1;
@@ -97,6 +99,20 @@ public sealed class MigrateCommand(
     }
 
     private const string CutoverSuffix = "_NodeNameKeyCutover";
+
+    private const string MakerMigrationSuffix = "_NodeCreatedByDevice";
+
+    /// <summary>Records the maker of files with no version that lack one, once the column that holds it exists.</summary>
+    private async Task RecordMakersAsync(IReadOnlySet<string> applied, CancellationToken ct)
+    {
+        if (!applied.Any(m => m.EndsWith(MakerMigrationSuffix, StringComparison.Ordinal)))
+        {
+            return;
+        }
+
+        var recorded = await MakerBackfill.RunAsync(db, ct).ConfigureAwait(false);
+        logger.LogInformation("Recorded the maker of {Count} file(s) with no version.", recorded);
+    }
 
     /// <summary>
     /// Applies pending migrations except the cutover, then fills any node name key still empty. The backfill is idempotent
@@ -194,9 +210,13 @@ public sealed class MigrateCommand(
         var all = db.Database.GetMigrations().ToList();
         var applied = (await db.Database.GetAppliedMigrationsAsync(ct).ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
         var cutoverId = all.SingleOrDefault(m => m.EndsWith(CutoverSuffix, StringComparison.Ordinal));
+
+        // The cutover runs once the old API revision has stopped, so files it made after the migrate verb ran, which it
+        // gave no maker, are recorded now and none is made after. This runs on every cutover, applied before or not.
+        await RecordMakersAsync(applied, ct).ConfigureAwait(false);
         if (cutoverId is null || applied.Contains(cutoverId))
         {
-            logger.LogInformation("The cutover is already applied; nothing to do.");
+            logger.LogInformation("The cutover is already applied; nothing more to do.");
             return 0;
         }
 
