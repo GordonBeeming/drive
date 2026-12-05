@@ -75,7 +75,12 @@ public sealed partial class FileProviderAdapter
     {
         try
         {
-            var failures = await _host.RequestDownloadAsync(_domain, ids, ct).ConfigureAwait(false);
+            IReadOnlyList<HostItemFailure> failures;
+            using (BeginSystemOperation(ids))
+            {
+                failures = await _host.RequestDownloadAsync(_domain, ids, ct).ConfigureAwait(false);
+            }
+
             foreach (var id in ids.Except(failures.Select(f => f.ItemId)))
             {
                 _downloadAttempts.TryRemove(id, out _);
@@ -521,6 +526,11 @@ public sealed partial class FileProviderAdapter
     private async Task CheckAgainstPendingAsync(ItemRow row, string full, DomainFileInfo info, string path, CancellationToken ct)
     {
         var diskHash = await ContentHash.OfFileAsync(full, ct).ConfigureAwait(false);
+        if (!StillAsSeen(new Source(full, info.Size, info.ModifiedTicks)) || IsSystemBusy(row.Id))
+        {
+            // Read while the file was changing under the read: not a save, and the next pass looks at it again.
+            return;
+        }
 
         // Tests use this to let a save land between what the poll read and what it changes.
         AfterPendingRead?.Invoke(diskHash);
@@ -702,6 +712,12 @@ public sealed partial class FileProviderAdapter
             return;
         }
 
+        // The system is taking or placing this file's bytes for us; it is looked at again when it has finished.
+        if (IsSystemBusy(row.Id))
+        {
+            return;
+        }
+
         var full = LocalFile(_domainPath, path);
         if (_fs.Stat(full) is not { IsDirectory: false, IsDataless: false } info)
         {
@@ -715,7 +731,16 @@ public sealed partial class FileProviderAdapter
         }
 
         var before = row.CurrentHash;
-        var hash = await CurrentHashAsync(row, new Source(full, info.Size, info.ModifiedTicks), ct).ConfigureAwait(false);
+        var seen = new Source(full, info.Size, info.ModifiedTicks);
+        var hash = await CurrentHashAsync(row, seen, ct).ConfigureAwait(false);
+
+        // One sighting is an edit only if the file stayed as it was read, and nothing was asked of the system for it
+        // meanwhile; otherwise the next pass looks at it as it is then.
+        if (!StillAsSeen(seen) || IsSystemBusy(row.Id))
+        {
+            return;
+        }
+
         if (string.Equals(hash, before, StringComparison.Ordinal)
             || (before is null && string.Equals(hash, row.CleanHash, StringComparison.Ordinal)))
         {

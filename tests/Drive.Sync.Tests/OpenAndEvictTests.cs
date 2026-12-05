@@ -250,6 +250,51 @@ public sealed class OpenAndEvictTests
     }
 
     [Fact]
+    public async Task A_file_opened_while_an_earlier_queued_download_of_it_waits_can_be_evicted_and_stays_evicted()
+    {
+        var server = new FakeDriveServer { LeaseLength = TimeSpan.FromDays(1) };
+        var mount = server.CreateMount("evict");
+        await server.SeedFileAsync(mount.Id, "w.txt", TestDevice.Random(1000, seed: 5));
+        await using var device = await TestDevice.StartAsync(server, "b");
+        await device.AttachAsync(mount);
+        var engine = device.Daemon.EngineFor(mount.Id.ToString());
+        var leased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // A pull of the project queued the file while it was a placeholder; that download has its lease and is held
+        // before it starts, as one waiting for a download slot is.
+        engine.Steps = async (step, ct) =>
+        {
+            if (step == "download:leased")
+            {
+                leased.TrySetResult();
+                await resume.Task.WaitAsync(ct);
+            }
+            else if (step == "download:finished")
+            {
+                finished.TrySetResult();
+            }
+        };
+        await device.Daemon.PullAsync(null, device.PathOf("w.txt"), false, CancellationToken.None);
+        await leased.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // The user opens the file, which downloads it at once, and then evicts it.
+        await device.Daemon.PullAsync(null, device.PathOf("w.txt"), true, CancellationToken.None);
+        Assert.Equal("hot", device.StateOf("w.txt"));
+        var result = await device.Daemon.EvictAsync(null, device.PathOf("w.txt"), CancellationToken.None);
+
+        Assert.Equal(1, result.Evicted);
+        Assert.Equal("placeholder", device.StateOf("w.txt"));
+
+        // The download that was waiting was for a copy the open already made; it does not bring the evicted file back.
+        resume.SetResult();
+        await finished.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal("placeholder", device.StateOf("w.txt"));
+        Assert.NotEqual(device.Id, server.LeaseHolder(mount.Id, "w.txt"));
+    }
+
+    [Fact]
     public async Task Opening_a_hot_file_that_was_deleted_meanwhile_is_not_answered_as_local()
     {
         var server = new FakeDriveServer();

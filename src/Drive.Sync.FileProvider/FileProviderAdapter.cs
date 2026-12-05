@@ -62,6 +62,12 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _awaitingTrack = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _downloadAttempts = new(StringComparer.Ordinal);
 
+    // Items the system is changing at this adapter's request (taking their bytes, or putting them in place), with how
+    // many such requests are open. Nothing says the system does that in one step as seen through ordinary file calls,
+    // so what the folder shows of these items meanwhile is not taken as the user's work; each is looked at afresh once
+    // the request has ended.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _systemBusy = new(StringComparer.Ordinal);
+
     private string? _domainPath;
 
     /// <summary>
@@ -548,6 +554,64 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private void TrackSoon(string path) =>
         _awaitingTrack[path] = NowMs + (long)_options.HydratedHold.TotalMilliseconds;
 
+    /// <summary>Marks items as being changed by the system until the returned scope ends.</summary>
+    private SystemOperation BeginSystemOperation(IReadOnlyList<string> ids)
+    {
+        foreach (var id in ids)
+        {
+            _systemBusy.AddOrUpdate(id, 1, (_, n) => n + 1);
+        }
+
+        return new SystemOperation(this, ids);
+    }
+
+    private bool IsSystemBusy(string id) => _systemBusy.ContainsKey(id);
+
+    private void EndSystemOperation(IReadOnlyList<string> ids)
+    {
+        foreach (var id in ids)
+        {
+            var left = _systemBusy.AddOrUpdate(id, 0, (_, n) => n - 1);
+            if (left > 0)
+            {
+                continue;
+            }
+
+            _systemBusy.TryRemove(new KeyValuePair<string, int>(id, left));
+
+            // Whatever the folder showed while the system worked was skipped; the file as it is now is looked at by the
+            // next pass, from its first sighting.
+            if (_catalog.PathOf(id) is { } path)
+            {
+                _tracked.TryRemove(path, out _);
+                TrackSoon(path);
+            }
+        }
+    }
+
+    private sealed class SystemOperation(FileProviderAdapter adapter, IReadOnlyList<string> ids) : IDisposable
+    {
+        private int _ended;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _ended, 1) == 0)
+            {
+                adapter.EndSystemOperation(ids);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether a file in the domain folder is still exactly what was read a moment ago: there, holding content, with
+    /// the same size and modification time. A file the system was replacing or emptying while it was read fails this,
+    /// and what was read from it is not a state of the file anyone saved.
+    /// </summary>
+    private bool StillAsSeen(Source source) =>
+        _fs.Stat(source.FilePath) is { IsDirectory: false, IsDataless: false } now
+        && now.Size == source.Size
+        && now.ModifiedTicks == source.Ticks;
+
     private void Track(string path, Source source)
     {
         if (source.FilePath.StartsWith(_stagingDirectory, StringComparison.Ordinal))
@@ -579,7 +643,14 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         }
 
         var hash = await ContentHash.OfFileAsync(source.FilePath, ct).ConfigureAwait(false);
-        UpdateIfObserved(row, r => r with { CurrentHash = hash, HashedSize = source.Size, HashedTicks = source.Ticks });
+
+        // Recorded only when the file is still what was read: bytes read while it was being replaced or emptied are no
+        // content of the file, and recorded as its newest they would turn a clean copy into an edit.
+        if (source.FilePath.StartsWith(_stagingDirectory, StringComparison.Ordinal) || StillAsSeen(source))
+        {
+            UpdateIfObserved(row, r => r with { CurrentHash = hash, HashedSize = source.Size, HashedTicks = source.Ticks });
+        }
+
         return hash;
     }
 
@@ -883,7 +954,12 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         }
         else if (onDisk is { IsDirectory: false, IsDataless: false })
         {
-            var failures = await _host.EvictAsync(_domain, [row.Id], cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<HostItemFailure> failures;
+            using (BeginSystemOperation([row.Id]))
+            {
+                failures = await _host.EvictAsync(_domain, [row.Id], cancellationToken).ConfigureAwait(false);
+            }
+
             if (failures.Count > 0)
             {
                 throw new IOException($"The system would not evict '{placeholder.Path}': {failures[0].Message}");

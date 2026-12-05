@@ -564,6 +564,67 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
     }
 
     [Fact]
+    public async Task A_folder_poll_that_lands_while_the_system_takes_the_bytes_does_not_stop_the_eviction()
+    {
+        await mount.SeedAsync("midway.txt", 700, 4);
+        await mount.WaitForPlaceholderAsync("midway.txt");
+        await mount.System.DownloadAsync(mount.ItemId("midway.txt"));
+        await Wait.UntilAsync(
+            () => mount.Ours.GetStatus(null, Path.Combine(mount.LinkPath, "midway.txt")).Path?.State == "hot", "midway.txt to be hot");
+
+        // The poll sees the file emptied but still holding content, as a system that evicts in two steps would show it.
+        mount.System.BetweenEvictSteps = () => mount.Adapter.PollNowAsync();
+        Drive.Sync.Control.EvictResult result;
+        try
+        {
+            result = await mount.Ours.EvictAsync(null, Path.Combine(mount.LinkPath, "midway.txt"), CancellationToken.None);
+        }
+        finally
+        {
+            mount.System.BetweenEvictSteps = null;
+        }
+
+        Assert.Equal(1, result.Evicted);
+        Assert.True(mount.System.IsDataless("midway.txt"));
+        Assert.Equal(700UL, (await Extension.StatAsync(mount.ItemId("midway.txt"))).Item?.Size);
+    }
+
+    [Fact]
+    public async Task A_folder_poll_that_lands_while_a_newer_version_evicts_the_file_does_not_make_a_conflict_copy()
+    {
+        await mount.SeedAsync("newer-midway.txt", 1500, 83);
+        await mount.WaitForPlaceholderAsync("newer-midway.txt");
+        var id = mount.ItemId("newer-midway.txt");
+        await mount.System.DownloadAsync(id);
+        await Wait.UntilAsync(
+            () => mount.Ours.GetStatus(null, Path.Combine(mount.LinkPath, "newer-midway.txt")).Path?.State == "hot", "newer-midway.txt to be hot");
+        var based = (await Extension.StatAsync(id)).Item?.ContentVersion ?? throw new InvalidDataException("No item.");
+
+        var polled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        mount.System.BetweenEvictSteps = async () =>
+        {
+            mount.System.BetweenEvictSteps = null;
+            await mount.Adapter.PollNowAsync();
+            polled.TrySetResult();
+        };
+        try
+        {
+            await mount.Server.SeedFileAsync(mount.Mount.Id, "newer-midway.txt", TestDevice.Random(1600, 84), mount.Other.Id);
+            await Wait.UntilAsync(async () => (await Extension.StatAsync(id)).Item?.ContentVersion != based, "the catalog to move to the newer version");
+        }
+        finally
+        {
+            mount.System.BetweenEvictSteps = null;
+        }
+
+        Assert.True(polled.Task.IsCompleted);
+        var item = (await Extension.StatAsync(id)).Item ?? throw new InvalidDataException("No item.");
+        Assert.Equal("newer-midway.txt", item.Name);
+        Assert.Equal(1600UL, item.Size);
+        Assert.DoesNotContain(await Extension.ListAsync(WireIds.Root), i => i.Name.StartsWith("newer-midway (conflict", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task A_second_device_taking_a_file_evicts_it_here()
     {
         await mount.SeedAsync("taken.txt", 900, 3);
