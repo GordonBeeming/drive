@@ -178,7 +178,7 @@ public sealed class ReviewFourTests(ApiFactory factory) : IClassFixture<ApiFacto
     public async Task A_renewal_never_takes_a_lease_another_device_took_in_between()
     {
         var (a, b, mount) = await StartAsync();
-        var file = await a.CreateNodeAsync(mount, mount.RootNodeId, "f.txt");
+        var file = await a.CreateFileAsync(mount, mount.RootNodeId, "f.txt");
         var first = await a.LeaseAsync(file.Id);
         var taken = await b.LeaseAsync(file.Id);
         var head = await HeadAsync(a, mount);
@@ -202,7 +202,7 @@ public sealed class ReviewFourTests(ApiFactory factory) : IClassFixture<ApiFacto
         var (a, b, mount) = await StartAsync();
         var never = await a.CreateNodeAsync(mount, mount.RootNodeId, "never.txt");
         var released = await a.CreateNodeAsync(mount, mount.RootNodeId, "released.txt");
-        var regranted = await a.CreateNodeAsync(mount, mount.RootNodeId, "regranted.txt");
+        var regranted = await a.CreateFileAsync(mount, mount.RootNodeId, "regranted.txt");
 
         var neverResult = await a.Client.PostAsync<RenewLeaseItem>(Routes.NodeLeaseRenew(never.Id), new RenewLeaseRequest(1));
         Assert.Equal(ErrorCodes.LeaseNotHeld, neverResult.ErrorCode);
@@ -235,7 +235,7 @@ public sealed class ReviewFourTests(ApiFactory factory) : IClassFixture<ApiFacto
     {
         var (a, b, mount) = await StartAsync();
         var mine = await a.CreateNodeAsync(mount, mount.RootNodeId, "mine.txt");
-        var theirs = await a.CreateNodeAsync(mount, mount.RootNodeId, "theirs.txt");
+        var theirs = await a.CreateFileAsync(mount, mount.RootNodeId, "theirs.txt");
         var folder = await a.CreateNodeAsync(mount, mount.RootNodeId, "d", NodeKind.Folder);
         var heldMine = await a.LeaseAsync(mine.Id);
         var heldTheirs = await a.LeaseAsync(theirs.Id);

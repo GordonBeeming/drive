@@ -109,7 +109,7 @@ public sealed class FakeDriveServer
             var parent = m.EnsureFolder(m.Nodes[m.RootId], folder, actor);
             for (var i = 0; i < count; i++)
             {
-                var node = new FakeNode(NodeId.New(), parent.Id, $"file-{i:000000}.txt", NodeKind.File);
+                var node = new FakeNode(NodeId.New(), parent.Id, $"file-{i:000000}.txt", NodeKind.File) { CreatedBy = actor };
                 m.Nodes[node.Id] = node;
                 m.Append(ChangeKind.NodeCreated, actor, node.Id, parent.Id, node.Name, NodeKind.File, null, null);
                 var version = new VersionInfo(VersionId.New(), node.Id, 1, ContentHash.Compute([]), 0, actor, DateTimeOffset.UtcNow);
@@ -480,7 +480,7 @@ public sealed class FakeDriveServer
             var node = m.Nodes.Values.FirstOrDefault(n => n.ParentId == parent.Id && n.Name == name);
             if (node is null)
             {
-                node = new FakeNode(NodeId.New(), parent.Id, name, NodeKind.File);
+                node = new FakeNode(NodeId.New(), parent.Id, name, NodeKind.File) { CreatedBy = actor };
                 m.Nodes[node.Id] = node;
                 m.Append(ChangeKind.NodeCreated, actor, node.Id, parent.Id, name, NodeKind.File, null, null);
             }
@@ -509,6 +509,9 @@ public sealed class FakeNode(NodeId id, NodeId? parentId, string name, NodeKind 
     public NodeKind Kind { get; } = kind;
 
     public List<FakeVersion> Versions { get; } = [];
+
+    /// <summary>The device that made the node, which alone may lease it while it has no version, as the API rules.</summary>
+    public DeviceId? CreatedBy { get; set; }
 
     public NodeInfo Info(MountId mount) =>
         new(Id, mount, ParentId, Name, Kind, Versions.Count == 0 ? null : Versions[^1].Info, DateTimeOffset.UtcNow);
@@ -721,7 +724,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
                 throw FakeDriveServer.Problem(ErrorCodes.NameConflict);
             }
 
-            var node = new FakeNode(request.Id, request.ParentId, request.Name, request.Kind);
+            var node = new FakeNode(request.Id, request.ParentId, request.Name, request.Kind) { CreatedBy = Device };
             m.Nodes[node.Id] = node;
             m.Append(ChangeKind.NodeCreated, Device, node.Id, node.ParentId, node.Name, node.Kind, null, null);
             return node.Info(mountId);
@@ -975,7 +978,7 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
         return server.WithNode(nodeId, (m, n) => GrantLease(m, n));
     }
 
-    private LeaseInfo GrantLease(FakeMount m, FakeNode n)
+    private LeaseInfo GrantLease(FakeMount m, FakeNode n, bool declaring = false)
     {
         if (n.Kind != NodeKind.File)
         {
@@ -983,6 +986,21 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
         }
 
         DeviceId? previous = null;
+        if (n.Versions.Count == 0 && n.CreatedBy != Device
+            && !(n.CreatedBy is null && m.Leases.TryGetValue(n.Id, out var own) && own.Device == Device))
+        {
+            // As the API: a file with no version yet is leased only to the device that made it, and one whose maker was
+            // never recorded goes to the first device to declare an upload while nobody holds a live lease.
+            var claimable = declaring && n.CreatedBy is null
+                && !(m.Leases.TryGetValue(n.Id, out var live) && live.ExpiresAt > DateTimeOffset.UtcNow);
+            if (!claimable)
+            {
+                throw FakeDriveServer.Problem(ErrorCodes.PendingUpload);
+            }
+
+            n.CreatedBy = Device;
+        }
+
         if (m.Leases.TryGetValue(n.Id, out var held) && held.Device != Device)
         {
             if (held.State == LeaseState.Declared && held.ExpiresAt > DateTimeOffset.UtcNow)
@@ -1083,6 +1101,12 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
 
                 return new DeclareIntentResponse(
                     existing.Id, DateTimeOffset.UtcNow.AddHours(DriveLimits.IntentExpiryHours), Missing(m, existing));
+            }
+
+            if (n.Versions.Count == 0 && n.CreatedBy is { } maker && maker != Device)
+            {
+                // As the API: a file with no version is its maker's to upload, whoever holds its lease.
+                throw FakeDriveServer.Problem(ErrorCodes.PendingUpload);
             }
 
             var current = n.Versions.Count == 0 ? 0 : n.Versions[^1].Info.Number;
@@ -1385,7 +1409,8 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
                     throw FakeDriveServer.Problem(ErrorCodes.VersionConflict);
                 }
 
-                var lease = await RequestLeaseAsync(item.NodeId, cancellationToken);
+                RequireWriter();
+                var lease = server.WithNode(item.NodeId, (m, n) => GrantLease(m, n, declaring: true));
                 var intent = await DeclareIntentAsync(
                     item.NodeId,
                     new DeclareIntentRequest(item.UploadSessionId, item.BaseVersion, item.Hash, item.Size, item.Chunks),

@@ -38,6 +38,8 @@ public sealed class MigrateCommand(
     {
         await EnsureSnapshotReadsAsync(ct).ConfigureAwait(false);
         await ApplyMigrationsAsync(ct).ConfigureAwait(false);
+        await RecordMakersAsync((await db.Database.GetAppliedMigrationsAsync(ct).ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal), ct)
+            .ConfigureAwait(false);
         if (cutover && await CutoverAsync(ct, skipWriterCheck: true).ConfigureAwait(false) != 0)
         {
             return 1;
@@ -98,10 +100,26 @@ public sealed class MigrateCommand(
 
     private const string CutoverSuffix = "_NodeNameKeyCutover";
 
+    private const string MakerMigrationSuffix = "_NodeCreatedByDevice";
+
+    /// <summary>Records the maker of files with no version that lack one, once the column that holds it exists.</summary>
+    private async Task RecordMakersAsync(IReadOnlySet<string> applied, CancellationToken ct)
+    {
+        if (!applied.Any(m => m.EndsWith(MakerMigrationSuffix, StringComparison.Ordinal)))
+        {
+            return;
+        }
+
+        var recorded = await MakerBackfill.RunAsync(db, ct).ConfigureAwait(false);
+        logger.LogInformation("Recorded the maker of {Count} file(s) with no version.", recorded);
+    }
+
     /// <summary>
     /// Applies pending migrations except the cutover, then fills any node name key still empty. The backfill is idempotent
     /// and resumable (a row with a key is never visited again), so a run that stops anywhere is finished by running the
     /// verb again, and an API revision that predates the key keeps working because nothing it relies on has changed.
+    /// Migrations newer than the cutover are expand steps too: they are applied here whether or not the cutover has run,
+    /// so the API revision this verb prepares for finds its schema before it serves.
     /// </summary>
     private async Task ApplyMigrationsAsync(CancellationToken ct)
     {
@@ -110,19 +128,24 @@ public sealed class MigrateCommand(
         var cutoverId = all.SingleOrDefault(m => m.EndsWith(CutoverSuffix, StringComparison.Ordinal));
         var pending = all.Where(m => !applied.Contains(m)).ToList();
 
-        // The cutover is the newest migration, so everything before it is the previous one in order.
-        var target = cutoverId is null ? null : all.TakeWhile(m => m != cutoverId).LastOrDefault();
-        if (target is not null && !applied.Contains(target))
-        {
-            await db.GetService<IMigrator>().MigrateAsync(target, ct).ConfigureAwait(false);
-        }
-        else if (cutoverId is null)
+        if (cutoverId is null || applied.Contains(cutoverId))
         {
             await db.Database.MigrateAsync(ct).ConfigureAwait(false);
         }
-
-        if (cutoverId is not null && !applied.Contains(cutoverId))
+        else
         {
+            var target = all.TakeWhile(m => m != cutoverId).LastOrDefault();
+            if (target is not null && !applied.Contains(target))
+            {
+                await db.GetService<IMigrator>().MigrateAsync(target, ct).ConfigureAwait(false);
+            }
+
+            var later = all.SkipWhile(m => m != cutoverId).Skip(1).Where(m => !applied.Contains(m)).ToList();
+            if (later.Count > 0)
+            {
+                await ApplyPastCutoverAsync(cutoverId, later[^1], ct).ConfigureAwait(false);
+            }
+
             var filled = await NameKeyBackfill.RunAsync(db, 1000, ct).ConfigureAwait(false);
             logger.LogInformation("Filled {Count} node name key(s).", filled);
         }
@@ -131,6 +154,50 @@ public sealed class MigrateCommand(
             "Applied {Count} migration(s): {Migrations}",
             pending.Count(m => m != cutoverId),
             string.Join(", ", pending.Where(m => m != cutoverId)));
+    }
+
+    /// <summary>
+    /// Applies the migrations after the cutover up to <paramref name="last"/> while leaving the cutover itself pending.
+    /// EF applies migrations only in order up to a target, so these run from a generated script instead: idempotent, so a
+    /// migration already recorded is skipped, and in one transaction, so a failure leaves none of them half applied.
+    /// </summary>
+    private async Task ApplyPastCutoverAsync(string cutoverId, string last, CancellationToken ct)
+    {
+        var script = db.GetService<IMigrator>().GenerateScript(
+            cutoverId, last, MigrationsSqlGenerationOptions.Idempotent | MigrationsSqlGenerationOptions.NoTransactions);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+        foreach (var batch in SplitBatches(script))
+        {
+            await db.Database.ExecuteSqlRawAsync(batch, ct).ConfigureAwait(false);
+        }
+
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The batches of a SQL Server script: the text between lines that hold only the <c>GO</c> separator.</summary>
+    private static IEnumerable<string> SplitBatches(string script)
+    {
+        var batch = new System.Text.StringBuilder();
+        foreach (var line in script.Split('\n'))
+        {
+            if (string.Equals(line.Trim(), "GO", StringComparison.OrdinalIgnoreCase))
+            {
+                if (batch.ToString().Trim().Length > 0)
+                {
+                    yield return batch.ToString();
+                }
+
+                batch.Clear();
+                continue;
+            }
+
+            batch.Append(line).Append('\n');
+        }
+
+        if (batch.ToString().Trim().Length > 0)
+        {
+            yield return batch.ToString();
+        }
     }
 
     /// <summary>
@@ -143,9 +210,13 @@ public sealed class MigrateCommand(
         var all = db.Database.GetMigrations().ToList();
         var applied = (await db.Database.GetAppliedMigrationsAsync(ct).ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
         var cutoverId = all.SingleOrDefault(m => m.EndsWith(CutoverSuffix, StringComparison.Ordinal));
+
+        // The cutover runs once the old API revision has stopped, so files it made after the migrate verb ran, which it
+        // gave no maker, are recorded now and none is made after. This runs on every cutover, applied before or not.
+        await RecordMakersAsync(applied, ct).ConfigureAwait(false);
         if (cutoverId is null || applied.Contains(cutoverId))
         {
-            logger.LogInformation("The cutover is already applied; nothing to do.");
+            logger.LogInformation("The cutover is already applied; nothing more to do.");
             return 0;
         }
 

@@ -112,6 +112,62 @@ public sealed class MigrationUpgradeTests
     }
 
     [Fact]
+    public async Task Migrate_records_who_made_each_file_without_a_version_before_the_cutover_runs()
+    {
+        await using var old = await StartAtPreviousSchemaAsync();
+        var now = DateTimeOffset.UtcNow;
+        var file = Guid.NewGuid();
+        var unknown = Guid.NewGuid();
+        var maker = Guid.NewGuid();
+        await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, file, "made.txt", now);
+        await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, unknown, "unknown.txt", now);
+        await old.Context.Database.ExecuteSqlAsync($"""
+            INSERT INTO Changes (MountId, Seq, Kind, NodeId, ParentId, Name, NodeKind, OriginDeviceId, At)
+            VALUES ({old.MountId}, 1, 0, {file}, {old.RootId}, N'made.txt', 0, {maker}, {now})
+            """);
+
+        Assert.Equal(0, await MigrateVerbAsync(old.Connection));
+
+        // The API revision this prepares for reads the column, so it is there although the cutover is still to come.
+        await using var after = new DriveDbContext(new DbContextOptionsBuilder<DriveDbContext>().UseSqlServer(old.Connection).Options);
+        Assert.True(CutoverPending(after));
+        Assert.Equal(maker, await after.Nodes.Where(n => n.Id == file).Select(n => n.CreatedByDeviceId).SingleAsync());
+        Assert.Null(await after.Nodes.Where(n => n.Id == unknown).Select(n => n.CreatedByDeviceId).SingleAsync());
+
+        // The old revision is still serving after migrate and makes a file without naming its maker.
+        var late = Guid.NewGuid();
+        var lateMaker = Guid.NewGuid();
+        await InsertOldNodeAsync(after, old.MountId, old.RootId, late, "late.txt", now.AddMinutes(-5));
+        await after.Database.ExecuteSqlAsync($"""
+            INSERT INTO Changes (MountId, Seq, Kind, NodeId, ParentId, Name, NodeKind, OriginDeviceId, At)
+            VALUES ({old.MountId}, 2, 0, {late}, {old.RootId}, N'late.txt', 0, {lateMaker}, {now})
+            """);
+
+        // The cutover runs once that revision has stopped, and records it.
+        Assert.Equal(0, await CutoverVerbAsync(old.Connection));
+        Assert.Equal(lateMaker, await after.Nodes.Where(n => n.Id == late).Select(n => n.CreatedByDeviceId).SingleAsync());
+
+        // So does a later deploy's cutover, which finds the name-key cutover already applied.
+        var later = Guid.NewGuid();
+        var laterMaker = Guid.NewGuid();
+        await after.Database.ExecuteSqlAsync($"""
+            INSERT INTO Nodes (Id, MountId, ParentId, Name, NameKey, Kind, CurrentVersionNumber, CreatedAt, UpdatedAt)
+            VALUES ({later}, {old.MountId}, {old.RootId}, N'later.txt', {NodeNames.Key("later.txt")}, 0, 0, {now.AddMinutes(-5)}, {now.AddMinutes(-5)})
+            """);
+        await after.Database.ExecuteSqlAsync($"""
+            INSERT INTO Changes (MountId, Seq, Kind, NodeId, ParentId, Name, NodeKind, OriginDeviceId, At)
+            VALUES ({old.MountId}, 3, 0, {later}, {old.RootId}, N'later.txt', 0, {laterMaker}, {now})
+            """);
+        Assert.Equal(0, await CutoverVerbAsync(old.Connection));
+        Assert.Equal(laterMaker, await after.Nodes.Where(n => n.Id == later).Select(n => n.CreatedByDeviceId).SingleAsync());
+
+        // Another migrate run applies nothing more and keeps what was recorded.
+        Assert.Equal(0, await MigrateVerbAsync(old.Connection));
+        Assert.Empty(await after.Database.GetPendingMigrationsAsync());
+        Assert.Equal(maker, await after.Nodes.Where(n => n.Id == file).Select(n => n.CreatedByDeviceId).SingleAsync());
+    }
+
+    [Fact]
     public async Task The_cutover_refuses_while_an_old_writer_is_still_creating_nodes_and_then_dedupes_and_makes_the_key_unique()
     {
         await using var old = await StartAtPreviousSchemaAsync();

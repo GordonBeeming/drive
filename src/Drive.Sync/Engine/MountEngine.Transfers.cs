@@ -220,6 +220,13 @@ internal sealed partial class MountEngine
             // A reader may download but never write, so it takes no lease (the API refuses it one). What the lease
             // would have said, the file's current version, is read from the node instead.
             var node = await Api.GetNodeAsync(nodeId, ct).ConfigureAwait(false);
+            if (node.Kind == NodeKind.File && node.Version is null)
+            {
+                // No content has been committed yet; a writer would be told the same by the lease it asked for. An empty
+                // file in its place would read as the content.
+                throw new PendingUploadException(path);
+            }
+
             return new LeaseInfo(nodeId, _ctx.DeviceId, LeaseState.Held, _ctx.Now.AddHours(1), node.Version, null);
         }
 
@@ -338,6 +345,11 @@ internal sealed partial class MountEngine
 
                 Store.Complete(transfer);
                 _renameWaits.TryRemove(transfer.Id, out _);
+                if (transfer.Kind == TransferKind.Rename && !LocalRenamePending(transfer.NodeId))
+                {
+                    // The user's move has reached the server: where the server has the node is where its row is.
+                    _serverHasElsewhere.TryRemove(transfer.NodeId, out _);
+                }
             }
             finally
             {
@@ -523,6 +535,11 @@ internal sealed partial class MountEngine
                     {
                         await StepAsideOnServerAsync(row, ct).ConfigureAwait(false);
                         _renameWaits.TryRemove(transfer.Id, out _);
+                if (transfer.Kind == TransferKind.Rename && !LocalRenamePending(transfer.NodeId))
+                {
+                    // The user's move has reached the server: where the server has the node is where its row is.
+                    _serverHasElsewhere.TryRemove(transfer.NodeId, out _);
+                }
                     }
 
                     throw new RescheduleException(_ctx.NowMs + 200);

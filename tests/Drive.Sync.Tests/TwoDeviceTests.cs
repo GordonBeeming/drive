@@ -116,6 +116,120 @@ public sealed class TwoDeviceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_new_file_shown_before_its_first_version_is_never_opened_as_an_empty_file()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocked = 0;
+        _server.Hook = async (device, call, ct) =>
+        {
+            if (device == _a.Id && call == "CommitUploadsAsync")
+            {
+                Interlocked.Increment(ref blocked);
+                await gate.Task.WaitAsync(ct);
+            }
+        };
+        var content = TestDevice.Random(20_000);
+
+        _a.Write("fresh.txt", content);
+        await TestDevice.EventuallyAsync(() => Volatile.Read(ref blocked) > 0, "a to declare and start committing");
+
+        // b knows the node from its creation and has no version for it yet.
+        await TestDevice.EventuallyAsync(() => StateOf(_b, "fresh.txt") == "placeholder", "the placeholder on b");
+        var shown = _b.Daemon.GetStatus(null, _b.PathOf("fresh.txt")).Path;
+        Assert.Equal(0, shown?.Version);
+        Assert.Equal(0, shown?.Size);
+
+        // The node was made together with a's declared lease, so an open on b is told to wait, not handed an empty file.
+        var refused = await Assert.ThrowsAsync<PendingUploadException>(
+            () => _b.Daemon.PullAsync(null, _b.PathOf("fresh.txt"), true, CancellationToken.None));
+        Assert.Equal("fresh.txt", refused.Path);
+        Assert.Equal("placeholder", StateOf(_b, "fresh.txt"));
+        Assert.Equal(0, _b.LengthOf("fresh.txt"));
+        Assert.Equal(_a.Id, _server.LeaseHolder(_mount.Id, "fresh.txt"));
+
+        gate.SetResult();
+        await TestDevice.EventuallyAsync(
+            () => _b.Daemon.GetStatus(null, _b.PathOf("fresh.txt")).Path?.Size == content.Length, "the version's size on b");
+        await _b.Daemon.PullAsync(null, _b.PathOf("fresh.txt"), true, CancellationToken.None);
+        Assert.Equal(content, _b.Read("fresh.txt"));
+    }
+
+    [Fact]
+    public async Task A_file_whose_maker_has_not_committed_it_is_never_leased_here_or_opened_as_an_empty_file()
+    {
+        // Made on another device that holds no declared upload for it (its session was aborted, or its intent lapsed).
+        var makerId = Drive.Contracts.DeviceId.New();
+        var maker = _server.CreateClient(makerId);
+        var node = await maker.CreateNodeAsync(
+            _mount.Id, new Drive.Contracts.Nodes.CreateNodeRequest(Drive.Contracts.NodeId.New(), _mount.RootNodeId, "unsent.txt", Drive.Contracts.Nodes.NodeKind.File),
+            CancellationToken.None);
+        await TestDevice.EventuallyAsync(() => StateOf(_b, "unsent.txt") == "placeholder", "the placeholder on b");
+
+        var refused = await Assert.ThrowsAsync<PendingUploadException>(
+            () => _b.Daemon.PullAsync(null, _b.PathOf("unsent.txt"), true, CancellationToken.None));
+        Assert.Equal("unsent.txt", refused.Path);
+        Assert.Equal("placeholder", StateOf(_b, "unsent.txt"));
+        Assert.Equal(0, _b.LengthOf("unsent.txt"));
+        Assert.Null(_server.LeaseHolder(_mount.Id, "unsent.txt"));
+
+        // Its maker is still granted it, to upload what it holds.
+        Assert.Equal(makerId, (await maker.RequestLeaseAsync(node.Id, CancellationToken.None)).DeviceId);
+    }
+
+    [Fact]
+    public async Task A_device_given_a_lease_before_the_maker_was_recorded_keeps_its_edit_as_a_conflict_copy_and_the_maker_takes_the_file()
+    {
+        var makerId = Drive.Contracts.DeviceId.New();
+        var maker = _server.CreateClient(makerId);
+        var node = await maker.CreateNodeAsync(
+            _mount.Id, new Drive.Contracts.Nodes.CreateNodeRequest(Drive.Contracts.NodeId.New(), _mount.RootNodeId, "held.txt", Drive.Contracts.Nodes.NodeKind.File),
+            CancellationToken.None);
+        await TestDevice.EventuallyAsync(() => StateOf(_b, "held.txt") == "placeholder", "the placeholder on b");
+
+        // Under the old rules b was given the lease and an empty copy; the upgrade then recorded the maker.
+        _server.WithNode(node.Id, (_, n) => n.CreatedBy = _b.Id);
+        await _b.Daemon.PullAsync(null, _b.PathOf("held.txt"), true, CancellationToken.None);
+        _server.WithNode(node.Id, (_, n) => n.CreatedBy = makerId);
+        Assert.Equal("hot", StateOf(_b, "held.txt"));
+
+        // b edits what it believes it holds: the server will not take it as the maker's file, so it waits.
+        var edit = TestDevice.Random(800, seed: 6);
+        File.WriteAllBytes(_b.PathOf("held.txt"), edit);
+        await TestDevice.EventuallyAsync(() => _server.CallCount("DeclareIntentsAsync") > 0, "b to try to upload");
+        Assert.Null(_server.Find(_mount.Id, "held.txt")?.Version);
+        Assert.Empty(_b.Daemon.GetStatus(null, null).Mounts[0].Failed);
+
+        // The maker takes the file back; b's edit is kept beside it as a new file, and nothing of b's became the maker's file.
+        await maker.RequestLeaseAsync(node.Id, CancellationToken.None);
+        string? copy = null;
+        await TestDevice.EventuallyAsync(
+            () => (copy = Directory.GetFiles(_b.Root, "held (conflict b *).txt").Select(Path.GetFileName).FirstOrDefault()) is not null
+                && _server.Find(_mount.Id, copy!)?.Version?.Number == 1,
+            "b's edit to go up as a conflict copy");
+        Assert.Equal(edit, _server.ReadFile(_mount.Id, copy!));
+        Assert.Null(_server.Find(_mount.Id, "held.txt")?.Version);
+        Assert.Equal(makerId, _server.LeaseHolder(_mount.Id, "held.txt"));
+    }
+
+    [Fact]
+    public async Task A_reader_is_not_handed_an_empty_file_for_a_file_with_no_version()
+    {
+        await using var reader = await TestDevice.StartAsync(_server, "reader", role: MountRole.Reader);
+        await reader.AttachAsync(_mount);
+        var maker = _server.CreateClient(Drive.Contracts.DeviceId.New());
+        await maker.CreateNodeAsync(
+            _mount.Id, new Drive.Contracts.Nodes.CreateNodeRequest(Drive.Contracts.NodeId.New(), _mount.RootNodeId, "unsent.txt", Drive.Contracts.Nodes.NodeKind.File),
+            CancellationToken.None);
+        await TestDevice.EventuallyAsync(() => reader.StateOf("unsent.txt") == "placeholder", "the placeholder on the reader");
+
+        var refused = await Assert.ThrowsAsync<PendingUploadException>(
+            () => reader.Daemon.PullAsync(null, reader.PathOf("unsent.txt"), true, CancellationToken.None));
+        Assert.Equal("unsent.txt", refused.Path);
+        Assert.Equal("placeholder", reader.StateOf("unsent.txt"));
+        Assert.Equal(0, reader.LengthOf("unsent.txt"));
+    }
+
+    [Fact]
     public async Task A_download_of_the_newest_version_is_not_thrown_away_when_the_feed_announces_that_same_version_during_it()
     {
         await CreateOnAAsync("doc.bin", 200_000);

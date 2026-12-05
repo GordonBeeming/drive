@@ -221,7 +221,7 @@ public sealed class ReviewTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var (a, mount) = await StartAsync();
         var b = await TestUser.CreateAsync(factory);
         await a.ShareAsync(mount, b, MountRole.Writer);
-        var file = await a.CreateNodeAsync(mount, mount.RootNodeId, "f");
+        var file = await a.CreateFileAsync(mount, mount.RootNodeId, "f");
         await a.LeaseAsync(file.Id);
         var head = (await a.ChangesAsync(mount.Id, 0)).HeadSeq;
 
@@ -379,10 +379,10 @@ public sealed class ReviewTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var (owner, mount) = await StartAsync();
         var writer = await TestUser.CreateAsync(factory);
         await owner.ShareAsync(mount, writer, MountRole.Writer);
-        var file = await owner.CreateNodeAsync(mount, mount.RootNodeId, "f");
+        var file = await owner.CreateFileAsync(mount, mount.RootNodeId, "f");
         await writer.LeaseAsync(file.Id);
         var upload = NewUpload(node: file.Id);
-        await writer.Client.PostAsync<DeclareIntentResponse>(Routes.NodeIntent(file.Id), upload.Intent());
+        await writer.Client.PostAsync<DeclareIntentResponse>(Routes.NodeIntent(file.Id), upload.Intent(baseVersion: 1));
         var head = (await owner.ChangesAsync(mount.Id, 0, 200)).HeadSeq;
 
         if (remove)

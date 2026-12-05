@@ -24,7 +24,14 @@ public sealed class SharingTests(E2EHost host)
 
         var content = await CreateOnAAsync(s, "notes/today.txt");
 
-        await Waiting.UntilAsync(() => s.B.Exists("notes/today.txt"), "the placeholder on b", context: s.B.Context);
+        // The placeholder is on disk a moment before b's engine stores its node, so the engine's answer is waited for.
+        await Waiting.UntilAsync(() => s.B.StateOf("notes/today.txt") == "placeholder", "the placeholder on b", context: s.B.Context);
+
+        // The node is created by a's declare and its version comes with the commit, a later change on b's feed, so b
+        // shows the placeholder without a size for a moment. Opening it then is refused as a pending upload (the node
+        // and a's declared lease are made together), never answered with an empty file.
+        await Waiting.UntilAsync(
+            () => s.B.Daemon.GetStatus(null, s.B.PathOf("notes/today.txt")).Path?.Size == content.Length, "the version's size on b", context: s.B.Context);
         Assert.Equal("placeholder", s.B.StateOf("notes/today.txt"));
         Assert.Equal(0, s.B.LengthOf("notes/today.txt"));
         Assert.Equal(content.Length, s.B.Daemon.GetStatus(null, s.B.PathOf("notes/today.txt")).Path?.Size);

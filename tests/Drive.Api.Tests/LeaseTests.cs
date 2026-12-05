@@ -12,25 +12,26 @@ public sealed class LeaseTests(ApiFactory factory) : IClassFixture<ApiFactory>
 {
     private sealed record Setup(TestUser A, TestUser B, MountInfo Mount, NodeInfo File);
 
-    /// <summary>A owns the mount; B is a writer on it. The file starts with no lease.</summary>
+    /// <summary>A owns the mount; B is a writer on it. The file has a first version and starts with no lease.</summary>
     private async Task<Setup> StartAsync(MountRole bRole = MountRole.Writer)
     {
         var a = await TestUser.CreateAsync(factory);
         var b = await TestUser.CreateAsync(factory);
         var mount = await a.CreateMountAsync();
         await a.ShareAsync(mount, b, bRole);
-        var file = await a.CreateNodeAsync(mount, mount.RootNodeId, "f.txt");
+        var file = await a.CreateFileAsync(mount, mount.RootNodeId, "f.txt");
         return new Setup(a, b, mount, file);
     }
 
-    private static Task<UploadSessionId> DeclareAsync(TestUser who, NodeInfo file, byte[] content, long baseVersion = 0)
+    private static async Task<UploadSessionId> DeclareAsync(TestUser who, NodeInfo file, byte[] content)
     {
         var id = UploadSessionId.New();
         var parts = TestUser.Split(content, 1024);
-        return who.Client.PostAsync<DeclareIntentResponse>(
-                Routes.NodeIntent(file.Id),
-                new DeclareIntentRequest(id, baseVersion, ContentHash.Compute(content), content.Length, parts.Select(p => p.Ref).ToList()))
-            .ContinueWith(_ => id, TaskScheduler.Default);
+        var current = await who.Client.GetAsync<NodeInfo>(Routes.Node(file.Id));
+        await who.Client.PostAsync<DeclareIntentResponse>(
+            Routes.NodeIntent(file.Id),
+            new DeclareIntentRequest(id, current.Version?.Number ?? 0, ContentHash.Compute(content), content.Length, parts.Select(p => p.Ref).ToList()));
+        return id;
     }
 
     [Fact]
@@ -41,7 +42,7 @@ public sealed class LeaseTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var first = await s.A.LeaseAsync(s.File.Id);
         Assert.Equal(s.A.DeviceId, first.DeviceId);
         Assert.Equal(LeaseState.Held, first.State);
-        Assert.Null(first.Version);
+        Assert.Equal(1, first.Version?.Number);
         Assert.Null(first.PreviousHolder);
         Assert.Equal(factory.Clock.GetUtcNow().AddHours(24), first.ExpiresAt);
 
@@ -110,7 +111,7 @@ public sealed class LeaseTests(ApiFactory factory) : IClassFixture<ApiFactory>
 
         var taken = await s.B.LeaseAsync(s.File.Id);
         Assert.Equal(s.A.DeviceId, taken.PreviousHolder);
-        Assert.Equal(1, taken.Version!.Number);
+        Assert.Equal(2, taken.Version!.Number);
     }
 
     [Fact]
@@ -231,8 +232,8 @@ public sealed class LeaseTests(ApiFactory factory) : IClassFixture<ApiFactory>
     public async Task A_batch_answers_per_node_in_request_order()
     {
         var s = await StartAsync();
-        var free = await s.A.CreateNodeAsync(s.Mount, s.Mount.RootNodeId, "free");
-        var pending = await s.A.CreateNodeAsync(s.Mount, s.Mount.RootNodeId, "pending");
+        var free = await s.A.CreateFileAsync(s.Mount, s.Mount.RootNodeId, "free");
+        var pending = await s.A.CreateFileAsync(s.Mount, s.Mount.RootNodeId, "pending");
         var folder = await s.A.CreateNodeAsync(s.Mount, s.Mount.RootNodeId, "dir", NodeKind.Folder);
         await s.A.LeaseAsync(pending.Id);
         await DeclareAsync(s.A, pending, TestUser.RandomBytes(10));
@@ -273,7 +274,7 @@ public sealed class LeaseTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var files = new List<NodeInfo>();
         for (var i = 0; i < 5; i++)
         {
-            files.Add(await s.A.CreateNodeAsync(s.Mount, s.Mount.RootNodeId, $"f{i}"));
+            files.Add(await s.A.CreateFileAsync(s.Mount, s.Mount.RootNodeId, $"f{i}"));
             await s.A.LeaseAsync(files[i].Id);
         }
 

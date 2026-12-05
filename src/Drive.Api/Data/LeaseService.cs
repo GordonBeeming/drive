@@ -12,7 +12,7 @@ namespace Drive.Api.Data;
 public sealed record LeaseOutcome(Guid NodeId, LeaseInfo? Lease, string? ErrorCode);
 
 /// <summary>The part of a node a lease decision needs.</summary>
-public sealed record NodeLite(Guid Id, NodeKind Kind, Guid? CurrentVersionId, long CurrentVersionNumber, long LeaseGeneration);
+public sealed record NodeLite(Guid Id, NodeKind Kind, Guid? CurrentVersionId, long CurrentVersionNumber, long LeaseGeneration, Guid? CreatedByDeviceId);
 
 /// <summary>Nodes, leases and versions loaded once so a batch decides every item from memory.</summary>
 public sealed class LeaseWorkset
@@ -28,6 +28,9 @@ public sealed class LeaseWorkset
 
     /// <summary>Sessions of leases taken over after they lapsed, to be expired in one statement.</summary>
     public HashSet<Guid> SessionsToExpire { get; } = [];
+
+    /// <summary>Files with no recorded maker that a device claimed by declaring an upload, to be written in one statement.</summary>
+    public Dictionary<Guid, Guid> MakersClaimed { get; } = [];
 }
 
 /// <summary>
@@ -42,7 +45,7 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
         var set = new LeaseWorkset();
         foreach (var n in await txn.Db.Nodes
             .Where(n => ids.Contains(n.Id) && n.MountId == txn.MountId && n.DeletedAt == null)
-            .Select(n => new NodeLite(n.Id, n.Kind, n.CurrentVersionId, n.CurrentVersionNumber, n.LeaseGeneration))
+            .Select(n => new NodeLite(n.Id, n.Kind, n.CurrentVersionId, n.CurrentVersionNumber, n.LeaseGeneration, n.CreatedByDeviceId))
             .ToListAsync(ct).ConfigureAwait(false))
         {
             set.Nodes[n.Id] = n;
@@ -94,6 +97,18 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
                 JOIN OPENJSON({json}) WITH (id uniqueidentifier '$.id', g bigint '$.g') AS j ON n.Id = j.id
                 """, ct).ConfigureAwait(false);
             set.GenerationChanges.Clear();
+        }
+
+        if (set.MakersClaimed.Count > 0)
+        {
+            var json = System.Text.Json.JsonSerializer.Serialize(set.MakersClaimed.Select(c => new { id = c.Key, d = c.Value }));
+            await txn.Db.Database.ExecuteSqlAsync($"""
+                UPDATE n SET CreatedByDeviceId = j.d
+                FROM Nodes n
+                JOIN OPENJSON({json}) WITH (id uniqueidentifier '$.id', d uniqueidentifier '$.d') AS j ON n.Id = j.id
+                WHERE n.CreatedByDeviceId IS NULL
+                """, ct).ConfigureAwait(false);
+            set.MakersClaimed.Clear();
         }
 
         if (set.SessionsToExpire.Count > 0)
@@ -168,8 +183,11 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
         return results;
     }
 
-    /// <summary>Grants, renews or takes the lease on one node of the workset, writing a <c>LeaseRevoked</c> when it is taken.</summary>
-    public LeaseOutcome GrantOne(MountTxn txn, LeaseWorkset set, Guid nodeId, Guid deviceId)
+    /// <summary>
+    /// Grants, renews or takes the lease on one node of the workset, writing a <c>LeaseRevoked</c> when it is taken.
+    /// <paramref name="declaring"/> says the lease is wanted to upload content, not to read it.
+    /// </summary>
+    public LeaseOutcome GrantOne(MountTxn txn, LeaseWorkset set, Guid nodeId, Guid deviceId, bool declaring = false)
     {
         if (!set.Nodes.TryGetValue(nodeId, out var node))
         {
@@ -184,6 +202,30 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
         var expires = txn.Now.AddHours(options.Value.LeaseHours);
         Guid? previous = null;
         set.Leases.TryGetValue(nodeId, out var lease);
+
+        if (node.CurrentVersionId is null && node.CreatedByDeviceId != deviceId
+            && !(node.CreatedByDeviceId is null && lease?.DeviceId == deviceId))
+        {
+            // A file with no version yet has its content only on the device that made it. Anyone else granted the lease
+            // would be handed an empty file in place of content that is on its way, and would take the lease from under
+            // that upload. It waits as for a declared upload, whatever state the maker's lease is in (held after an
+            // aborted session, lapsed, unlocked or swept); deleting the file is always open to a writer. Only where the
+            // maker is unknown does a device that already holds the lease keep it, as the likeliest maker; a lease another
+            // device was given before makers were recorded is not renewed into a grant here.
+            //
+            // When the maker could not be recorded, the first device to declare an upload while nobody holds a live lease
+            // becomes the maker: it brings content, so nothing empty is handed out, and the maker's own retry is not shut
+            // out after its lease has gone. Asking only to read is still refused.
+            var claimable = declaring && node.CreatedByDeviceId is null && (lease is null || lease.ExpiresAt <= txn.Now);
+            if (!claimable)
+            {
+                return new LeaseOutcome(nodeId, null, ErrorCodes.PendingUpload);
+            }
+
+            set.MakersClaimed[nodeId] = deviceId;
+            node = node with { CreatedByDeviceId = deviceId };
+            set.Nodes[nodeId] = node;
+        }
 
         long generation = Math.Max(node.LeaseGeneration, 1);
         if (lease is null)
