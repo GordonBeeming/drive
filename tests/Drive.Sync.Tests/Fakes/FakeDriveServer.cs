@@ -986,7 +986,8 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
         }
 
         DeviceId? previous = null;
-        if (n.Versions.Count == 0 && n.CreatedBy != Device && !(m.Leases.TryGetValue(n.Id, out var own) && own.Device == Device))
+        if (n.Versions.Count == 0 && n.CreatedBy != Device
+            && !(n.CreatedBy is null && m.Leases.TryGetValue(n.Id, out var own) && own.Device == Device))
         {
             // As the API: a file with no version yet is leased only to the device that made it, and one whose maker was
             // never recorded goes to the first device to declare an upload while nobody holds a live lease.
@@ -1100,6 +1101,12 @@ public sealed class FakeDriveApi(FakeDriveServer server, DeviceId device) : IDri
 
                 return new DeclareIntentResponse(
                     existing.Id, DateTimeOffset.UtcNow.AddHours(DriveLimits.IntentExpiryHours), Missing(m, existing));
+            }
+
+            if (n.Versions.Count == 0 && n.CreatedBy is { } maker && maker != Device)
+            {
+                // As the API: a file with no version is its maker's to upload, whoever holds its lease.
+                throw FakeDriveServer.Problem(ErrorCodes.PendingUpload);
             }
 
             var current = n.Versions.Count == 0 ? 0 : n.Versions[^1].Info.Number;

@@ -203,13 +203,15 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
         Guid? previous = null;
         set.Leases.TryGetValue(nodeId, out var lease);
 
-        if (node.CurrentVersionId is null && node.CreatedByDeviceId != deviceId && lease?.DeviceId != deviceId)
+        if (node.CurrentVersionId is null && node.CreatedByDeviceId != deviceId
+            && !(node.CreatedByDeviceId is null && lease?.DeviceId == deviceId))
         {
             // A file with no version yet has its content only on the device that made it. Anyone else granted the lease
             // would be handed an empty file in place of content that is on its way, and would take the lease from under
             // that upload. It waits as for a declared upload, whatever state the maker's lease is in (held after an
-            // aborted session, lapsed, unlocked or swept); deleting the file is always open to a writer. A device that
-            // already holds the lease keeps it.
+            // aborted session, lapsed, unlocked or swept); deleting the file is always open to a writer. Only where the
+            // maker is unknown does a device that already holds the lease keep it, as the likeliest maker; a lease another
+            // device was given before makers were recorded is not renewed into a grant here.
             //
             // When the maker could not be recorded, the first device to declare an upload while nobody holds a live lease
             // becomes the maker: it brings content, so nothing empty is handed out, and the maker's own retry is not shut

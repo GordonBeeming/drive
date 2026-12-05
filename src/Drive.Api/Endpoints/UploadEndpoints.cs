@@ -64,6 +64,13 @@ public static class UploadEndpoints
                 throw new ApiException(ErrorCodes.LeaseNotHeld, "This device does not hold the lease.");
             }
 
+            if (node.CurrentVersionId is null && node.CreatedByDeviceId is { } maker && maker != device)
+            {
+                // As the batch declare: a file with no version is the maker's to upload, even to a device that was given
+                // its lease before makers were recorded.
+                throw new ApiException(ErrorCodes.PendingUpload, "Another device has an upload pending for this file.");
+            }
+
             if (node.CurrentVersionNumber != request.BaseVersion)
             {
                 throw new ApiException(ErrorCodes.VersionConflict, "The file changed since its base version.");

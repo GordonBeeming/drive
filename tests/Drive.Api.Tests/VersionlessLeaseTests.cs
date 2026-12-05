@@ -135,6 +135,31 @@ public sealed class VersionlessLeaseTests(ApiFactory factory) : IClassFixture<Ap
     }
 
     [Fact]
+    public async Task A_lease_another_device_was_given_before_makers_were_recorded_is_not_granted_again_and_the_maker_takes_it()
+    {
+        // The file was upgraded with its maker recorded, but under the old rules another device had been given its lease.
+        var s = await StartAsync();
+        await s.A.LeaseAsync(s.File.Id);
+        await factory.ExecuteAsync($"UPDATE Leases SET DeviceId = '{s.B.DeviceId.Value}' WHERE NodeId = '{s.File.Id.Value}'");
+        Assert.Equal(s.A.DeviceId.Value, factory.WithDb(db => db.Nodes.Single(n => n.Id == s.File.Id.Value).CreatedByDeviceId));
+
+        await AssertRefusedEverywhereAsync(s);
+        var content = TestUser.RandomBytes(500);
+        await s.B.Client.ExpectAsync(
+            HttpMethod.Post, Routes.NodeIntent(s.File.Id), 409, ErrorCodes.PendingUpload,
+            new DeclareIntentRequest(UploadSessionId.New(), 0, ContentHash.Compute(content), content.Length, TestUser.Split(content, 1024).Select(p => p.Ref).ToList()));
+        Assert.Equal(s.B.DeviceId.Value, factory.WithDb(db => db.Leases.Single(l => l.NodeId == s.File.Id.Value).DeviceId));
+
+        // The maker takes it back and uploads; B is told it lost the lease, and its renewal is refused from then on.
+        var taken = await s.A.LeaseAsync(s.File.Id);
+        Assert.Equal(s.A.DeviceId, taken.DeviceId);
+        Assert.Equal(s.B.DeviceId, taken.PreviousHolder);
+        var renewal = await s.B.Client.PostAsync<RenewLeaseItem>(Routes.NodeLeaseRenew(s.File.Id), new RenewLeaseRequest(taken.Generation - 1));
+        Assert.Equal(ErrorCodes.LeaseTaken, renewal.ErrorCode);
+        Assert.Equal(1, (await s.A.UploadAsync(s.File, s.Content, lease: false)).Commit.Version.Number);
+    }
+
+    [Fact]
     public async Task A_maker_never_recorded_whose_lease_has_gone_takes_the_file_back_by_declaring_its_upload()
     {
         // Made by an API revision that does not record makers, after the backfill ran; the maker's upload then stalled
