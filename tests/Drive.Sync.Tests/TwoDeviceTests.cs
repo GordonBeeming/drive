@@ -251,6 +251,50 @@ public sealed class TwoDeviceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_lease_taken_just_as_a_refused_upload_goes_back_to_dirty_still_ends_in_a_conflict_copy()
+    {
+        var makerId = Drive.Contracts.DeviceId.New();
+        var maker = _server.CreateClient(makerId);
+        var node = await maker.CreateNodeAsync(
+            _mount.Id, new Drive.Contracts.Nodes.CreateNodeRequest(Drive.Contracts.NodeId.New(), _mount.RootNodeId, "reset.txt", Drive.Contracts.Nodes.NodeKind.File),
+            CancellationToken.None);
+        await TestDevice.EventuallyAsync(() => StateOf(_b, "reset.txt") == "placeholder", "the placeholder on b");
+        _server.WithNode(node.Id, (_, n) => n.CreatedBy = _b.Id);
+        await _b.Daemon.PullAsync(null, _b.PathOf("reset.txt"), true, CancellationToken.None);
+        _server.WithNode(node.Id, (_, n) => n.CreatedBy = makerId);
+        var engine = _b.Daemon.EngineFor(_mount.Id.ToString());
+
+        // b's declare is refused as pending. Just before its upload goes back to dirty, the maker takes the lease and b
+        // reads that from its feed, which marks the uploading row.
+        var held = 0;
+        engine.BeforeIdleReset = id =>
+        {
+            if (id != node.Id || Interlocked.Exchange(ref held, 1) != 0)
+            {
+                return;
+            }
+
+            Task.Run(async () =>
+            {
+                await maker.RequestLeaseAsync(node.Id, CancellationToken.None);
+                var head = _server.HeadSeq(_mount.Id);
+                await TestDevice.EventuallyAsync(() => _b.Daemon.GetStatus(null, null).Mounts[0].Cursor >= head, "b to read the lease change");
+            }).GetAwaiter().GetResult();
+        };
+        var edit = TestDevice.Random(650, seed: 11);
+        File.WriteAllBytes(_b.PathOf("reset.txt"), edit);
+
+        string? copy = null;
+        await TestDevice.EventuallyAsync(
+            () => (copy = Directory.GetFiles(_b.Root, "reset (conflict b *).txt").Select(Path.GetFileName).FirstOrDefault()) is not null
+                && _server.Find(_mount.Id, copy!)?.Version?.Number == 1,
+            "b's edit to go up as a conflict copy");
+        Assert.Equal(1, held);
+        Assert.Equal(edit, _server.ReadFile(_mount.Id, copy!));
+        Assert.Equal(makerId, _server.LeaseHolder(_mount.Id, "reset.txt"));
+    }
+
+    [Fact]
     public async Task A_reader_is_not_handed_an_empty_file_for_a_file_with_no_version()
     {
         await using var reader = await TestDevice.StartAsync(_server, "reader", role: MountRole.Reader);

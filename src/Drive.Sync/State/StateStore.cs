@@ -474,6 +474,20 @@ internal sealed class StateStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Puts an uploading file back to dirty, unless its row carries <paramref name="keepAux"/>, in one statement so a
+    /// mark written by another caller cannot fall between the look and the change.
+    /// </summary>
+    public void ResetUploadingToDirtyUnless(MountId mountId, NodeId nodeId, string keepAux)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "UPDATE nodes SET state = @dirty, aux = NULL WHERE mount_id = @m AND node_id = @n AND state = @uploading AND (aux IS NULL OR aux <> @keep)",
+                ("dirty", (long)NodeState.Dirty), ("uploading", (long)NodeState.Uploading), ("keep", keepAux), ("m", mountId), ("n", nodeId));
+        }
+    }
+
     public void SetContent(MountId mountId, NodeId nodeId, NodeState state, VersionId? versionId, long versionNumber, ContentHash hash, long size, long lastAccessMs)
     {
         lock (_gate)

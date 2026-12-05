@@ -435,17 +435,37 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     /// generation, and that a grant happened at all, because a grant of the lease this device already holds carries the
     /// same generation and only the count tells it from no grant.
     /// </summary>
-    private void NoteGranted(NodeId nodeId, LeaseInfo? lease)
+    /// <returns>The file's grant count with this grant included (0 when there was no grant), which names the grant.</returns>
+    private long NoteGranted(NodeId nodeId, LeaseInfo? lease)
     {
         if (lease is null)
         {
-            return;
+            return 0;
         }
 
-        _grants.AddOrUpdate(nodeId, 1, (_, count) => count + 1);
+        var count = _grants.AddOrUpdate(nodeId, 1, (_, previous) => previous + 1);
         if (lease.Generation > 0)
         {
             Store.SetLeaseGeneration(MountId, nodeId, lease.Generation);
+        }
+
+        return count;
+    }
+
+    /// <summary>
+    /// How many hydrations of each file are under way or about to be (an open, a queued download), from before they ask
+    /// for the lease until they finish: a grant one of them may still need is never released from under it.
+    /// </summary>
+    private readonly ConcurrentDictionary<NodeId, int> _leaseUsers = new();
+
+    private void BeginLeaseUse(NodeId nodeId) => _leaseUsers.AddOrUpdate(nodeId, 1, (_, n) => n + 1);
+
+    private void EndLeaseUse(NodeId nodeId)
+    {
+        var left = _leaseUsers.AddOrUpdate(nodeId, 0, (_, n) => n - 1);
+        if (left <= 0)
+        {
+            _leaseUsers.TryRemove(new KeyValuePair<NodeId, int>(nodeId, left));
         }
     }
 }
