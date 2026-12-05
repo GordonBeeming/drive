@@ -116,6 +116,45 @@ public sealed class TwoDeviceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_new_file_shown_before_its_first_version_is_never_opened_as_an_empty_file()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocked = 0;
+        _server.Hook = async (device, call, ct) =>
+        {
+            if (device == _a.Id && call == "CommitUploadsAsync")
+            {
+                Interlocked.Increment(ref blocked);
+                await gate.Task.WaitAsync(ct);
+            }
+        };
+        var content = TestDevice.Random(20_000);
+
+        _a.Write("fresh.txt", content);
+        await TestDevice.EventuallyAsync(() => Volatile.Read(ref blocked) > 0, "a to declare and start committing");
+
+        // b knows the node from its creation and has no version for it yet.
+        await TestDevice.EventuallyAsync(() => StateOf(_b, "fresh.txt") == "placeholder", "the placeholder on b");
+        var shown = _b.Daemon.GetStatus(null, _b.PathOf("fresh.txt")).Path;
+        Assert.Equal(0, shown?.Version);
+        Assert.Equal(0, shown?.Size);
+
+        // The node was made together with a's declared lease, so an open on b is told to wait, not handed an empty file.
+        var refused = await Assert.ThrowsAsync<PendingUploadException>(
+            () => _b.Daemon.PullAsync(null, _b.PathOf("fresh.txt"), true, CancellationToken.None));
+        Assert.Equal("fresh.txt", refused.Path);
+        Assert.Equal("placeholder", StateOf(_b, "fresh.txt"));
+        Assert.Equal(0, _b.LengthOf("fresh.txt"));
+        Assert.Equal(_a.Id, _server.LeaseHolder(_mount.Id, "fresh.txt"));
+
+        gate.SetResult();
+        await TestDevice.EventuallyAsync(
+            () => _b.Daemon.GetStatus(null, _b.PathOf("fresh.txt")).Path?.Size == content.Length, "the version's size on b");
+        await _b.Daemon.PullAsync(null, _b.PathOf("fresh.txt"), true, CancellationToken.None);
+        Assert.Equal(content, _b.Read("fresh.txt"));
+    }
+
+    [Fact]
     public async Task A_download_of_the_newest_version_is_not_thrown_away_when_the_feed_announces_that_same_version_during_it()
     {
         await CreateOnAAsync("doc.bin", 200_000);
