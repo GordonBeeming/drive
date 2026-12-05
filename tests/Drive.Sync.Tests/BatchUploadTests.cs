@@ -72,7 +72,10 @@ public sealed class BatchUploadTests
     {
         var server = new FakeDriveServer();
         var mount = server.CreateMount("dupes");
-        await using var device = await TestDevice.StartAsync(server, "a", tweak: o => o.QuietPeriod = TimeSpan.FromMilliseconds(400));
+        // The copies are ready together when all twenty are queued before the first is due. The scan that queues them can
+        // take longer than any quiet period on a busy machine, so the quiet period ends only when the device's clock is
+        // moved on, after the last one is queued.
+        await using var device = await TestDevice.StartAsync(server, "a", tweak: o => o.QuietPeriod = TimeSpan.FromHours(1));
         var content = TestDevice.Random(3 * 1024 * 1024);
         for (var i = 0; i < 20; i++)
         {
@@ -80,6 +83,9 @@ public sealed class BatchUploadTests
         }
 
         await device.AttachAsync(mount);
+        await TestDevice.EventuallyAsync(() => device.Daemon.GetStatus(null, null).Mounts[0].QueueDepth == 20, "all twenty copies to be queued");
+        Assert.Equal(0, server.Commits);
+        device.Clock.Advance(TimeSpan.FromHours(2));
 
         await TestDevice.EventuallyAsync(() => server.Commits == 20, "all twenty copies to be committed", seconds: 60);
         Assert.Equal(content.Length, server.ChunkBytesReceived);

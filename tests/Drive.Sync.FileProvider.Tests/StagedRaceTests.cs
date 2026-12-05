@@ -74,11 +74,11 @@ public sealed class StagedRaceTests(MountFixture mount) : IClassFixture<MountFix
     {
         var (item, name) = await CleanFileAsync("evict-race.txt", TestDevice.Random(1500, 65));
         var delivered = TestDevice.Random(1600, 66);
-        mount.System.DuringEvict = async () =>
+        mount.System.DuringEvict = (item.Id, async () =>
         {
             mount.System.DuringEvict = null;
             await mount.Extension.ModifyContentsAsync(item.Id, delivered, item.ContentVersion, Now());
-        };
+        });
         try
         {
             await Assert.ThrowsAsync<ConcurrentEditException>(() => mount.Adapter.EvictAsync(

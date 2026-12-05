@@ -165,15 +165,15 @@ public sealed class SaveSafetyTests(MountFixture mount) : IClassFixture<MountFix
     [Fact]
     public async Task Evicting_a_file_that_was_saved_since_its_last_upload_is_refused_and_keeps_the_save()
     {
-        var (_, name) = await CleanFileAsync("saved-late.txt", TestDevice.Random(1200, 33));
+        var (item, name) = await CleanFileAsync("saved-late.txt", TestDevice.Random(1200, 33));
         var saved = TestDevice.Random(1250, 34);
         await File.WriteAllBytesAsync(mount.System.FullPath(name), saved);
-        var evictions = mount.System.Evictions.Count;
 
         await Assert.ThrowsAsync<ConcurrentEditException>(() => mount.Adapter.EvictAsync(
             new Drive.Sync.Platform.PlaceholderSpec(name, Drive.Contracts.Nodes.NodeKind.File, 1200, 1), CancellationToken.None));
 
-        Assert.Equal(evictions, mount.System.Evictions.Count);
+        // Only this file's evictions count: other tests on the shared mount evict their own files meanwhile.
+        Assert.DoesNotContain(item.Id, mount.System.EvictionsSnapshot());
         Assert.Equal(saved, await File.ReadAllBytesAsync(mount.System.FullPath(name)));
     }
 

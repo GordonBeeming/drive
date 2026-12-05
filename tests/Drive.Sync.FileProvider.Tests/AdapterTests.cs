@@ -285,14 +285,15 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
         File.WriteAllBytes(mount.System.FullPath("edit.txt"), edited);
         await mount.Adapter.PollNowAsync();
         await Wait.UntilAsync(() => mount.ServerVersion("edit.txt") == 2, "the edit on the server");
-        var uploads = mount.Server.Commits;
 
         var reply = await Extension.ModifyContentsAsync(item.Id, edited);
         await Task.Delay(700);
 
         Assert.Equal(edited, mount.Server.ReadFile(mount.Mount.Id, "edit.txt"));
+
+        // The file's own version says whether it was committed again; the server's commit count is shared with every
+        // other test on this mount and moves with their leftover uploads.
         Assert.Equal(2, mount.ServerVersion("edit.txt"));
-        Assert.Equal(uploads, mount.Server.Commits);
         Assert.Equal(item.Id, reply.Id);
     }
 
@@ -573,7 +574,7 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
             () => mount.Ours.GetStatus(null, Path.Combine(mount.LinkPath, "midway.txt")).Path?.State == "hot", "midway.txt to be hot");
 
         // The poll sees the file emptied but still holding content, as a system that evicts in two steps would show it.
-        mount.System.BetweenEvictSteps = () => mount.Adapter.PollNowAsync();
+        mount.System.BetweenEvictSteps = (mount.ItemId("midway.txt"), () => mount.Adapter.PollNowAsync());
         Drive.Sync.Control.EvictResult result;
         try
         {
@@ -601,12 +602,12 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
         var based = (await Extension.StatAsync(id)).Item?.ContentVersion ?? throw new InvalidDataException("No item.");
 
         var polled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        mount.System.BetweenEvictSteps = async () =>
+        mount.System.BetweenEvictSteps = (id, async () =>
         {
             mount.System.BetweenEvictSteps = null;
             await mount.Adapter.PollNowAsync();
             polled.TrySetResult();
-        };
+        });
         try
         {
             await mount.Server.SeedFileAsync(mount.Mount.Id, "newer-midway.txt", TestDevice.Random(1600, 84), mount.Other.Id);
