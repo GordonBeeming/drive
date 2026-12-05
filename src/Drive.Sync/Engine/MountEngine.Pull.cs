@@ -27,16 +27,25 @@ internal sealed partial class MountEngine
             return;
         }
 
+        // An eviction drops the downloads queued for a file it takes back to a placeholder: they were queued for a copy
+        // that has since been made, and running one now would bring back a file the user just made cold.
+        if (!Store.TransferExists(transfer.Id))
+        {
+            return;
+        }
+
         var lease = await AcquireLeaseAsync(node.NodeId, path, prefetched, ct).ConfigureAwait(false);
         await StepAsync("download:leased", ct).ConfigureAwait(false);
-        await HydrateAsync(node, path, lease, ct).ConfigureAwait(false);
+        await HydrateAsync(node, path, lease, ct, transfer.Id).ConfigureAwait(false);
+        await StepAsync("download:finished", ct).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Downloads the lease's version into a temp file, verifying every chunk and the whole file, then hands it to the
     /// adapter. Chunks the file's previous local content already has are copied from disk instead of fetched.
     /// </summary>
-    private async Task HydrateAsync(NodeRow node, string path, LeaseInfo lease, CancellationToken ct)
+    /// <remarks><paramref name="transferId"/> names the queued download this runs for; it is null for an open or a refresh.</remarks>
+    private async Task HydrateAsync(NodeRow node, string path, LeaseInfo lease, CancellationToken ct, long? transferId = null)
     {
         // One hydration of a file at a time: a pull and a queued download of the same file would otherwise both
         // write it, the second after the user had already started editing the first one's result.
@@ -50,7 +59,7 @@ internal sealed partial class MountEngine
                 return;
             }
 
-            await HydrateGuardedAsync(current, path, lease, ct).ConfigureAwait(false);
+            await HydrateGuardedAsync(current, path, lease, transferId, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -58,7 +67,7 @@ internal sealed partial class MountEngine
         }
     }
 
-    private async Task HydrateGuardedAsync(NodeRow node, string path, LeaseInfo lease, CancellationToken ct)
+    private async Task HydrateGuardedAsync(NodeRow node, string path, LeaseInfo lease, long? transferId, CancellationToken ct)
     {
         var wasPlaceholder = node.State == NodeState.Placeholder;
         var version = lease.Version;
@@ -137,6 +146,18 @@ internal sealed partial class MountEngine
                 if (_revokedWhileBusy.TryRemove(node.NodeId, out _) | GrantRevoked(node.NodeId, lease))
                 {
                     // Another device took the file while it downloaded; what arrived is already stale.
+                    if (wasPlaceholder)
+                    {
+                        Store.SetState(MountId, node.NodeId, NodeState.Placeholder);
+                    }
+
+                    return;
+                }
+
+                if (transferId is { } id && !Store.TransferExists(id))
+                {
+                    // The file was opened, made local and evicted while this queued download waited; checked under the
+                    // tree lock, where the eviction drops the download, so the two cannot pass each other.
                     if (wasPlaceholder)
                     {
                         Store.SetState(MountId, node.NodeId, NodeState.Placeholder);
@@ -572,7 +593,10 @@ internal sealed partial class MountEngine
         var done = await WithTreeLockAsync(async () =>
         {
             var row = Store.GetNode(MountId, nodeId);
-            if (row is not { State: NodeState.Hot, Kind: NodeKind.File } || Store.ListTransfersForNode(MountId, nodeId).Count > 0)
+            // Only work that carries a change of this device's (an upload, a rename, a delete) keeps the copy. A download
+            // still queued for a hot file was queued while it was a placeholder, for the copy that is now here.
+            if (row is not { State: NodeState.Hot, Kind: NodeKind.File }
+                || Store.ListTransfersForNode(MountId, nodeId).Any(t => t.Kind != TransferKind.Download))
             {
                 return false;
             }
@@ -628,6 +652,7 @@ internal sealed partial class MountEngine
             {
                 Store.SetState(MountId, nodeId, NodeState.Placeholder);
                 Store.ReplaceChunks(MountId, nodeId, []);
+                Store.DeleteTransfers(MountId, nodeId, TransferKind.Download);
             });
             return true;
         }, ct).ConfigureAwait(false);

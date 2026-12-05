@@ -964,6 +964,27 @@ internal sealed class StateStore : IDisposable
         }
     }
 
+    /// <summary>Deletes a node's transfers of one kind whatever their state, running ones included.</summary>
+    public void DeleteTransfers(MountId mountId, NodeId nodeId, TransferKind kind)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "DELETE FROM transfers WHERE mount_id = @m AND node_id = @n AND kind = @k",
+                ("m", mountId), ("n", nodeId), ("k", (long)kind));
+        }
+    }
+
+    /// <summary>Whether a transfer is still on the queue (waiting, running or failed).</summary>
+    public bool TransferExists(long transferId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT COUNT(*) FROM transfers WHERE id = @i", ("i", transferId));
+            return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) > 0;
+        }
+    }
+
     /// <summary>Deletes and renames still waiting or running, other than <paramref name="exceptTransferId"/>.</summary>
     public long CountPendingTreeOps(MountId mountId, long exceptTransferId)
     {
