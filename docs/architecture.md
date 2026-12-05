@@ -193,7 +193,9 @@ not try it again; changing the file, deleting it, `drive retry`, or the device b
 
 Renames reach the server in the order they were made. A rename whose name is still taken after waiting once for a
 queued rename or delete that should free it moves its node to a stand-in name on the server first, which breaks a
-cycle such as a swap of two names through a third.
+cycle such as a swap of two names through a third. Until a rename made on this device has reached the server (or failed
+for good), what the server says about that node's name (a creation change read late, a listing of the tree) does not
+move it back.
 
 ## Known behaviours
 
