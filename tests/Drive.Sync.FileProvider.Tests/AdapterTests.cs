@@ -626,6 +626,88 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
     }
 
     [Fact]
+    public async Task A_watcher_look_that_starts_just_before_an_eviction_and_reads_the_emptied_file_does_not_stop_it()
+    {
+        await mount.SeedAsync("look-evict.txt", 700, 12);
+        await mount.WaitForPlaceholderAsync("look-evict.txt");
+        var id = mount.ItemId("look-evict.txt");
+        await mount.System.DownloadAsync(id);
+        await Wait.UntilAsync(
+            () => mount.Ours.GetStatus(null, Path.Combine(mount.LinkPath, "look-evict.txt")).Path?.State == "hot", "look-evict.txt to be hot");
+
+        // A look at the file passes its check that the system is not busy with it, and is held there. The system then
+        // starts to evict, the file is emptied but still marked as holding content, and the look carries on from there.
+        var looking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var carryOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = 0;
+        mount.Adapter.BeforeWatchedLook = async item =>
+        {
+            if (item == id && Interlocked.Exchange(ref held, 1) == 0)
+            {
+                looking.TrySetResult();
+                await carryOn.Task;
+            }
+        };
+        Task? look = null;
+        mount.System.BetweenEvictSteps = (id, async () =>
+        {
+            carryOn.TrySetResult();
+            await (look ?? Task.CompletedTask);
+        });
+        Drive.Sync.Control.EvictResult result;
+        try
+        {
+            look = mount.Adapter.OnWatchedPathAsync("look-evict.txt", CancellationToken.None);
+            await looking.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            result = await mount.Ours.EvictAsync(null, Path.Combine(mount.LinkPath, "look-evict.txt"), CancellationToken.None);
+        }
+        finally
+        {
+            mount.System.BetweenEvictSteps = null;
+            mount.Adapter.BeforeWatchedLook = null;
+            carryOn.TrySetResult();
+        }
+
+        await look;
+        Assert.Equal(1, result.Evicted);
+        Assert.True(mount.System.IsDataless("look-evict.txt"));
+    }
+
+    [Fact]
+    public async Task An_edit_seen_just_as_the_system_is_asked_to_download_the_file_is_still_uploaded()
+    {
+        var item = await UserCreatesAsync(WireIds.Root, string.Empty, "edit-busy.txt", TestDevice.Random(900, 13));
+        await Wait.UntilAsync(() => mount.ServerVersion("edit-busy.txt") == 1, "edit-busy.txt on the server");
+        await Wait.UntilAsync(
+            () => mount.Ours.GetStatus(null, Path.Combine(mount.LinkPath, "edit-busy.txt")).Path?.State == "hot", "edit-busy.txt to be clean");
+
+        // The first look at the user's edit has read it when the system is asked to download the file; that request
+        // then fails and leaves the file as the user saved it.
+        var begun = new TaskCompletionSource<IDisposable>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = 0;
+        mount.Adapter.AfterObservedRead = id =>
+        {
+            if (id == item.Id && Interlocked.Exchange(ref held, 1) == 0)
+            {
+                begun.TrySetResult(mount.Adapter.BeginSystemOperation([id]));
+            }
+        };
+        var edited = TestDevice.Random(950, 14);
+        try
+        {
+            File.WriteAllBytes(mount.System.FullPath("edit-busy.txt"), edited);
+            using var request = await begun.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            mount.Adapter.AfterObservedRead = null;
+        }
+
+        await Wait.UntilAsync(() => mount.ServerVersion("edit-busy.txt") == 2, "the edit on the server");
+        Assert.Equal(edited, mount.Server.ReadFile(mount.Mount.Id, "edit-busy.txt"));
+    }
+
+    [Fact]
     public async Task A_second_device_taking_a_file_evicts_it_here()
     {
         await mount.SeedAsync("taken.txt", 900, 3);

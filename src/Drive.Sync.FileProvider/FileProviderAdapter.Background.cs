@@ -525,10 +525,13 @@ public sealed partial class FileProviderAdapter
     /// </summary>
     private async Task CheckAgainstPendingAsync(ItemRow row, string full, DomainFileInfo info, string path, CancellationToken ct)
     {
+        var epoch = SystemEpochOf(row.Id);
         var diskHash = await ContentHash.OfFileAsync(full, ct).ConfigureAwait(false);
-        if (!StillAsSeen(new Source(full, info.Size, info.ModifiedTicks)) || IsSystemBusy(row.Id))
+        if (!StillAsSeen(new Source(full, info.Size, info.ModifiedTicks)))
         {
             // Read while the file was changing under the read: not a save, and the next pass looks at it again.
+            _tracked.TryRemove(path, out _);
+            TrackSoon(path);
             return;
         }
 
@@ -536,7 +539,7 @@ public sealed partial class FileProviderAdapter
         AfterPendingRead?.Invoke(diskHash);
         if (string.Equals(diskHash, row.CurrentHash, StringComparison.Ordinal))
         {
-            UpdateIfObserved(row, r => r with { HashedSize = info.Size, HashedTicks = info.ModifiedTicks });
+            PublishObservation(row, epoch, r => r with { HashedSize = info.Size, HashedTicks = info.ModifiedTicks });
             return;
         }
 
@@ -547,15 +550,22 @@ public sealed partial class FileProviderAdapter
 
         // A save the system delivered after the row was read replaced the staged copy this look is about; it is that
         // delivery's to upload, and the next poll compares the folder against it.
-        var replaced = UpdateIfObserved(row, r => r with
+        ItemRow? replaced = null;
+        if (!PublishObservation(row, epoch, r => replaced = r with
+            {
+                CurrentHash = diskHash,
+                Size = info.Size,
+                HashedSize = info.Size,
+                HashedTicks = info.ModifiedTicks,
+                StagedPath = null,
+                StagedKind = StagedKind.None,
+            }))
         {
-            CurrentHash = diskHash,
-            Size = info.Size,
-            HashedSize = info.Size,
-            HashedTicks = info.ModifiedTicks,
-            StagedPath = null,
-            StagedKind = StagedKind.None,
-        });
+            _tracked.TryRemove(path, out _);
+            TrackSoon(path);
+            return;
+        }
+
         if (replaced is null)
         {
             return;
@@ -692,6 +702,9 @@ public sealed partial class FileProviderAdapter
         }
     }
 
+    /// <summary>Test seam: runs after a watched path's busy check and before the file is looked at.</summary>
+    internal Func<string, Task>? BeforeWatchedLook { get; set; }
+
     /// <summary>
     /// A path in the domain folder changed. When the content of a file the system holds differs from what the
     /// engine last saw, tell the engine now instead of waiting for the system to report the edit.
@@ -718,6 +731,12 @@ public sealed partial class FileProviderAdapter
             return;
         }
 
+        // Tests use this to let the system start work on the file just after the check above.
+        if (BeforeWatchedLook is { } beforeLook)
+        {
+            await beforeLook(row.Id).ConfigureAwait(false);
+        }
+
         var full = LocalFile(_domainPath, path);
         if (_fs.Stat(full) is not { IsDirectory: false, IsDataless: false } info)
         {
@@ -732,12 +751,14 @@ public sealed partial class FileProviderAdapter
 
         var before = row.CurrentHash;
         var seen = new Source(full, info.Size, info.ModifiedTicks);
-        var hash = await CurrentHashAsync(row, seen, ct).ConfigureAwait(false);
+        var (hash, counts) = await ObserveHashAsync(row, seen, ct).ConfigureAwait(false);
 
-        // One sighting is an edit only if the file stayed as it was read, and nothing was asked of the system for it
-        // meanwhile; otherwise the next pass looks at it as it is then.
-        if (!StillAsSeen(seen) || IsSystemBusy(row.Id))
+        // A look that was set aside recorded nothing, so the next one still finds the difference and reports it; it is
+        // made from the file's next sighting, whether or not its size and time move again.
+        if (!counts)
         {
+            _tracked.TryRemove(path, out _);
+            TrackSoon(path);
             return;
         }
 
