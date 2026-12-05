@@ -77,6 +77,7 @@ public static class NodeEndpoints
                 NameKey = NodeNames.Key(name),
                 Kind = request.Kind,
                 CreatedAt = txn.Now,
+                CreatedByDeviceId = caller.Device,
                 UpdatedAt = txn.Now,
             };
             txn.Db.Nodes.Add(node);

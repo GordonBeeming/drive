@@ -67,6 +67,11 @@ is `400 limit_exceeded`.
 - Opening a cold file requests the lease. If it is free, or held by a device with no declared intent, it is granted, and the previous holder receives a `LeaseRevoked` change on its feed and evicts its copy.
 - Before uploading, the holder declares an intent with its base version. From then until the upload commits or the intent expires, other devices asking for the lease get `409 pending_upload` and their placeholder stays cold.
 - An intent expires after 24 hours without upload progress. An owner can also unlock the file.
+- A file with no committed version is leased only to the device that made it (recorded on the node). Any other device
+  gets `409 pending_upload`, whether the maker's intent is live, its session was aborted, its intent lapsed, an owner
+  unlocked the file or the sweep removed the lease, so no device is handed an empty file where content is on its way.
+  A reader, which takes no lease, is told the same. If the maker never comes back, any writer can delete the file (it
+  was seen at version 0), which frees the name.
 - A device that edited without the lease keeps its copy beside the file as `<name> (conflict <device> <date>)` and uploads it as a new file. The only copy of an edit is never destroyed.
 - A lease is never trusted from local state: a write always asks the server first. A declare whose answer shows that
   the lease passed through another device since this device's last grant (the answer names the previous holder, or

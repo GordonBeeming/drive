@@ -73,32 +73,33 @@ public sealed class ReviewThreeTests(ApiFactory factory) : IClassFixture<ApiFact
         var (a, mount) = await StartAsync();
         var b = await TestUser.CreateAsync(factory);
         await a.ShareAsync(mount, b, MountRole.Writer);
-        var file = await a.CreateNodeAsync(mount, mount.RootNodeId, "f");
+        var file = await a.CreateFileAsync(mount, mount.RootNodeId, "f");
 
+        // The first upload's grant was the file's first generation.
         var first = await a.LeaseAsync(file.Id);
-        Assert.Equal(1, first.Generation);
+        Assert.Equal(2, first.Generation);
         Assert.Null(first.PreviousHolder);
 
         // b takes the file while a is away; a then declares an edit without having heard of it.
         var taken = await b.LeaseAsync(file.Id);
-        Assert.Equal(2, taken.Generation);
+        Assert.Equal(3, taken.Generation);
         Assert.Equal(a.DeviceId, taken.PreviousHolder);
-        Assert.Equal(2, (await b.LeaseAsync(file.Id)).Generation);
+        Assert.Equal(3, (await b.LeaseAsync(file.Id)).Generation);
 
         var upload = NewUp(node: file.Id);
-        var declared = await Declare(a, mount, upload.Existing());
+        var declared = await Declare(a, mount, upload.Existing(baseVersion: 1));
         var lease = declared.Items[0].Lease!;
         Assert.Equal(b.DeviceId, lease.PreviousHolder);
-        Assert.Equal(3, lease.Generation);
+        Assert.Equal(4, lease.Generation);
         Assert.Equal(LeaseState.Declared, lease.State);
 
-        var replay = (await Declare(a, mount, upload.Existing())).Items[0].Lease!;
+        var replay = (await Declare(a, mount, upload.Existing(baseVersion: 1))).Items[0].Lease!;
         Assert.Equal(b.DeviceId, replay.PreviousHolder);
-        Assert.Equal(3, replay.Generation);
+        Assert.Equal(4, replay.Generation);
 
         // The generation never goes down, even across a released lease.
         await a.Client.NoContentAsync(HttpMethod.Delete, Routes.NodeLease(file.Id));
-        Assert.Equal(4, (await b.LeaseAsync(file.Id)).Generation);
+        Assert.Equal(5, (await b.LeaseAsync(file.Id)).Generation);
 
         // A declaration by the holder that nobody took the file from has no previous holder.
         var other = await a.CreateNodeAsync(mount, mount.RootNodeId, "g");
@@ -133,8 +134,13 @@ public sealed class ReviewThreeTests(ApiFactory factory) : IClassFixture<ApiFact
         var rootId = Guid.NewGuid();
         db.Users.Add(new AppUser { Id = userId, UserName = "u@test.local", NormalizedUserName = "U@TEST.LOCAL", Email = "u@test.local", CreatedAt = now });
         db.Mounts.Add(new Mount { Id = mountId, Name = "m", RootNodeId = rootId, CreatedByUserId = userId, CreatedAt = now });
-        db.Nodes.Add(new Node { Id = rootId, MountId = mountId, Name = "/", NameKey = "/", Kind = NodeKind.Folder, CreatedAt = now, UpdatedAt = now });
         await db.SaveChangesAsync();
+
+        // Written as SQL: the current model has columns that later migrations add, which this schema does not have yet.
+        await db.Database.ExecuteSqlAsync($"""
+            INSERT INTO Nodes (Id, MountId, ParentId, Name, NameKey, Kind, CurrentVersionNumber, CreatedAt, UpdatedAt)
+            VALUES ({rootId}, {mountId}, NULL, N'/', N'/', 1, 0, {now}, {now})
+            """);
 
         // What an API revision that knows nothing of NameKey does: it names no such column. It must still be able to write.
         foreach (var name in new[] { "Dup.txt", "dup.txt", "Other.txt" })
@@ -432,7 +438,7 @@ public sealed class ReviewThreeTests(ApiFactory factory) : IClassFixture<ApiFact
             page.Changes.Single(c => c.Kind == ChangeKind.LeaseRevoked && c.NodeId == node);
 
         // A takeover revokes the previous holder's generation, not the new one.
-        var taken = await owner.CreateNodeAsync(mount, mount.RootNodeId, "taken");
+        var taken = await owner.CreateFileAsync(mount, mount.RootNodeId, "taken");
         var first = await owner.LeaseAsync(taken.Id);
         var head = (await owner.ChangesAsync(mount.Id, 0, 200)).HeadSeq;
         var second = await writer.LeaseAsync(taken.Id);
@@ -445,20 +451,20 @@ public sealed class ReviewThreeTests(ApiFactory factory) : IClassFixture<ApiFact
         Assert.Equal(second.Generation, Revocation(await owner.ChangesAsync(mount.Id, head), taken.Id).LeaseGeneration);
 
         // Demotion, then removal, of a member who holds leases.
-        var demoted = await owner.CreateNodeAsync(mount, mount.RootNodeId, "demoted");
+        var demoted = await owner.CreateFileAsync(mount, mount.RootNodeId, "demoted");
         var demotedLease = await writer.LeaseAsync(demoted.Id);
         head = (await owner.ChangesAsync(mount.Id, 0, 200)).HeadSeq;
         await owner.ShareAsync(mount, writer, MountRole.Reader);
         Assert.Equal(demotedLease.Generation, Revocation(await owner.ChangesAsync(mount.Id, head), demoted.Id).LeaseGeneration);
 
-        var removed = await owner.CreateNodeAsync(mount, mount.RootNodeId, "removed");
+        var removed = await owner.CreateFileAsync(mount, mount.RootNodeId, "removed");
         var removedLease = await other.LeaseAsync(removed.Id);
         head = (await owner.ChangesAsync(mount.Id, 0, 200)).HeadSeq;
         await owner.Client.NoContentAsync(HttpMethod.Delete, Routes.MountMember(mount.Id, other.UserId));
         Assert.Equal(removedLease.Generation, Revocation(await owner.ChangesAsync(mount.Id, head), removed.Id).LeaseGeneration);
 
         // The sweep's expiry of a lapsed lease does too.
-        var lapsing = await owner.CreateNodeAsync(mount, mount.RootNodeId, "lapsing");
+        var lapsing = await owner.CreateFileAsync(mount, mount.RootNodeId, "lapsing");
         var lapsingLease = await owner.LeaseAsync(lapsing.Id);
         head = (await owner.ChangesAsync(mount.Id, 0, 200)).HeadSeq;
         await factory.AdvanceAsync(TimeSpan.FromHours(25), owner);

@@ -422,6 +422,9 @@ partial class DriveDbContextModelSnapshot : ModelSnapshot
                 b.Property<DateTimeOffset>("CreatedAt")
                     .HasColumnType("datetimeoffset");
 
+                b.Property<Guid?>("CreatedByDeviceId")
+                    .HasColumnType("uniqueidentifier");
+
                 b.Property<Guid?>("CurrentVersionId")
                     .HasColumnType("uniqueidentifier");
 

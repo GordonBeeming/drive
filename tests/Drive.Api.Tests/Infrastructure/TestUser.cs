@@ -96,6 +96,18 @@ public sealed class TestUser
             new CreateNodeRequest(NodeId.New(), parent, name, kind),
             HttpStatusCode.Created);
 
+    /// <summary>
+    /// A file with a committed first version and no lease on it, as a file that is simply there looks. Only its maker can
+    /// lease a file that has no version yet, so tests that pass a file between devices start from this.
+    /// </summary>
+    public async Task<NodeInfo> CreateFileAsync(MountInfo mount, NodeId parent, string name)
+    {
+        var node = await CreateNodeAsync(mount, parent, name);
+        await UploadAsync(node, RandomBytes(64));
+        await Client.NoContentAsync(HttpMethod.Delete, Routes.NodeLease(node.Id));
+        return await Client.GetAsync<NodeInfo>(Routes.Node(node.Id));
+    }
+
     public async Task ShareAsync(MountInfo mount, TestUser with, MountRole role) =>
         await Client.PostAsync<MemberInfo>(Routes.MountMembers(mount.Id), new ShareMountRequest(with.Email, role));
 

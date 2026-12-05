@@ -12,7 +12,7 @@ namespace Drive.Api.Data;
 public sealed record LeaseOutcome(Guid NodeId, LeaseInfo? Lease, string? ErrorCode);
 
 /// <summary>The part of a node a lease decision needs.</summary>
-public sealed record NodeLite(Guid Id, NodeKind Kind, Guid? CurrentVersionId, long CurrentVersionNumber, long LeaseGeneration);
+public sealed record NodeLite(Guid Id, NodeKind Kind, Guid? CurrentVersionId, long CurrentVersionNumber, long LeaseGeneration, Guid? CreatedByDeviceId);
 
 /// <summary>Nodes, leases and versions loaded once so a batch decides every item from memory.</summary>
 public sealed class LeaseWorkset
@@ -42,7 +42,7 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
         var set = new LeaseWorkset();
         foreach (var n in await txn.Db.Nodes
             .Where(n => ids.Contains(n.Id) && n.MountId == txn.MountId && n.DeletedAt == null)
-            .Select(n => new NodeLite(n.Id, n.Kind, n.CurrentVersionId, n.CurrentVersionNumber, n.LeaseGeneration))
+            .Select(n => new NodeLite(n.Id, n.Kind, n.CurrentVersionId, n.CurrentVersionNumber, n.LeaseGeneration, n.CreatedByDeviceId))
             .ToListAsync(ct).ConfigureAwait(false))
         {
             set.Nodes[n.Id] = n;
@@ -184,6 +184,16 @@ public sealed class LeaseService(IOptions<DriveOptions> options)
         var expires = txn.Now.AddHours(options.Value.LeaseHours);
         Guid? previous = null;
         set.Leases.TryGetValue(nodeId, out var lease);
+
+        if (node.CurrentVersionId is null && node.CreatedByDeviceId != deviceId && lease?.DeviceId != deviceId)
+        {
+            // A file with no version yet has its content only on the device that made it. Anyone else granted the lease
+            // would be handed an empty file in place of content that is on its way, and would take the lease from under
+            // that upload. It waits as for a declared upload, whatever state the maker's lease is in (held after an
+            // aborted session, lapsed, unlocked or swept); deleting the file is always open to a writer. A device that
+            // already holds the lease keeps it: for a node whose maker was never recorded that is the maker.
+            return new LeaseOutcome(nodeId, null, ErrorCodes.PendingUpload);
+        }
 
         long generation = Math.Max(node.LeaseGeneration, 1);
         if (lease is null)

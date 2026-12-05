@@ -155,6 +155,46 @@ public sealed class TwoDeviceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_file_whose_maker_has_not_committed_it_is_never_leased_here_or_opened_as_an_empty_file()
+    {
+        // Made on another device that holds no declared upload for it (its session was aborted, or its intent lapsed).
+        var makerId = Drive.Contracts.DeviceId.New();
+        var maker = _server.CreateClient(makerId);
+        var node = await maker.CreateNodeAsync(
+            _mount.Id, new Drive.Contracts.Nodes.CreateNodeRequest(Drive.Contracts.NodeId.New(), _mount.RootNodeId, "unsent.txt", Drive.Contracts.Nodes.NodeKind.File),
+            CancellationToken.None);
+        await TestDevice.EventuallyAsync(() => StateOf(_b, "unsent.txt") == "placeholder", "the placeholder on b");
+
+        var refused = await Assert.ThrowsAsync<PendingUploadException>(
+            () => _b.Daemon.PullAsync(null, _b.PathOf("unsent.txt"), true, CancellationToken.None));
+        Assert.Equal("unsent.txt", refused.Path);
+        Assert.Equal("placeholder", StateOf(_b, "unsent.txt"));
+        Assert.Equal(0, _b.LengthOf("unsent.txt"));
+        Assert.Null(_server.LeaseHolder(_mount.Id, "unsent.txt"));
+
+        // Its maker is still granted it, to upload what it holds.
+        Assert.Equal(makerId, (await maker.RequestLeaseAsync(node.Id, CancellationToken.None)).DeviceId);
+    }
+
+    [Fact]
+    public async Task A_reader_is_not_handed_an_empty_file_for_a_file_with_no_version()
+    {
+        await using var reader = await TestDevice.StartAsync(_server, "reader", role: MountRole.Reader);
+        await reader.AttachAsync(_mount);
+        var maker = _server.CreateClient(Drive.Contracts.DeviceId.New());
+        await maker.CreateNodeAsync(
+            _mount.Id, new Drive.Contracts.Nodes.CreateNodeRequest(Drive.Contracts.NodeId.New(), _mount.RootNodeId, "unsent.txt", Drive.Contracts.Nodes.NodeKind.File),
+            CancellationToken.None);
+        await TestDevice.EventuallyAsync(() => reader.StateOf("unsent.txt") == "placeholder", "the placeholder on the reader");
+
+        var refused = await Assert.ThrowsAsync<PendingUploadException>(
+            () => reader.Daemon.PullAsync(null, reader.PathOf("unsent.txt"), true, CancellationToken.None));
+        Assert.Equal("unsent.txt", refused.Path);
+        Assert.Equal("placeholder", reader.StateOf("unsent.txt"));
+        Assert.Equal(0, reader.LengthOf("unsent.txt"));
+    }
+
+    [Fact]
     public async Task A_download_of_the_newest_version_is_not_thrown_away_when_the_feed_announces_that_same_version_during_it()
     {
         await CreateOnAAsync("doc.bin", 200_000);

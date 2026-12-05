@@ -121,6 +121,12 @@ public sealed class Node
 
     public DateTimeOffset CreatedAt { get; set; }
 
+    /// <summary>
+    /// The device that made the node. Until a file has a version, only this device can hold its lease: nobody else
+    /// has any content to be given. Null for nodes made before it was recorded whose maker could not be found.
+    /// </summary>
+    public Guid? CreatedByDeviceId { get; set; }
+
     public DateTimeOffset UpdatedAt { get; set; }
 
     /// <summary>Deleted nodes stay until the sweep purges them, so a repeated delete is a no-op rather than a 404.</summary>
