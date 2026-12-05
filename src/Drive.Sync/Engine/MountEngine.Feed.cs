@@ -240,8 +240,7 @@ internal sealed partial class MountEngine
                 {
                     var row = Store.GetNode(MountId, updated)
                         ?? throw new FeedGapException($"Node {updated} was renamed before it was ever seen.");
-                    if (change.OriginDeviceId == _ctx.DeviceId
-                        && Store.ListTransfersForNode(MountId, updated).Any(t => t.Kind == TransferKind.Rename && t.State != TransferState.Failed))
+                    if (change.OriginDeviceId == _ctx.DeviceId && LocalRenamePending(updated))
                     {
                         // This device's own rename on its way (possibly through a stand-in name): the row already says
                         // where the node is going, and moving the file to each name in between would only churn it.
@@ -322,13 +321,21 @@ internal sealed partial class MountEngine
 
     // ---- applying server state ----
 
+    private bool LocalRenamePending(NodeId nodeId) =>
+        Store.ListTransfersForNode(MountId, nodeId).Any(t => t.Kind == TransferKind.Rename && t.State != TransferState.Failed);
+
     /// <summary>Makes the local rows and placeholders include the server's node. The caller holds the tree lock.</summary>
     private async Task ApplyServerNodeAsync(ServerNode server, long? epoch, CancellationToken ct)
     {
         var existing = Store.GetNode(MountId, server.Id);
         if (existing is not null)
         {
-            if (server.ParentId is { } parentId && (existing.ParentId != parentId || existing.Name != server.Name))
+            // A rename made here and still on its way to the server is newer than any name the server gives now: the
+            // creation change names the node as it was first made, and a listing shows it as it was before the rename
+            // was sent. Moving the row back would undo the user's rename on disk, and the queued rename would then
+            // carry the old name. Once the rename is sent (or fails for good) the server's name applies again.
+            if (server.ParentId is { } parentId && (existing.ParentId != parentId || existing.Name != server.Name)
+                && !LocalRenamePending(existing.NodeId))
             {
                 await MoveRowAsync(existing, parentId, server.Name, ct).ConfigureAwait(false);
             }

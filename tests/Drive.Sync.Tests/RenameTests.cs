@@ -248,6 +248,52 @@ public sealed class RenameWithWatcherTests : IAsyncLifetime
 public sealed class RenameCycleTests
 {
     [Fact]
+    public async Task A_rename_waiting_to_reach_the_server_is_not_undone_by_the_late_news_of_the_files_creation()
+    {
+        var server = new FakeDriveServer();
+        var mount = server.CreateMount("late-feed");
+        await using var a = await TestDevice.StartAsync(server, "a");
+
+        // a's feed is held from the start, so the change that says the file was created under its first name reaches a
+        // only after the user has renamed it; on a slow machine the feed can trail the upload by that much.
+        var feed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.Hook = async (who, call, ct) =>
+        {
+            if (who == a.Id && call == "GetChangesAsync")
+            {
+                await feed.Task.WaitAsync(ct);
+            }
+        };
+        await a.AttachAsync(mount);
+        var content = TestDevice.Random(700, seed: 3);
+        a.Write("first.txt", content);
+        await TestDevice.EventuallyAsync(
+            () => server.Find(mount.Id, "first.txt")?.Version?.Number == 1 && a.StateOf("first.txt") == "hot", "the upload");
+        var node = server.Find(mount.Id, "first.txt")?.Id ?? throw new InvalidOperationException("The file is not on the server.");
+
+        var engine = a.Daemon.EngineFor(mount.Id.ToString());
+        var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.Steps = (step, ct) => step == "rename:start" ? go.Task.WaitAsync(ct) : Task.CompletedTask;
+        File.Move(a.PathOf("first.txt"), a.PathOf("second.txt"));
+        await TestDevice.EventuallyAsync(() => a.StateOf("second.txt") == "hot" && a.StateOf("first.txt") == "none", "the rename to be noted");
+
+        feed.SetResult();
+        await TestDevice.EventuallyAsync(
+            () => a.Daemon.GetStatus(null, null).Mounts[0].Cursor == server.HeadSeq(mount.Id), "a's feed to reach the head");
+
+        Assert.Equal("hot", a.StateOf("second.txt"));
+        Assert.Equal("none", a.StateOf("first.txt"));
+        Assert.Equal(content, a.Read("second.txt"));
+        Assert.False(a.Exists("first.txt"));
+
+        go.SetResult();
+        var other = server.CreateClient(Drive.Contracts.DeviceId.New());
+        await TestDevice.EventuallyAsync(
+            async () => (await other.GetNodeAsync(node, CancellationToken.None)).Name == "second.txt", "the rename on the server");
+        Assert.Equal(content, server.ReadFile(mount.Id, "second.txt"));
+    }
+
+    [Fact]
     public async Task Swapping_two_names_through_a_third_reaches_the_server_instead_of_waiting_for_ever()
     {
         var server = new FakeDriveServer();
