@@ -44,6 +44,7 @@ internal sealed partial class MountEngine
                     continue;
                 }
 
+                await StepAsync("transfers:claim", ct).ConfigureAwait(false);
                 IReadOnlyList<TransferRow> claimed;
                 lock (_busyLock)
                 {

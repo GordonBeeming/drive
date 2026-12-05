@@ -38,6 +38,9 @@ public sealed class SyncDaemon : IAsyncDisposable
     /// <summary>Called with a step name between the steps of a detach; tests run a competing call from it.</summary>
     internal Func<string, Task>? Steps { get; set; }
 
+    /// <summary>Given to each engine as it is made, so a test can hold a step that runs before it could reach the engine.</summary>
+    internal Func<string, CancellationToken, Task>? EngineSteps { get; set; }
+
     private FileStream? _lockFile;
     private StateStore? _store;
     private SyncContext? _ctx;
@@ -277,7 +280,7 @@ public sealed class SyncDaemon : IAsyncDisposable
         Directory.CreateDirectory(adapterState);
         var adapter = _adapters.Create(new PlatformAdapterContext(
             attachment.MountId, attachment.MountName, attachment.LocalPath, adapterState));
-        var engine = new MountEngine(context, attachment, adapter);
+        var engine = new MountEngine(context, attachment, adapter) { Steps = EngineSteps };
         lock (_engines)
         {
             _engines[attachment.MountId] = engine;
