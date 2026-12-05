@@ -44,6 +44,7 @@ internal sealed partial class MountEngine
                     continue;
                 }
 
+                await StepAsync("transfers:claim", ct).ConfigureAwait(false);
                 IReadOnlyList<TransferRow> claimed;
                 lock (_busyLock)
                 {
@@ -447,7 +448,10 @@ internal sealed partial class MountEngine
             return;
         }
 
-        if (transfer.Kind == TransferKind.Upload && node.State == NodeState.Uploading)
+        // The feed marked the lease as taken while this upload was being sent. That stays written on the row until the
+        // upload's next turn, which gives the edit up as a conflict copy; turning the row back to dirty would forget it,
+        // and the edit would then be declared again for ever against a lease another device holds.
+        if (transfer.Kind == TransferKind.Upload && node.State == NodeState.Uploading && node.Aux != LeaseLostMarker)
         {
             Store.SetState(MountId, node.NodeId, NodeState.Dirty);
         }

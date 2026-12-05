@@ -14,14 +14,25 @@ public sealed class BatchUploadTests
     {
         var server = new FakeDriveServer();
         var mount = server.CreateMount("import");
-        await using var device = await TestDevice.StartAsync(server, "a", tweak: o => o.QuietPeriod = TimeSpan.FromMilliseconds(400));
+
+        // What is measured is the cost of the files once the work is known. Nothing is sent until the scan has queued
+        // every folder and file (folder creations are due at once, so a slow scan would otherwise send them in as many
+        // batches as it found them), and the files' quiet period ends together when the device's clock moves on.
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var device = await TestDevice.StartAsync(server, "a", tweak: o => o.QuietPeriod = TimeSpan.FromHours(1));
+        device.Daemon.EngineSteps = (step, ct) => step == "transfers:claim" ? hold.Task.WaitAsync(ct) : Task.CompletedTask;
         const int files = 2000;
+        const int folders = 21;
         for (var i = 0; i < files; i++)
         {
             device.Write($"small/d{i % 20}/f{i}.txt", TestDevice.Random(1024, seed: i));
         }
 
         await device.AttachAsync(mount);
+        await TestDevice.EventuallyAsync(
+            () => device.Daemon.GetStatus(null, null).Mounts[0].QueueDepth == folders + files, "every folder and file to be queued", seconds: 120);
+        device.Clock.Advance(TimeSpan.FromHours(2));
+        hold.SetResult();
 
         await TestDevice.EventuallyAsync(
             () => server.AllPaths(mount.Id).Count(p => p.EndsWith(".txt", StringComparison.Ordinal)) == files
@@ -42,7 +53,13 @@ public sealed class BatchUploadTests
         Assert.InRange(declares, 4, 40);
         Assert.InRange(commits, 4, 40);
         Assert.InRange(packs, 1, 24);
-        Assert.True(server.CallCount("CreateNodesAsync") <= 4, $"{server.CallCount("CreateNodesAsync")} create calls");
+
+        // Folder creations go with whichever batch is claimed first, and each claimed batch that runs before they are
+        // recorded may send them again; at the smallest batch size a batch sends them in this many calls.
+        var batches = (folders + files + DriveLimits.BatchNodesMax - 1) / DriveLimits.BatchNodesMax;
+        var callsPerBatch = (folders + Drive.Sync.Engine.MountEngine.BatchCapFloor - 1) / Drive.Sync.Engine.MountEngine.BatchCapFloor;
+        var creates = server.CallCount("CreateNodesAsync");
+        Assert.True(creates >= 1 && creates <= batches * callsPerBatch, $"{creates} create calls");
         Assert.True(server.TotalRequests < 200, $"{server.TotalRequests} requests for {files} files");
         Assert.True(server.LargestChunkRequestBytes <= DriveLimits.RequestMaxBytes);
     }
@@ -72,7 +89,10 @@ public sealed class BatchUploadTests
     {
         var server = new FakeDriveServer();
         var mount = server.CreateMount("dupes");
-        await using var device = await TestDevice.StartAsync(server, "a", tweak: o => o.QuietPeriod = TimeSpan.FromMilliseconds(400));
+        // The copies are ready together when all twenty are queued before the first is due. The scan that queues them can
+        // take longer than any quiet period on a busy machine, so the quiet period ends only when the device's clock is
+        // moved on, after the last one is queued.
+        await using var device = await TestDevice.StartAsync(server, "a", tweak: o => o.QuietPeriod = TimeSpan.FromHours(1));
         var content = TestDevice.Random(3 * 1024 * 1024);
         for (var i = 0; i < 20; i++)
         {
@@ -80,6 +100,9 @@ public sealed class BatchUploadTests
         }
 
         await device.AttachAsync(mount);
+        await TestDevice.EventuallyAsync(() => device.Daemon.GetStatus(null, null).Mounts[0].QueueDepth == 20, "all twenty copies to be queued");
+        Assert.Equal(0, server.Commits);
+        device.Clock.Advance(TimeSpan.FromHours(2));
 
         await TestDevice.EventuallyAsync(() => server.Commits == 20, "all twenty copies to be committed", seconds: 60);
         Assert.Equal(content.Length, server.ChunkBytesReceived);
