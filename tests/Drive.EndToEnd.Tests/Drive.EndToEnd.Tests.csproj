@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
+    <PackageReference Include="Testcontainers.MsSql" />
+    <PackageReference Include="Testcontainers.Azurite" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Drive.Contracts\Drive.Contracts.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Api\Drive.Api.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Api.Migrator\Drive.Api.Migrator.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Client\Drive.Client.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Sync\Drive.Sync.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Sync.Folder\Drive.Sync.Folder.csproj" />
+  </ItemGroup>
+
+  <!-- The same hosting, container and HTTP helpers the API tests use: one definition of how a test API starts. -->
+  <ItemGroup>
+    <Compile Include="..\Drive.Api.Tests\Infrastructure\Containers.cs" Link="Shared\Containers.cs" />
+    <Compile Include="..\Drive.Api.Tests\Infrastructure\ApiFactory.cs" Link="Shared\ApiFactory.cs" />
+    <Compile Include="..\Drive.Api.Tests\Infrastructure\ApiClient.cs" Link="Shared\ApiClient.cs" />
+    <Compile Include="..\Drive.Api.Tests\Infrastructure\TestUser.cs" Link="Shared\TestUser.cs" />
+  </ItemGroup>
+
+</Project>

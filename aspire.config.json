@@ -1,0 +1,5 @@
+{
+  "appHost": {
+    "path": "src/Drive.AppHost/Drive.AppHost.csproj"
+  }
+}

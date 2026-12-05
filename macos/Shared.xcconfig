@@ -1,0 +1,9 @@
+#include? "Local.xcconfig"
+
+DEVELOPMENT_TEAM = $(DRIVE_TEAM_ID)
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = $(DRIVE_SIGN_IDENTITY)
+ENABLE_HARDENED_RUNTIME = YES
+// Both the host app and the extension read this through Info.plist and sign it into their
+// application-groups entitlement. Team-prefixed, so macOS does not need a profile to authorise it.
+DRIVE_APP_GROUP = $(DRIVE_TEAM_ID).dev.drivesync

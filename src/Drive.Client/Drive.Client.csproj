@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>Drive.Client</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <!-- LibraryImport emits pointer-based stubs for the Keychain bindings. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- The version header carries the product version only, never a commit hash. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Drive.Contracts\Drive.Contracts.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Drive.Cli.Tests" />
+  </ItemGroup>
+
+</Project>

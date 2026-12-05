@@ -1,0 +1,207 @@
+using Drive.Contracts;
+using Drive.Contracts.Nodes;
+using Drive.Sync.Rules;
+using Drive.Sync.State;
+using Microsoft.Data.Sqlite;
+
+namespace Drive.Sync.Tests;
+
+public sealed class StateStoreTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "ss" + Guid.NewGuid().ToString("N")[..8]);
+
+    public StateStoreTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose() => Directory.Delete(_dir, recursive: true);
+
+    private string DbPath => Path.Combine(_dir, "state.db");
+
+    [Fact]
+    public void A_new_database_is_migrated_to_the_current_version_and_reopens_unchanged()
+    {
+        using (var store = StateStore.Open(DbPath))
+        {
+            Assert.Equal(StateStore.CurrentSchemaVersion, store.SchemaVersion);
+            store.SetMeta("k", "v");
+        }
+
+        using var reopened = StateStore.Open(DbPath);
+
+        Assert.Equal(StateStore.CurrentSchemaVersion, reopened.SchemaVersion);
+        Assert.Equal("v", reopened.GetMeta("k"));
+    }
+
+    [Fact]
+    public void A_database_from_a_newer_build_is_refused()
+    {
+        using (var store = StateStore.Open(DbPath))
+        {
+            store.SetMeta("k", "v");
+        }
+
+        using (var raw = new SqliteConnection($"Data Source={DbPath};Pooling=False"))
+        {
+            raw.Open();
+            using var cmd = raw.CreateCommand();
+            cmd.CommandText = $"PRAGMA user_version = {StateStore.CurrentSchemaVersion + 1}";
+            cmd.ExecuteNonQuery();
+        }
+
+        Assert.Throws<StateSchemaTooNewException>(() => StateStore.Open(DbPath));
+    }
+
+    [Fact]
+    public void A_transaction_that_throws_leaves_nothing_behind()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+
+        Assert.Throws<InvalidOperationException>(() => store.InTransaction(() =>
+        {
+            store.UpsertAttachment(new AttachmentRow(mount, "m", "/x", NodeId.New(), 0, false, RuleSet.Defaults, 0));
+            throw new InvalidOperationException("boom");
+        }));
+
+        Assert.Null(store.GetAttachment(mount));
+    }
+
+    [Fact]
+    public void Queued_transfers_survive_a_restart_and_running_ones_are_queued_again()
+    {
+        var mount = MountId.New();
+        var node = NodeId.New();
+        using (var store = StateStore.Open(DbPath))
+        {
+            store.Enqueue(mount, TransferKind.Upload, node, 0, 0);
+            var claimed = Assert.Single(store.Claim(mount, 1, 10, new HashSet<NodeId>()));
+            Assert.Equal(TransferState.Running, claimed.State);
+        }
+
+        using var reopened = StateStore.Open(DbPath);
+        reopened.RecoverAfterRestart(mount);
+
+        var again = Assert.Single(reopened.Claim(mount, 1, 10, new HashSet<NodeId>()));
+        Assert.Equal(node, again.NodeId);
+    }
+
+    [Fact]
+    public void Queueing_a_running_transfer_again_runs_it_once_more_when_it_finishes()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+        var node = NodeId.New();
+        store.Enqueue(mount, TransferKind.Upload, node, 0, 0);
+        var running = Assert.Single(store.Claim(mount, 1, 10, new HashSet<NodeId>()));
+
+        store.Enqueue(mount, TransferKind.Upload, node, 0, 0);
+        store.Complete(running);
+
+        Assert.Single(store.Claim(mount, 1, 10, new HashSet<NodeId>()));
+    }
+
+    [Fact]
+    public void Chunk_lists_round_trip_in_order()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+        var node = NodeId.New();
+        var chunks = Enumerable.Range(0, 5).Select(i => new ChunkRef(ContentHash.Compute([(byte)i]), 100 + i)).ToList();
+
+        store.ReplaceChunks(mount, node, chunks);
+
+        Assert.Equal(chunks, store.GetChunks(mount, node));
+    }
+
+    [Fact]
+    public void A_restart_keeps_an_upload_that_will_resume_and_makes_an_orphaned_one_dirty()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+        var root = NodeId.New();
+        var resuming = NodeId.New();
+        var orphaned = NodeId.New();
+        var hydrating = NodeId.New();
+        store.UpsertNode(new NodeRow(mount, root, null, string.Empty, NodeKind.Folder, null, 0, default, 0, NodeState.Hot, true, 0, 0, null));
+        foreach (var (id, name, state) in new[] { (resuming, "a", NodeState.Uploading), (orphaned, "b", NodeState.Uploading), (hydrating, "c", NodeState.Hydrating) })
+        {
+            store.UpsertNode(new NodeRow(mount, id, root, name, NodeKind.File, null, 1, default, 1, state, true, 0, 0, null));
+        }
+
+        store.Enqueue(mount, TransferKind.Upload, resuming, 0, 0);
+        store.Claim(mount, 0, 10, new HashSet<NodeId>());
+
+        store.RecoverAfterRestart(mount);
+
+        Assert.Equal(NodeState.Uploading, store.GetNode(mount, resuming)!.State);
+        Assert.Equal(TransferState.Queued, store.ListTransfersForNode(mount, resuming).Single().State);
+        Assert.Equal(NodeState.Dirty, store.GetNode(mount, orphaned)!.State);
+        Assert.Equal(NodeState.Placeholder, store.GetNode(mount, hydrating)!.State);
+    }
+
+    [Fact]
+    public void Finding_a_sibling_with_the_same_name_key_costs_a_lookup_not_a_read_of_the_whole_folder()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+        var parent = NodeId.New();
+        store.UseNameKeys(mount, name => name.ToUpperInvariant());
+        store.InTransaction(() =>
+        {
+            for (var i = 0; i < 20_000; i++)
+            {
+                store.UpsertNode(new NodeRow(
+                    mount, NodeId.New(), parent, $"file-{i:000000}.txt", NodeKind.File, null, 0, default, 0,
+                    NodeState.Placeholder, true, 0, 0, null));
+            }
+        });
+        for (var i = 0; i < 200; i++)
+        {
+            Assert.Null(store.FindByNameKey(mount, parent, $"FILE-{i:000000}.TXT", $"file-{i:000000}.txt", NodeId.New()));
+        }
+
+        // The plan is a search of the name-key index, never a scan of the folder's rows: one lookup per call, which
+        // is what stops listing a folder from costing the square of its size.
+        var plan = store.ExplainFindByNameKey();
+        Assert.Contains("SEARCH nodes USING INDEX ix_nodes_name_key", plan, StringComparison.Ordinal);
+        Assert.DoesNotContain("SCAN", plan, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_sibling_spelled_differently_but_with_the_same_key_is_found()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+        var parent = NodeId.New();
+        var other = NodeId.New();
+        store.UseNameKeys(mount, name => name.ToUpperInvariant());
+        store.UpsertNode(new NodeRow(mount, other, parent, "Readme.md", NodeKind.File, null, 0, default, 0, NodeState.Placeholder, true, 0, 0, null));
+
+        Assert.Equal(other, store.FindByNameKey(mount, parent, "README.MD", "README.md", NodeId.New())?.NodeId);
+        Assert.Null(store.FindByNameKey(mount, parent, "README.MD", "Readme.md", NodeId.New()));
+    }
+
+    [Fact]
+    public void Rows_written_before_name_keys_existed_get_one_when_the_mount_starts()
+    {
+        var mount = MountId.New();
+        var parent = NodeId.New();
+        using (var store = StateStore.Open(DbPath))
+        {
+            store.UpsertNode(new NodeRow(mount, NodeId.New(), parent, "Old.txt", NodeKind.File, null, 0, default, 0, NodeState.Placeholder, true, 0, 0, null));
+        }
+
+        using (var raw = new SqliteConnection($"Data Source={DbPath};Pooling=False"))
+        {
+            raw.Open();
+            using var cmd = raw.CreateCommand();
+            cmd.CommandText = "UPDATE nodes SET name_key = ''";
+            cmd.ExecuteNonQuery();
+        }
+
+        using var reopened = StateStore.Open(DbPath);
+        reopened.UseNameKeys(mount, name => name.ToUpperInvariant());
+        reopened.BackfillNameKeys(mount);
+
+        Assert.NotNull(reopened.FindByNameKey(mount, parent, "OLD.TXT", "other.txt", NodeId.New()));
+    }
+}

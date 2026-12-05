@@ -1,0 +1,8 @@
+*.xcodeproj
+build/
+Local.xcconfig
+DerivedData/
+Drive/Info.plist
+DriveFileProvider/Info.plist
+Drive/Drive.entitlements
+DriveFileProvider/DriveFileProvider.entitlements

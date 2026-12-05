@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Stand-in for `az`. Records every call and answers from environment variables:
+#   FAKE_AZ_LOG                 file the calls are appended to
+#   FAKE_AZ_JOB_STATUSES        space separated statuses returned by successive `job execution show` calls (last one repeats)
+#   FAKE_AZ_REVISION_STATE      tab separated "prov running health" returned by `revision show`
+#   FAKE_AZ_LOG_ROWS            what `monitor log-analytics query` prints
+#   FAKE_AZ_API_IMAGE           image of the API app; FAIL makes the lookup fail, NOTFOUND says the app does not exist
+#   FAKE_AZ_SWEEP_IMAGE         image of the sweep job; FAIL and NOTFOUND as above
+#   FAKE_AZ_START_FAILS         job names, each wrapped in spaces, whose `job start` fails
+#   FAKE_AZ_OTHER_ACTIVE        what `revision list` prints: other revisions still active (default none)
+#   FAKE_AZ_CUTOVER_STATUSES    like FAKE_AZ_JOB_STATUSES, for executions of the cutover job (default: Succeeded)
+#   FAKE_AZ_WORKSPACE_ID        customer id `monitoring log-analytics workspace show` prints
+set -euo pipefail
+
+echo "$*" >> "${FAKE_AZ_LOG:?}"
+counter="${FAKE_AZ_LOG}.count"
+
+case "$1 $2 $3" in
+  "containerapp job update") ;;
+  "containerapp job start")
+    [[ "${FAKE_AZ_START_FAILS:-}" != *" $7 "* ]] || { echo "ERROR: could not start" >&2; exit 1; }
+    case "$7" in *cutover*) echo "cutover-exec-1" ;; *) echo "migrate-exec-1" ;; esac
+    ;;
+  "containerapp job execution")
+    statuses_var="${FAKE_AZ_JOB_STATUSES:?}"
+    counter="${FAKE_AZ_LOG}.count"
+    if [[ "$*" == *cutover* ]]; then
+      statuses_var="${FAKE_AZ_CUTOVER_STATUSES:-Succeeded}"
+      counter="${FAKE_AZ_LOG}.cutover-count"
+    fi
+    read -r -a statuses <<< "$statuses_var"
+    n=0
+    [[ -f "$counter" ]] && n="$(cat "$counter")"
+    idx=$n
+    ((idx >= ${#statuses[@]})) && idx=$((${#statuses[@]} - 1))
+    echo $((n + 1)) > "$counter"
+    echo "${statuses[$idx]}"
+    ;;
+  "containerapp update "*) ;;
+  "containerapp show "*)
+    if [[ "$*" == *"containers[0].image"* ]]; then
+      [[ "${FAKE_AZ_API_IMAGE:-}" != FAIL ]] || { echo "ERROR: boom" >&2; exit 1; }
+      [[ "${FAKE_AZ_API_IMAGE:-}" != NOTFOUND ]] || { echo "ERROR: (ResourceNotFound) The Resource 'Microsoft.App/containerApps/x' under resource group 'rg' was not found." >&2; exit 3; }
+      echo "${FAKE_AZ_API_IMAGE:-}"
+    else
+      echo "api--rev1"
+    fi
+    ;;
+  "containerapp job show")
+    [[ "${FAKE_AZ_SWEEP_IMAGE:-}" != FAIL ]] || { echo "ERROR: boom" >&2; exit 1; }
+    [[ "${FAKE_AZ_SWEEP_IMAGE:-}" != NOTFOUND ]] || { echo "ERROR: (ResourceGroupNotFound) Resource group 'rg' could not be found." >&2; exit 3; }
+    echo "${FAKE_AZ_SWEEP_IMAGE:-}"
+    ;;
+  "containerapp revision list") printf '%b' "${FAKE_AZ_OTHER_ACTIVE:-}" ;;
+  "containerapp revision "*) printf '%b\n' "${FAKE_AZ_REVISION_STATE:-Provisioned\tRunning\tHealthy}" ;;
+  "monitor log-analytics query") printf '%s\n' "${FAKE_AZ_LOG_ROWS:-}" ;;
+  *) echo "fake-az: unexpected call: $*" >&2; exit 99 ;;
+esac

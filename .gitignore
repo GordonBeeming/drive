@@ -1,0 +1,41 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+TestResults/
+*.binlog
+publish/
+artifacts/
+
+# Local dev state (Aspire device folders, SQLite, logs)
+.dev/
+
+# IDEs
+.idea/
+.vscode/
+*.swp
+
+# macOS
+.DS_Store
+xcuserdata/
+DerivedData/
+*.xcuserstate
+
+# Secrets and local overrides
+*.pfx
+*.p12
+*.env
+.env.*
+appsettings.Local.json
+secrets.json
+CLAUDE.local.md
+
+# Aspire / Azure
+.azure/
+aspire.config.local.json
+
+# Python bytecode from running the helper scripts
+__pycache__/
+*.pyc

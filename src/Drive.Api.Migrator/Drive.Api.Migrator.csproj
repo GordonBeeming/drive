@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk.Worker">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Drive.Api\Drive.Api.csproj" />
+    <ProjectReference Include="..\Drive.ServiceDefaults\Drive.ServiceDefaults.csproj" />
+  </ItemGroup>
+
+</Project>

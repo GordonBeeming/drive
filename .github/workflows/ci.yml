@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Read-only token and no secrets anywhere in this file, so it is safe to run on fork pull requests.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dotnet:
+    name: .NET build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+
+      - name: Restore
+        run: dotnet restore Drive.slnx
+
+      - name: Build
+        run: dotnet build Drive.slnx -c Release --no-restore -warnaserror
+
+      # Docker is preinstalled on ubuntu-latest, which the Testcontainers based tests need.
+      - name: Test
+        run: dotnet test Drive.slnx -c Release --no-build
+
+  macos:
+    name: macOS CLI and app
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+
+      # Publishing catches Native AOT and trim breakage that a normal build does not.
+      - name: Publish the CLI (Native AOT, osx-arm64)
+        run: dotnet publish src/Drive.Cli -c Release -r osx-arm64 -warnaserror
+
+      - name: Smoke test the CLI
+        run: ./src/Drive.Cli/bin/Release/net11.0/osx-arm64/publish/drive --version
+
+      # These two need the system security tool, LibreSSL and a pseudo-terminal, so they skip on Linux.
+      - name: Script tests that need macOS
+        run: |
+          set -euo pipefail
+          scripts/tests/import-certificate.test.sh
+          scripts/tests/store-notary-credentials.test.sh
+
+      - name: Detect the Xcode project
+        id: macos
+        run: |
+          if [[ -f macos/project.yml ]]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "No macos/project.yml yet, skipping the Xcode build."
+          fi
+
+      - name: Install xcodegen
+        if: steps.macos.outputs.present == 'true'
+        run: scripts/install-xcodegen.sh
+
+      - name: Build Drive.app unsigned
+        if: steps.macos.outputs.present == 'true'
+        run: scripts/macos-build-app.sh
+
+  docker:
+    name: Docker images
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # Same Dockerfiles and build context the release builds, without pushing, so a broken image fails here.
+      - name: Build the API image
+        if: hashFiles('src/Drive.Api/Dockerfile') != ''
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: src/Drive.Api/Dockerfile
+          push: false
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,scope=api,mode=max
+
+      - name: Build the migrator image
+        if: hashFiles('src/Drive.Api.Migrator/Dockerfile') != ''
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: src/Drive.Api.Migrator/Dockerfile
+          push: false
+          cache-from: type=gha,scope=migrator
+          cache-to: type=gha,scope=migrator,mode=max
+
+  lint:
+    name: Lint workflows, scripts and Bicep
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Pinned by checksum rather than piping the project's install script into bash.
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: "1.7.11"
+          ACTIONLINT_SHA256: 900919a84f2229bac68ca9cd4103ea297abc35e9689ebb842c6e34a3d1b01b0a
+        run: |
+          curl -fsSL -o "${RUNNER_TEMP}/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${RUNNER_TEMP}/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "${RUNNER_TEMP}/actionlint.tar.gz" -C "${RUNNER_TEMP}" actionlint
+          echo "${RUNNER_TEMP}" >> "$GITHUB_PATH"
+
+      # shellcheck is preinstalled on the runner, so actionlint also lints the run: blocks.
+      - name: actionlint
+        run: actionlint -color
+
+      - name: shellcheck
+        run: find scripts -type f \( -name '*.sh' -o -name 'fake-*' \) -print0 | xargs -0 shellcheck -x
+
+      - name: Script tests
+        run: scripts/tests/run.sh
+
+      - name: Bicep build
+        if: hashFiles('infra/main.bicep') != ''
+        run: az bicep build --file infra/main.bicep --stdout > /dev/null

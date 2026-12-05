@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A daemon wired to the engine's in-memory fake server, so the macOS adapter can be exercised on a real machine
+       without an API. It is driven over a control socket by scripts/macos-fileprovider-smoke.sh. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsPublishable>false</IsPublishable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Drive.Sync.Tests\Fakes\FakeDriveServer.cs" Link="Fakes\FakeDriveServer.cs" />
+    <Compile Include="..\Drive.Sync.Tests\Fakes\FileLogger.cs" Link="Fakes\FileLogger.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Drive.Contracts\Drive.Contracts.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Sync\Drive.Sync.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Sync.Folder\Drive.Sync.Folder.csproj" />
+    <ProjectReference Include="..\..\src\Drive.Sync.FileProvider\Drive.Sync.FileProvider.csproj" />
+  </ItemGroup>
+
+</Project>
