@@ -71,7 +71,10 @@ is `400 limit_exceeded`.
   gets `409 pending_upload`, whether the maker's intent is live, its session was aborted, its intent lapsed, an owner
   unlocked the file or the sweep removed the lease, so no device is handed an empty file where content is on its way.
   A reader, which takes no lease, is told the same. If the maker never comes back, any writer can delete the file (it
-  was seen at version 0), which frees the name.
+  was seen at version 0), which frees the name. A file whose maker could not be recorded (made by an older API revision
+  still serving during a deploy, with no feed entry or upload session left to name it) goes to the first device that
+  declares an upload for it while nobody holds a live lease: it brings the content, so nothing empty is handed out. The
+  cutover step records makers again on every deploy, after the older revision has stopped.
 - A device that edited without the lease keeps its copy beside the file as `<name> (conflict <device> <date>)` and uploads it as a new file. The only copy of an edit is never destroyed.
 - A lease is never trusted from local state: a write always asks the server first. A declare whose answer shows that
   the lease passed through another device since this device's last grant (the answer names the previous holder, or
@@ -199,8 +202,10 @@ not try it again; changing the file, deleting it, `drive retry`, or the device b
 Renames reach the server in the order they were made. A rename whose name is still taken after waiting once for a
 queued rename or delete that should free it moves its node to a stand-in name on the server first, which breaks a
 cycle such as a swap of two names through a third. Until a rename made on this device has reached the server (or failed
-for good), what the server says about that node's name (a creation change read late, a listing of the tree) does not
-move it back.
+for good), what the server says about that node's name (a creation change read late, a listing of the tree, another
+device's move) does not undo it: the file keeps the user's name and follows the server's folder, unless the user's own
+change moved it to another folder, which then wins when it is sent. A listing never removes a node it returned under
+another folder along with the folder the user had put it in.
 
 ## Known behaviours
 

@@ -99,7 +99,7 @@ internal sealed partial class MountEngine
         {
             foreach (var unseen in Store.ListUnseen(MountId, epoch))
             {
-                await WithTreeLockAsync(() => ApplyRemoteDeleteAsync(unseen.NodeId, ct), ct).ConfigureAwait(false);
+                await WithTreeLockAsync(() => ApplyRemoteDeleteKeepingMovedAsync(unseen.NodeId, ct), ct).ConfigureAwait(false);
             }
         }
 
@@ -249,7 +249,7 @@ internal sealed partial class MountEngine
 
                     if (row.ParentId != parentId || row.Name != name)
                     {
-                        await MoveRowAsync(row, parentId, name, ct).ConfigureAwait(false);
+                        await ApplyServerPlaceAsync(row, parentId, name, ct).ConfigureAwait(false);
                     }
                 }
 
@@ -268,7 +268,7 @@ internal sealed partial class MountEngine
             case ChangeKind.NodeDeleted:
                 if (change.NodeId is { } deleted)
                 {
-                    await ApplyRemoteDeleteAsync(deleted, ct).ConfigureAwait(false);
+                    await ApplyRemoteDeleteKeepingMovedAsync(deleted, ct).ConfigureAwait(false);
                 }
 
                 break;
@@ -321,8 +321,84 @@ internal sealed partial class MountEngine
 
     // ---- applying server state ----
 
-    private bool LocalRenamePending(NodeId nodeId) =>
-        Store.ListTransfersForNode(MountId, nodeId).Any(t => t.Kind == TransferKind.Rename && t.State != TransferState.Failed);
+    private bool LocalRenamePending(NodeId nodeId) => FirstPendingRename(nodeId) is not null;
+
+    private TransferRow? FirstPendingRename(NodeId nodeId) =>
+        Store.ListTransfersForNode(MountId, nodeId)
+            .Where(t => t.Kind == TransferKind.Rename && t.State != TransferState.Failed)
+            .OrderBy(t => t.Id)
+            .FirstOrDefault();
+
+    // Nodes the server has in a folder other than the one their row keeps, because the user moved them and that move
+    // has not reached the server yet: the server's folder for each. Dropped once the move is sent.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<NodeId, NodeId> _serverHasElsewhere = new();
+
+    /// <summary>
+    /// Removes a node the server deleted, and what is under it here, except a node the user moved into it whose own
+    /// move has not reached the server: the server has that one in another folder, so it goes there first, keeping its
+    /// name. The caller holds the tree lock.
+    /// </summary>
+    private async Task ApplyRemoteDeleteKeepingMovedAsync(NodeId deleted, CancellationToken ct)
+    {
+        var subtree = Store.GetSubtree(MountId, deleted);
+        var going = subtree.Select(r => r.NodeId).ToHashSet();
+        foreach (var inside in subtree)
+        {
+            if (_serverHasElsewhere.TryGetValue(inside.NodeId, out var serverParent)
+                && !going.Contains(serverParent)
+                && Store.GetNode(MountId, serverParent) is not null
+                && Store.GetNode(MountId, inside.NodeId) is { } row)
+            {
+                await MoveRowAsync(row, serverParent, row.Name, ct).ConfigureAwait(false);
+                _serverHasElsewhere.TryRemove(inside.NodeId, out _);
+            }
+        }
+
+        await ApplyRemoteDeleteAsync(deleted, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Puts a known node where the server says it is. A rename made here and still on its way to the server is newer
+    /// than the name the server gives (a creation change read late, a listing made before the rename was sent, another
+    /// device's move), so the local name is kept and the queued rename carries it. Its folder is the server's unless the
+    /// user's own pending change moved it to another folder: then the user's move, sent after, decides. The caller holds
+    /// the tree lock.
+    /// </summary>
+    private async Task ApplyServerPlaceAsync(NodeRow row, NodeId parentId, string name, CancellationToken ct)
+    {
+        if (FirstPendingRename(row.NodeId) is not { } pending)
+        {
+            _serverHasElsewhere.TryRemove(row.NodeId, out _);
+            await MoveRowAsync(row, parentId, name, ct).ConfigureAwait(false);
+            return;
+        }
+
+        // The first queued rename names the folder the node was in on the server before the user's first unsent change.
+        var userMoved = pending.Payload is { } freed && !freed.StartsWith(row.ParentId + "|", StringComparison.Ordinal);
+        if (userMoved)
+        {
+            if (row.ParentId != parentId)
+            {
+                _serverHasElsewhere[row.NodeId] = parentId;
+            }
+            else
+            {
+                _serverHasElsewhere.TryRemove(row.NodeId, out _);
+            }
+
+            return;
+        }
+
+        _serverHasElsewhere.TryRemove(row.NodeId, out _);
+
+        if (row.ParentId != parentId)
+        {
+            // Another device moved it (and may delete the folder it left): it follows, under the user's name, and the
+            // queued rename then renames it there. The name it frees on the server is now in that folder.
+            await MoveRowAsync(row, parentId, row.Name, ct).ConfigureAwait(false);
+            Store.SetPayload(pending.Id, FreedKey(parentId, name));
+        }
+    }
 
     /// <summary>Makes the local rows and placeholders include the server's node. The caller holds the tree lock.</summary>
     private async Task ApplyServerNodeAsync(ServerNode server, long? epoch, CancellationToken ct)
@@ -330,14 +406,9 @@ internal sealed partial class MountEngine
         var existing = Store.GetNode(MountId, server.Id);
         if (existing is not null)
         {
-            // A rename made here and still on its way to the server is newer than any name the server gives now: the
-            // creation change names the node as it was first made, and a listing shows it as it was before the rename
-            // was sent. Moving the row back would undo the user's rename on disk, and the queued rename would then
-            // carry the old name. Once the rename is sent (or fails for good) the server's name applies again.
-            if (server.ParentId is { } parentId && (existing.ParentId != parentId || existing.Name != server.Name)
-                && !LocalRenamePending(existing.NodeId))
+            if (server.ParentId is { } parentId && (existing.ParentId != parentId || existing.Name != server.Name))
             {
-                await MoveRowAsync(existing, parentId, server.Name, ct).ConfigureAwait(false);
+                await ApplyServerPlaceAsync(existing, parentId, server.Name, ct).ConfigureAwait(false);
             }
 
             if (!existing.RemoteCreated)

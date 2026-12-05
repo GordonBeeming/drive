@@ -345,6 +345,11 @@ internal sealed partial class MountEngine
 
                 Store.Complete(transfer);
                 _renameWaits.TryRemove(transfer.Id, out _);
+                if (transfer.Kind == TransferKind.Rename && !LocalRenamePending(transfer.NodeId))
+                {
+                    // The user's move has reached the server: where the server has the node is where its row is.
+                    _serverHasElsewhere.TryRemove(transfer.NodeId, out _);
+                }
             }
             finally
             {
@@ -530,6 +535,11 @@ internal sealed partial class MountEngine
                     {
                         await StepAsideOnServerAsync(row, ct).ConfigureAwait(false);
                         _renameWaits.TryRemove(transfer.Id, out _);
+                if (transfer.Kind == TransferKind.Rename && !LocalRenamePending(transfer.NodeId))
+                {
+                    // The user's move has reached the server: where the server has the node is where its row is.
+                    _serverHasElsewhere.TryRemove(transfer.NodeId, out _);
+                }
                     }
 
                     throw new RescheduleException(_ctx.NowMs + 200);
