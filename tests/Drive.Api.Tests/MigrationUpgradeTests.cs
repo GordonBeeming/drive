@@ -112,6 +112,36 @@ public sealed class MigrationUpgradeTests
     }
 
     [Fact]
+    public async Task Migrate_records_who_made_each_file_without_a_version_before_the_cutover_runs()
+    {
+        await using var old = await StartAtPreviousSchemaAsync();
+        var now = DateTimeOffset.UtcNow;
+        var file = Guid.NewGuid();
+        var unknown = Guid.NewGuid();
+        var maker = Guid.NewGuid();
+        await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, file, "made.txt", now);
+        await InsertOldNodeAsync(old.Context, old.MountId, old.RootId, unknown, "unknown.txt", now);
+        await old.Context.Database.ExecuteSqlAsync($"""
+            INSERT INTO Changes (MountId, Seq, Kind, NodeId, ParentId, Name, NodeKind, OriginDeviceId, At)
+            VALUES ({old.MountId}, 1, 0, {file}, {old.RootId}, N'made.txt', 0, {maker}, {now})
+            """);
+
+        Assert.Equal(0, await MigrateVerbAsync(old.Connection));
+
+        // The API revision this prepares for reads the column, so it is there although the cutover is still to come.
+        await using var after = new DriveDbContext(new DbContextOptionsBuilder<DriveDbContext>().UseSqlServer(old.Connection).Options);
+        Assert.True(CutoverPending(after));
+        Assert.Equal(maker, await after.Nodes.Where(n => n.Id == file).Select(n => n.CreatedByDeviceId).SingleAsync());
+        Assert.Null(await after.Nodes.Where(n => n.Id == unknown).Select(n => n.CreatedByDeviceId).SingleAsync());
+
+        // The cutover and another migrate run apply nothing more and keep what was recorded.
+        Assert.Equal(0, await CutoverVerbAsync(old.Connection));
+        Assert.Equal(0, await MigrateVerbAsync(old.Connection));
+        Assert.Empty(await after.Database.GetPendingMigrationsAsync());
+        Assert.Equal(maker, await after.Nodes.Where(n => n.Id == file).Select(n => n.CreatedByDeviceId).SingleAsync());
+    }
+
+    [Fact]
     public async Task The_cutover_refuses_while_an_old_writer_is_still_creating_nodes_and_then_dedupes_and_makes_the_key_unique()
     {
         await using var old = await StartAtPreviousSchemaAsync();

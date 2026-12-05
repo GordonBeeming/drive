@@ -127,7 +127,7 @@ public sealed class MountTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var writer = await TestUser.CreateAsync(factory);
         var mount = await owner.CreateMountAsync();
         await owner.ShareAsync(mount, writer, MountRole.Writer);
-        var file = await owner.CreateNodeAsync(mount, mount.RootNodeId, "f.txt");
+        var file = await owner.CreateFileAsync(mount, mount.RootNodeId, "f.txt");
         await writer.LeaseAsync(file.Id);
 
         await owner.Client.NoContentAsync(HttpMethod.Delete, Routes.MountMember(mount.Id, writer.UserId));

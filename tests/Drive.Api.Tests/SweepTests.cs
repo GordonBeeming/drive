@@ -27,10 +27,10 @@ public sealed class SweepTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var (a, mount) = await StartAsync();
         var b = await TestUser.CreateAsync(factory);
         await a.ShareAsync(mount, b, MountRole.Writer);
-        var file = await a.CreateNodeAsync(mount, mount.RootNodeId, "f");
+        var file = await a.CreateFileAsync(mount, mount.RootNodeId, "f");
         await a.LeaseAsync(file.Id);
         var session = UploadSessionId.New();
-        await a.Client.PostAsync<DeclareIntentResponse>(Routes.NodeIntent(file.Id), Intent(session, 0, TestUser.RandomBytes(100), 64));
+        await a.Client.PostAsync<DeclareIntentResponse>(Routes.NodeIntent(file.Id), Intent(session, 1, TestUser.RandomBytes(100), 64));
 
         await factory.AdvanceAsync(TimeSpan.FromHours(25), a, b);
         var report = await factory.SweepAsync();

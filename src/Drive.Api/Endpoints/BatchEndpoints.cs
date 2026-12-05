@@ -200,6 +200,7 @@ public static class BatchEndpoints
                     NameKey = plan.Key!,
                     Kind = item.Kind,
                     CreatedAt = txn.Now,
+                    CreatedByDeviceId = device,
                     UpdatedAt = txn.Now,
                 };
                 db.Nodes.Add(node);
@@ -487,11 +488,12 @@ public static class BatchEndpoints
                         NameKey = plan.CreateKey!,
                         Kind = NodeKind.File,
                         CreatedAt = txn.Now,
+                        CreatedByDeviceId = device,
                         UpdatedAt = txn.Now,
                     };
                     db.Nodes.Add(node);
                     created[nodeId] = node;
-                    set.Nodes[nodeId] = new NodeLite(nodeId, NodeKind.File, null, 0, 0);
+                    set.Nodes[nodeId] = new NodeLite(nodeId, NodeKind.File, null, 0, 0, device);
                     txn.Append(new ChangeSpec(ChangeKind.NodeCreated, device, nodeId, create.ParentId.Value, plan.CreateName!, NodeKind.File));
                 }
 
