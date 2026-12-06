@@ -37,7 +37,10 @@ internal sealed partial class MountEngine
     private static readonly TimeSpan QuickCall = TimeSpan.FromSeconds(2);
 
     /// <summary>Items per batch call right now: between 10 and the API's limit, adapted to how fast calls are answered.</summary>
-    internal int BatchCap => Math.Clamp(Volatile.Read(ref _batchCap), 10, DriveLimits.BatchIntentsMax);
+    internal int BatchCap => Math.Clamp(Volatile.Read(ref _batchCap), BatchCapFloor, DriveLimits.BatchIntentsMax);
+
+    /// <summary>The fewest items a batch is cut down to however slow the server answers.</summary>
+    internal const int BatchCapFloor = 10;
 
     /// <summary>
     /// Runs one write to the mount on its own: the API serialises writes per mount, so sending another while one is in

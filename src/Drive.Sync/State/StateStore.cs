@@ -474,6 +474,20 @@ internal sealed class StateStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Puts an uploading file back to dirty, unless its row carries <paramref name="keepAux"/>, in one statement so a
+    /// mark written by another caller cannot fall between the look and the change.
+    /// </summary>
+    public void ResetUploadingToDirtyUnless(MountId mountId, NodeId nodeId, string keepAux)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "UPDATE nodes SET state = @dirty, aux = NULL WHERE mount_id = @m AND node_id = @n AND state = @uploading AND (aux IS NULL OR aux <> @keep)",
+                ("dirty", (long)NodeState.Dirty), ("uploading", (long)NodeState.Uploading), ("keep", keepAux), ("m", mountId), ("n", nodeId));
+        }
+    }
+
     public void SetContent(MountId mountId, NodeId nodeId, NodeState state, VersionId? versionId, long versionNumber, ContentHash hash, long size, long lastAccessMs)
     {
         lock (_gate)
@@ -961,6 +975,27 @@ internal sealed class StateStore : IDisposable
             Execute(
                 "DELETE FROM transfers WHERE mount_id = @m AND node_id = @n AND kind = @k AND state <> 1",
                 ("m", mountId), ("n", nodeId), ("k", (long)kind));
+        }
+    }
+
+    /// <summary>Deletes a node's transfers of one kind whatever their state, running ones included.</summary>
+    public void DeleteTransfers(MountId mountId, NodeId nodeId, TransferKind kind)
+    {
+        lock (_gate)
+        {
+            Execute(
+                "DELETE FROM transfers WHERE mount_id = @m AND node_id = @n AND kind = @k",
+                ("m", mountId), ("n", nodeId), ("k", (long)kind));
+        }
+    }
+
+    /// <summary>Whether a transfer is still on the queue (waiting, running or failed).</summary>
+    public bool TransferExists(long transferId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Command("SELECT COUNT(*) FROM transfers WHERE id = @i", ("i", transferId));
+            return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) > 0;
         }
     }
 

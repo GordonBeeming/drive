@@ -15,7 +15,10 @@ internal sealed partial class MountEngine
 {
     private static readonly TimeSpan LeaseSafetyMargin = TimeSpan.FromSeconds(30);
 
-    private sealed record PrefetchedLease(LeaseInfo? Lease, string? ErrorCode);
+    /// <param name="Lease">The lease the batch request granted, if it did.</param>
+    /// <param name="ErrorCode">Why the batch request refused this file, if it did.</param>
+    /// <param name="Grant">The grant's count from <see cref="NoteGranted"/>; 0 when nothing was granted.</param>
+    private sealed record PrefetchedLease(LeaseInfo? Lease, string? ErrorCode, long Grant);
 
     /// <summary>The work is not due yet (the file is still being written); try again at <see cref="NotBeforeMs"/>.</summary>
     private sealed class RescheduleException(long notBeforeMs) : Exception("Not due yet.")
@@ -44,6 +47,7 @@ internal sealed partial class MountEngine
                     continue;
                 }
 
+                await StepAsync("transfers:claim", ct).ConfigureAwait(false);
                 IReadOnlyList<TransferRow> claimed;
                 lock (_busyLock)
                 {
@@ -92,6 +96,7 @@ internal sealed partial class MountEngine
 
                 var singles = claimed.Where(t => t.Kind is not (TransferKind.Upload or TransferKind.CreateFolder
                     or TransferKind.Delete or TransferKind.Rename)).ToList();
+                await StepAsync("transfers:claimed", ct).ConfigureAwait(false);
                 var leases = await PrefetchLeasesAsync(singles, ct).ConfigureAwait(false);
                 foreach (var transfer in singles)
                 {
@@ -186,13 +191,14 @@ internal sealed partial class MountEngine
         {
             try
             {
+                var grants = new Dictionary<NodeId, long>();
                 var response = await MountWriteAsync(
                     async () =>
                     {
                         var granted = await Api.RequestLeasesAsync(MountId, new BatchLeaseRequest(slice), ct).ConfigureAwait(false);
                         foreach (var item in granted.Items)
                         {
-                            NoteGranted(item.NodeId, item.Lease);
+                            grants[item.NodeId] = NoteGranted(item.NodeId, item.Lease);
                         }
 
                         return granted;
@@ -201,7 +207,7 @@ internal sealed partial class MountEngine
                     ct).ConfigureAwait(false);
                 foreach (var item in response.Items)
                 {
-                    result[item.NodeId] = new PrefetchedLease(item.Lease, item.ErrorCode);
+                    result[item.NodeId] = new PrefetchedLease(item.Lease, item.ErrorCode, grants.GetValueOrDefault(item.NodeId));
                 }
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -213,7 +219,8 @@ internal sealed partial class MountEngine
         return result;
     }
 
-    private async Task<LeaseInfo> AcquireLeaseAsync(NodeId nodeId, string path, PrefetchedLease? prefetched, CancellationToken ct)
+    /// <returns>The lease, and the grant's count from <see cref="NoteGranted"/> (0 for a reader, which takes no lease).</returns>
+    private async Task<(LeaseInfo Lease, long Grant)> AcquireLeaseAsync(NodeId nodeId, string path, PrefetchedLease? prefetched, CancellationToken ct)
     {
         if (IsReader)
         {
@@ -227,14 +234,14 @@ internal sealed partial class MountEngine
                 throw new PendingUploadException(path);
             }
 
-            return new LeaseInfo(nodeId, _ctx.DeviceId, LeaseState.Held, _ctx.Now.AddHours(1), node.Version, null);
+            return (new LeaseInfo(nodeId, _ctx.DeviceId, LeaseState.Held, _ctx.Now.AddHours(1), node.Version, null), 0);
         }
 
         if (prefetched is not null)
         {
             if (prefetched.Lease is { } lease && lease.ExpiresAt > _ctx.Now + LeaseSafetyMargin)
             {
-                return lease;
+                return (lease, prefetched.Grant);
             }
 
             if (prefetched.ErrorCode == ErrorCodes.PendingUpload)
@@ -248,14 +255,15 @@ internal sealed partial class MountEngine
             }
         }
 
-        return (await RequestLeaseInGateAsync(nodeId, path, ct).ConfigureAwait(false)).Lease;
+        var requested = await RequestLeaseInGateAsync(nodeId, path, ct).ConfigureAwait(false);
+        return (requested.Lease, requested.Grant);
     }
 
     /// <summary>
     /// Asks for the lease ahead of queued batches and notes the grant inside the write gate. Also says whether the grant
     /// took the lease back from another device since this device's last grant, judged before the new grant is noted.
     /// </summary>
-    private async Task<(LeaseInfo Lease, bool TakenMeanwhile)> RequestLeaseInGateAsync(NodeId nodeId, string path, CancellationToken ct)
+    private async Task<(LeaseInfo Lease, bool TakenMeanwhile, long Grant)> RequestLeaseInGateAsync(NodeId nodeId, string path, CancellationToken ct)
     {
         try
         {
@@ -264,8 +272,8 @@ internal sealed partial class MountEngine
                 {
                     var granted = await Api.RequestLeaseAsync(nodeId, ct).ConfigureAwait(false);
                     var taken = LeaseTakenMeanwhile(nodeId, granted);
-                    NoteGranted(nodeId, granted);
-                    return (granted, taken);
+                    var grant = NoteGranted(nodeId, granted);
+                    return (granted, taken, grant);
                 },
                 0,
                 ct,
@@ -441,17 +449,23 @@ internal sealed partial class MountEngine
     /// <summary>A transfer that stopped without finishing leaves its file in a state the next run can pick up from.</summary>
     private void RestoreIdleState(TransferRow transfer)
     {
-        var node = Store.GetNode(MountId, transfer.NodeId);
-        if (node is null)
+        if (transfer.Kind != TransferKind.Upload)
         {
             return;
         }
 
-        if (transfer.Kind == TransferKind.Upload && node.State == NodeState.Uploading)
-        {
-            Store.SetState(MountId, node.NodeId, NodeState.Dirty);
-        }
+        // Tests use this to let the feed record a lost lease at the last moment before the reset.
+        BeforeIdleReset?.Invoke(transfer.NodeId);
+
+        // The feed marks the lease as taken while an upload is being sent. That stays written on the row until the
+        // upload's next turn, which gives the edit up as a conflict copy; turning the row back to dirty would forget it,
+        // and the edit would then be declared again for ever against a lease another device holds. The look and the
+        // change are one statement, so a mark written at any moment is either seen or written after.
+        Store.ResetUploadingToDirtyUnless(MountId, transfer.NodeId, LeaseLostMarker);
     }
+
+    /// <summary>Test seam: runs just before an upload that stopped puts its file back to dirty.</summary>
+    internal Action<NodeId>? BeforeIdleReset { get; set; }
 
     // ---- creating, renaming ----
 

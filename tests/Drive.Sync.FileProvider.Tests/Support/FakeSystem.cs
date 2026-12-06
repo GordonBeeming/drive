@@ -12,8 +12,13 @@ namespace Drive.Sync.FileProvider.Tests.Support;
 internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 {
     private readonly HashSet<string> _dataless = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string> _pathOfId = new(StringComparer.Ordinal) { [WireIds.Root] = string.Empty };
+    // Read and written by the test, by downloads and evictions the daemon asks for in the background, and by the
+    // folder's catch-up with the extension, all at once.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _pathOfId = new(StringComparer.Ordinal) { [WireIds.Root] = string.Empty };
+    private int _signals;
+    private int _resolvedErrors;
     private readonly object _gate = new();
+    private readonly string _stagingDirectory;
     private string _anchor = string.Empty;
 
     public FakeSystem(string root)
@@ -21,6 +26,8 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
         DomainPath = Path.Combine(root, "domain");
         SocketDirectory = Path.Combine(root, "g");
         Directory.CreateDirectory(SocketDirectory);
+        _stagingDirectory = Path.Combine(root, "sys");
+        Directory.CreateDirectory(_stagingDirectory);
     }
 
     public string DomainPath { get; }
@@ -39,9 +46,18 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
     public List<string> Evictions { get; } = [];
 
-    public int Signals { get; private set; }
+    /// <summary>A copy of <see cref="Evictions"/> taken under the lock evictions are recorded under.</summary>
+    public IReadOnlyList<string> EvictionsSnapshot()
+    {
+        lock (_gate)
+        {
+            return [.. Evictions];
+        }
+    }
 
-    public int ResolvedErrors { get; private set; }
+    public int Signals => Volatile.Read(ref _signals);
+
+    public int ResolvedErrors => Volatile.Read(ref _resolvedErrors);
 
     public List<string> ModificationRequests { get; } = [];
 
@@ -49,11 +65,21 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
     public string? EvictFailure { get; set; }
 
+    /// <summary>
+    /// When set, the eviction of that one item empties the file first and marks it dataless only after the hook has run,
+    /// so a test can look at the folder in between. Keyed by item so another test's leftover eviction on the shared
+    /// mount cannot use it up.
+    /// </summary>
+    public (string ItemId, Func<Task> Run)? BetweenEvictSteps { get; set; }
+
     /// <summary>Where the system says it kept unsynced changes when a domain is removed; null when there were none.</summary>
     public string? PreservedPath { get; set; }
 
-    /// <summary>Runs while the system is taking a file's bytes, where a save the system delivers can interleave.</summary>
-    public Func<Task>? DuringEvict { get; set; }
+    /// <summary>
+    /// Runs while the system is taking the named item's bytes, where a save the system delivers can interleave. Keyed by
+    /// item for the same reason as <see cref="BetweenEvictSteps"/>.
+    /// </summary>
+    public (string ItemId, Func<Task> Run)? DuringEvict { get; set; }
 
     /// <summary>Whether a download request is carried out. A test that wants hydrated content to stay staged turns it off.</summary>
     public bool AutoDownload { get; set; } = true;
@@ -129,9 +155,18 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
                 continue;
             }
 
-            if (FailNextDownloads > 0)
+            bool fail;
+            lock (_gate)
             {
-                FailNextDownloads--;
+                fail = FailNextDownloads > 0;
+                if (fail)
+                {
+                    FailNextDownloads--;
+                }
+            }
+
+            if (fail)
+            {
                 failures.Add(new HostItemFailure(id, "no answer from the system after 30 s"));
                 continue;
             }
@@ -160,9 +195,15 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
         }
 
         var path = await PathOfAsync(id);
-        await File.WriteAllBytesAsync(FullPath(path), payload);
+
+        // The system materialises an item in one step: nothing looking at the folder ever sees it half written, or
+        // with its old bytes cut short. The bytes are written outside the domain, where the daemon does not look, and
+        // moved in together with the change of mark.
+        var staged = Path.Combine(_stagingDirectory, Guid.NewGuid().ToString("N"));
+        await File.WriteAllBytesAsync(staged, payload);
         lock (_gate)
         {
+            File.Move(staged, FullPath(path), overwrite: true);
             _dataless.Remove(path);
         }
     }
@@ -184,16 +225,37 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
                 continue;
             }
 
-            if (DuringEvict is { } during)
+            if (DuringEvict is { } during && during.ItemId == id)
             {
-                await during();
+                await during.Run();
             }
 
             var path = await PathOfAsync(id);
-            File.WriteAllBytes(FullPath(path), []);
+
+            if (BetweenEvictSteps is { } between && between.ItemId == id)
+            {
+                // A system that does not take the bytes in one step, as seen through ordinary file calls: the file is
+                // empty and still marked as holding content while the hook runs.
+                lock (_gate)
+                {
+                    File.WriteAllBytes(FullPath(path), []);
+                }
+
+                await between.Run();
+                lock (_gate)
+                {
+                    _dataless.Add(path);
+                }
+
+                continue;
+            }
+
+            // Taking the bytes is one step too: the item is dataless from the moment its content starts to go, never an
+            // empty file that reads as the user's edit.
             lock (_gate)
             {
                 _dataless.Add(path);
+                File.WriteAllBytes(FullPath(path), []);
             }
         }
 
@@ -202,13 +264,13 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
     public Task SignalWorkingSetAsync(string domain, CancellationToken cancellationToken)
     {
-        Signals++;
+        Interlocked.Increment(ref _signals);
         return Task.CompletedTask;
     }
 
     public Task ResolveErrorsAsync(string domain, CancellationToken cancellationToken)
     {
-        ResolvedErrors++;
+        Interlocked.Increment(ref _resolvedErrors);
         return Task.CompletedTask;
     }
 
@@ -260,20 +322,20 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
             foreach (var id in reply.Deleted ?? [])
             {
-                if (_pathOfId.Remove(id, out var path))
+                if (_pathOfId.TryRemove(id, out var path))
                 {
                     var full = FullPath(path);
-                    if (Directory.Exists(full))
-                    {
-                        Directory.Delete(full, recursive: true);
-                    }
-                    else
-                    {
-                        File.Delete(full);
-                    }
-
                     lock (_gate)
                     {
+                        if (Directory.Exists(full))
+                        {
+                            Directory.Delete(full, recursive: true);
+                        }
+                        else
+                        {
+                            File.Delete(full);
+                        }
+
                         _dataless.Remove(path);
                     }
                 }
@@ -307,17 +369,17 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
         {
             var from = FullPath(old);
             Directory.CreateDirectory(Path.GetDirectoryName(FullPath(path)) ?? string.Empty);
-            if (Directory.Exists(from))
-            {
-                Directory.Move(from, FullPath(path));
-            }
-            else
-            {
-                File.Move(from, FullPath(path), overwrite: true);
-            }
-
             lock (_gate)
             {
+                if (Directory.Exists(from))
+                {
+                    Directory.Move(from, FullPath(path));
+                }
+                else
+                {
+                    File.Move(from, FullPath(path), overwrite: true);
+                }
+
                 if (_dataless.Remove(old))
                 {
                     _dataless.Add(path);
@@ -334,10 +396,10 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
         else if (!File.Exists(full))
         {
             Directory.CreateDirectory(Path.GetDirectoryName(full) ?? string.Empty);
-            File.WriteAllBytes(full, []);
             lock (_gate)
             {
                 _dataless.Add(path);
+                File.WriteAllBytes(full, []);
             }
         }
     }
@@ -346,13 +408,18 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
     public DomainFileInfo? Stat(string path)
     {
-        var info = new PlainDomainFileSystem().Stat(path);
-        if (info is not { } found)
-        {
-            return null;
-        }
-
+        // Read with the mark under the same lock that changes both, so a look never pairs one state's bytes with the
+        // other state's mark.
         var relative = Path.GetRelativePath(DomainPath, path).Replace(Path.DirectorySeparatorChar, '/');
-        return found with { IsDataless = !found.IsDirectory && IsDataless(relative) };
+        lock (_gate)
+        {
+            var info = new PlainDomainFileSystem().Stat(path);
+            if (info is not { } found)
+            {
+                return null;
+            }
+
+            return found with { IsDataless = !found.IsDirectory && _dataless.Contains(relative) };
+        }
     }
 }

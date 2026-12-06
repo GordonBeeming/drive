@@ -62,6 +62,18 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _awaitingTrack = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _downloadAttempts = new(StringComparer.Ordinal);
 
+    // Items the system is changing at this adapter's request (taking their bytes, or putting them in place), with how
+    // many such requests are open. Nothing says the system does that in one step as seen through ordinary file calls,
+    // so what the folder shows of these items meanwhile is not taken as the user's work; each is looked at afresh once
+    // the request has ended.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _systemBusy = new(StringComparer.Ordinal);
+
+    // How many such requests have begun for each item, ever. A look at a file that began before a request and ends
+    // after it began saw the file at some unknown point of the system's work, so what it read is not recorded. The count
+    // and the busy set change, and a look's result is recorded, only under _observeGate.
+    private readonly Dictionary<string, long> _systemEpoch = new(StringComparer.Ordinal);
+    private readonly object _observeGate = new();
+
     private string? _domainPath;
 
     /// <summary>
@@ -548,6 +560,103 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private void TrackSoon(string path) =>
         _awaitingTrack[path] = NowMs + (long)_options.HydratedHold.TotalMilliseconds;
 
+    /// <summary>Marks items as being changed by the system until the returned scope ends.</summary>
+    internal IDisposable BeginSystemOperation(IReadOnlyList<string> ids)
+    {
+        lock (_observeGate)
+        {
+            foreach (var id in ids)
+            {
+                _systemBusy.AddOrUpdate(id, 1, (_, n) => n + 1);
+                _systemEpoch[id] = _systemEpoch.GetValueOrDefault(id) + 1;
+            }
+        }
+
+        return new SystemOperation(this, ids);
+    }
+
+    private bool IsSystemBusy(string id) => _systemBusy.ContainsKey(id);
+
+    /// <summary>Where an item's system requests stand, taken before a look at its file starts.</summary>
+    private long SystemEpochOf(string id)
+    {
+        lock (_observeGate)
+        {
+            return _systemEpoch.GetValueOrDefault(id);
+        }
+    }
+
+    /// <summary>
+    /// Records what a look at a file found, unless the system was asked to change the file at any moment since the look
+    /// began (<paramref name="epoch"/>) or is being asked now. Returns false when the look was set aside: nothing was
+    /// recorded, and the file is looked at again once the system has finished.
+    /// </summary>
+    private bool PublishObservation(ItemRow row, long epoch, Func<ItemRow, ItemRow> change)
+    {
+        lock (_observeGate)
+        {
+            if (_systemBusy.ContainsKey(row.Id) || _systemEpoch.GetValueOrDefault(row.Id) != epoch)
+            {
+                return false;
+            }
+
+            UpdateIfObserved(row, change);
+            return true;
+        }
+    }
+
+    private void EndSystemOperation(IReadOnlyList<string> ids)
+    {
+        foreach (var id in ids)
+        {
+            int left;
+            lock (_observeGate)
+            {
+                left = _systemBusy.AddOrUpdate(id, 0, (_, n) => n - 1);
+                if (left <= 0)
+                {
+                    _systemBusy.TryRemove(id, out _);
+                }
+            }
+
+            if (left > 0)
+            {
+                continue;
+            }
+
+            // Whatever the folder showed while the system worked was skipped; the file as it is now is looked at by the
+            // next pass, from its first sighting.
+            if (_catalog.PathOf(id) is { } path)
+            {
+                _tracked.TryRemove(path, out _);
+                TrackSoon(path);
+            }
+        }
+    }
+
+    private sealed class SystemOperation(FileProviderAdapter adapter, IReadOnlyList<string> ids) : IDisposable
+    {
+        private int _ended;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _ended, 1) == 0)
+            {
+                adapter.EndSystemOperation(ids);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether a file in the domain folder is still exactly what was read a moment ago: there, holding content, with
+    /// the same size and modification time. A file the system was replacing or emptying while it was read fails this,
+    /// and what was read from it is not a state of the file anyone saved.
+    /// </summary>
+    private bool StillAsSeen(Source source) =>
+        _fs.Stat(source.FilePath) is { IsDirectory: false, IsDataless: false } now
+        && now.Size == source.Size
+        && now.ModifiedTicks == source.Ticks;
+
     private void Track(string path, Source source)
     {
         if (source.FilePath.StartsWith(_stagingDirectory, StringComparison.Ordinal))
@@ -558,12 +667,22 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         _tracked[path] = (source.Size, source.Ticks);
     }
 
-    private async Task<string> CurrentHashAsync(ItemRow row, Source source, CancellationToken ct)
+    private async Task<string> CurrentHashAsync(ItemRow row, Source source, CancellationToken ct) =>
+        (await ObserveHashAsync(row, source, ct).ConfigureAwait(false)).Hash;
+
+    /// <summary>
+    /// The hash of a file's bytes as they are, and whether that look counts: a look made while the file changed under
+    /// it, or while the system was taking or placing the file's bytes, is not recorded and is not reported as an edit.
+    /// </summary>
+    private async Task<(string Hash, bool Counts)> ObserveHashAsync(ItemRow row, Source source, CancellationToken ct)
     {
         if (row.CurrentHash is { } cached && row.HashedSize == source.Size && row.HashedTicks == source.Ticks)
         {
-            return cached;
+            return (cached, true);
         }
+
+        var staged = source.FilePath.StartsWith(_stagingDirectory, StringComparison.Ordinal);
+        var epoch = SystemEpochOf(row.Id);
 
         // The system gives a file it fetched the modification time the extension reported, to the millisecond. A file
         // that still has that time and size is the bytes the daemon served, so reading it all again to know that
@@ -572,16 +691,31 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             && string.Equals(served, row.CleanHash, StringComparison.Ordinal)
             && source.Size == row.Size
             && Math.Abs((source.Ticks / (double)TimeSpan.TicksPerSecond) - row.Mtime) < 0.002
-            && !source.FilePath.StartsWith(_stagingDirectory, StringComparison.Ordinal))
+            && !staged)
         {
-            UpdateIfObserved(row, r => r with { HashedSize = source.Size, HashedTicks = source.Ticks });
-            return served;
+            var counted = PublishObservation(row, epoch, r => r with { HashedSize = source.Size, HashedTicks = source.Ticks });
+            return (served, counted);
         }
 
         var hash = await ContentHash.OfFileAsync(source.FilePath, ct).ConfigureAwait(false);
-        UpdateIfObserved(row, r => r with { CurrentHash = hash, HashedSize = source.Size, HashedTicks = source.Ticks });
-        return hash;
+
+        // Tests use this to let the system start work on the file between the read and its recording.
+        AfterObservedRead?.Invoke(row.Id);
+
+        // Recorded only when the file is still what was read and the system was not asked to touch it meanwhile: bytes
+        // read while it was being replaced or emptied are no content of the file, and recorded as its newest they would
+        // turn a clean copy into an edit, or hide an edit from the next look.
+        if (!staged && !StillAsSeen(source))
+        {
+            return (hash, false);
+        }
+
+        var counts = PublishObservation(row, epoch, r => r with { CurrentHash = hash, HashedSize = source.Size, HashedTicks = source.Ticks });
+        return (hash, counts);
     }
+
+    /// <summary>Test seam: runs between hashing a file and recording what was read.</summary>
+    internal Action<string>? AfterObservedRead { get; set; }
 
     /// <summary>
     /// Changes a row only while it still holds the content generation the caller read: the same staged copy and the same
@@ -883,7 +1017,12 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         }
         else if (onDisk is { IsDirectory: false, IsDataless: false })
         {
-            var failures = await _host.EvictAsync(_domain, [row.Id], cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<HostItemFailure> failures;
+            using (BeginSystemOperation([row.Id]))
+            {
+                failures = await _host.EvictAsync(_domain, [row.Id], cancellationToken).ConfigureAwait(false);
+            }
+
             if (failures.Count > 0)
             {
                 throw new IOException($"The system would not evict '{placeholder.Path}': {failures[0].Message}");

@@ -2,7 +2,8 @@
 # End-to-end check of the macOS File Provider adapter on a real Mac, with no API: it builds Drive.app, registers its
 # extension, runs the sync daemon with the File Provider adapter against the engine's in-memory fake server (plus a
 # second "other machine" device on the same mount), adds a domain, and drives it with ordinary shell commands the way
-# an app would. Each check prints PASS or FAIL with what was measured; the exit status is non-zero if any failed.
+# an app would. Each check prints PASS or FAIL with what was measured; the exit status is non-zero if any failed, and
+# 77 (nothing was tested) when macOS refuses this process access to the mount's folder.
 #
 # usage: macos-fileprovider-smoke.sh [--skip-build]
 # Env:   SMOKE_MOUNT     mount and domain name (default DriveTest). The first time any app reads a new File Provider
@@ -19,6 +20,8 @@ set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root" || exit 66
+# shellcheck source-path=SCRIPTDIR source=macos-fileprovider-smoke-lib.sh
+source "$root/scripts/macos-fileprovider-smoke-lib.sh"
 
 # Opening a placeholder from a shell that was started by some automation tools fails with EDEADLK, because they turn
 # dataless-file materialisation off for the process tree. Everything below runs with it switched back on.
@@ -49,9 +52,6 @@ latencies=()
 
 now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time*1000'; }
 
-# run_t <seconds> <command...>: a command that is stopped if it takes longer.
-run_t() { local s="$1"; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
-
 ctl() { printf '%s\n' "$*" | nc -U "$ctl_sock"; }
 
 check() { # check <id> <ok 0|1> <message>
@@ -69,6 +69,15 @@ dataless() { [[ "$(stat -f %Sf "$1" 2>/dev/null)" == *dataless* ]]; }
 count_dataless() { local n=0 f; for f in "$@"; do dataless "$f" && n=$((n + 1)); done; echo "$n"; }
 
 sha() { shasum -a 256 "$1" | cut -c1-16; }
+
+# hydrate <path>: opens a file the way an app would, to bring its content down. A read that fails says so, and a refusal
+# by macOS is named as one, so the checks that follow are not read as the extension's fault.
+hydrate() {
+  smoke_read 120 "$1" /dev/null
+  local rc=$?
+  (( rc == 0 )) || echo "   reading $1 $(smoke_read_outcome "$rc"): ${SMOKE_READ_ERR:-no message}"
+  return "$rc"
+}
 
 # server_commit_ms <path> <version>: when the fake server recorded that version (from the host's own log), or empty.
 server_commit_ms() { grep -E "^SERVER [0-9]+ $1 version=$2 " "$host_out" | tail -1 | awk '{print $2}'; }
@@ -147,6 +156,16 @@ if ! wait_until 90 grep -q READY "$host_out"; then
 fi
 echo "   ready; $mount_name is linked at $link"
 
+# One look at the mount before anything is scored: when macOS refuses this process the folder every list and read fails
+# the same way, and none of that says anything about the extension.
+smoke_require_access "$link/"
+access=$?
+if (( access == SMOKE_ACCESS_DENIED )); then
+  exit "$SMOKE_ACCESS_DENIED"
+elif (( access != 0 )); then
+  exit 1
+fi
+
 # SMOKE_ONLY=access prints which time values move when ordinary programs read a materialised file, then stops.
 if [[ "${SMOKE_ONLY:-}" == access ]]; then
   real="$(cd -P "$link" && pwd -P)"
@@ -206,11 +225,16 @@ fi
 
 echo "== 2. opening a placeholder hydrates it"
 t0="$(now_ms)"
-got="$(run_t 120 cat "$link/hello.txt" | shasum -a 256 | cut -c1-16)"
+smoke_read 120 "$link/hello.txt" "$work/hello.read"; read_rc=$?
 t1="$(now_ms)"
 want="$(server_sha hello.txt)"
-rc=1; [[ "$got" == "$want" ]] && ! dataless "$link/hello.txt" && rc=0
-check open-hydrates "$rc" "cat returned sha $got (server $want) in $(( t1 - t0 )) ms; file no longer dataless"
+if (( read_rc == 0 )); then
+  got="$(sha "$work/hello.read")"
+  rc=1; [[ "$got" == "$want" ]] && ! dataless "$link/hello.txt" && rc=0
+  check open-hydrates "$rc" "cat returned sha $got (server $want) in $(( t1 - t0 )) ms; file no longer dataless"
+else
+  check open-hydrates 1 "the read was $(smoke_read_outcome "$read_rc"), so no content was compared: ${SMOKE_READ_ERR:-no message}"
+fi
 
 echo "== 2b. an empty file lists, opens and stays empty"
 ctl "seed empty.txt 0 9" > /dev/null
@@ -218,17 +242,17 @@ rc=1
 if wait_until 90 test -e "$link/empty.txt"; then
   # A read that fails also prints nothing, which would match the hash of an empty file, so the command's own status is required.
   empty_bytes="$work/empty.read"
-  run_t 120 cat "$link/empty.txt" > "$empty_bytes"; empty_read=$?
+  smoke_read 120 "$link/empty.txt" "$empty_bytes"; empty_read=$?
   empty_sha="$(shasum -a 256 < "$empty_bytes" | cut -c1-16)"
   empty_size="$(stat -f %z "$link/empty.txt" 2>/dev/null)"
   [[ "$empty_read" == 0 && "$empty_sha" == "$(printf '' | shasum -a 256 | cut -c1-16)" && "$empty_size" == 0 ]] && rc=0
 fi
-check empty-file-opens "$rc" "empty.txt listed, cat exited ${empty_read:-unread} with no bytes, size ${empty_size:-unknown}"
+check empty-file-opens "$rc" "empty.txt listed, the read was $(smoke_read_outcome "${empty_read:-1}") with no bytes, size ${empty_size:-unknown}"
 
 echo "== 3. a second device taking a file evicts it here"
 ctl "seed take.txt 4000 3" > /dev/null
 wait_until 60 test -e "$link/take.txt"
-run_t 120 cat "$link/take.txt" > /dev/null
+hydrate "$link/take.txt"
 t0="$(now_ms)"
 ctl "b-pull take.txt" > /dev/null
 if wait_until 120 dataless "$link/take.txt"; then
@@ -240,7 +264,7 @@ fi
 echo "== 4. an edit here uploads"
 ctl "seed edit.txt 3000 4" > /dev/null
 wait_until 60 test -e "$link/edit.txt"
-run_t 120 cat "$link/edit.txt" > /dev/null
+hydrate "$link/edit.txt"
 sleep 3
 
 t0="$(now_ms)"; echo "appended by a shell" >> "$link/edit.txt"
@@ -324,7 +348,7 @@ ctl "seed tree/.git/HEAD 40 5" > /dev/null
 for f in a b c d; do ctl "seed tree/src/$f.txt 2000 6" > /dev/null; done
 ctl "seed tree/README.md 900 7" > /dev/null
 wait_until 60 test -e "$link/tree/src/d.txt"
-run_t 120 cat "$link/tree/src/a.txt" > /dev/null
+hydrate "$link/tree/src/a.txt"
 all_hydrated() { for p in .git/HEAD src/b.txt src/c.txt src/d.txt README.md; do dataless "$link/tree/$p" && return 1; done; return 0; }
 t0="$(now_ms)"
 if wait_until 120 all_hydrated; then
@@ -336,7 +360,7 @@ fi
 echo "== 8. evict returns a file to a placeholder"
 ctl "seed evict.txt 2500 8" > /dev/null
 wait_until 60 test -e "$link/evict.txt"
-run_t 120 cat "$link/evict.txt" > /dev/null
+hydrate "$link/evict.txt"
 sleep 2
 t0="$(now_ms)"
 ctl "a-evict evict.txt" | sed 's/^/   /'
@@ -353,17 +377,23 @@ ctl "b-pull busy.bin" > /dev/null
 ctl "block-b-uploads" > /dev/null
 ctl "b-write busy.bin 3145728 10" > /dev/null
 sleep 5
-err="$(run_t 60 cat "$link/busy.bin" 2>&1 >/dev/null)"
-cat_rc=$?
-echo "   cat exit status $cat_rc: $err"
-rc=1; [[ $cat_rc != 0 ]] && dataless "$link/busy.bin" && rc=0
-check pending-upload "$rc" "cat failed (status $cat_rc) and busy.bin stayed a placeholder: ${err:-no message}"
+smoke_read 60 "$link/busy.bin" /dev/null; cat_rc=$?
+err="$SMOKE_READ_ERR"
+echo "   the read was $(smoke_read_outcome "$cat_rc"): $err"
+# The open must fail because the file is pending elsewhere; a refusal by macOS fails it too and proves nothing.
+rc=1; [[ $cat_rc != 0 && $cat_rc != "$SMOKE_ACCESS_DENIED" ]] && dataless "$link/busy.bin" && rc=0
+check pending-upload "$rc" "the read was $(smoke_read_outcome "$cat_rc") and busy.bin stayed a placeholder: ${err:-no message}"
 grep -E "pending_upload|PendingUpload" "$DRIVE_TEST_LOG" | tail -1 | cut -c1-160 | sed 's/^/   daemon log: /'
 ctl "release-b-uploads" > /dev/null
 if wait_commit busy.bin 2 "$(now_ms)" 120 > /dev/null; then
-  got="$(run_t 120 cat "$link/busy.bin" 2>/dev/null | shasum -a 256 | cut -c1-16)"
-  rc=1; [[ "$got" == "$(server_sha busy.bin)" ]] && rc=0
-  check pending-upload-retry "$rc" "after the other device's upload committed the file opens (sha $got)"
+  smoke_read 120 "$link/busy.bin" "$work/busy.read"; read_rc=$?
+  if (( read_rc == 0 )); then
+    got="$(sha "$work/busy.read")"
+    rc=1; [[ "$got" == "$(server_sha busy.bin)" ]] && rc=0
+    check pending-upload-retry "$rc" "after the other device's upload committed the file opens (sha $got)"
+  else
+    check pending-upload-retry 1 "after the other device's upload committed the read was $(smoke_read_outcome "$read_rc"): ${SMOKE_READ_ERR:-no message}"
+  fi
 else
   check pending-upload-retry 1 "the other device's upload never committed"
 fi
@@ -371,7 +401,7 @@ fi
 echo "== 10. the other device takes a file while this one has an edit not uploaded yet"
 ctl "seed conflict.txt 3000 40" > /dev/null
 wait_until 60 test -e "$link/conflict.txt"
-run_t 120 cat "$link/conflict.txt" > /dev/null
+hydrate "$link/conflict.txt"
 sleep 1
 printf 'my unsynced edit\n' >> "$link/conflict.txt"
 ctl "b-pull conflict.txt" > /dev/null
@@ -389,7 +419,7 @@ fi
 echo "== 11. evicting a file saved a moment ago (what the system does when asked)"
 ctl "seed evictexp.txt 2000 41" > /dev/null
 wait_until 60 test -e "$link/evictexp.txt"
-run_t 120 cat "$link/evictexp.txt" > /dev/null
+hydrate "$link/evictexp.txt"
 sleep 6
 printf 'saved just before evict\n' >> "$link/evictexp.txt"
 evict_out="$(run_t 60 "$drive_bin" evict "$link/evictexp.txt" 2>&1)"

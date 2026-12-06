@@ -11,13 +11,23 @@ public sealed class TestConsole : IConsoleIO
     private readonly Queue<string> _secrets = new();
     private readonly Queue<string> _prompts = new();
 
+    private readonly TextWriter _out;
+    private readonly TextWriter _error;
+
+    public TestConsole()
+    {
+        // A following command writes from its own task while the test reads what was written.
+        _out = TextWriter.Synchronized(OutWriter);
+        _error = TextWriter.Synchronized(ErrorWriter);
+    }
+
     public StringWriter OutWriter { get; } = new();
 
     public StringWriter ErrorWriter { get; } = new();
 
-    public TextWriter Out => OutWriter;
+    public TextWriter Out => _out;
 
-    public TextWriter Error => ErrorWriter;
+    public TextWriter Error => _error;
 
     public MemoryStream RawOut { get; } = new();
 
@@ -25,9 +35,27 @@ public sealed class TestConsole : IConsoleIO
 
     public bool IsInputInteractive { get; set; }
 
-    public string StdOut => OutWriter.ToString();
+    public string StdOut
+    {
+        get
+        {
+            lock (_out)
+            {
+                return OutWriter.ToString();
+            }
+        }
+    }
 
-    public string StdErr => ErrorWriter.ToString();
+    public string StdErr
+    {
+        get
+        {
+            lock (_error)
+            {
+                return ErrorWriter.ToString();
+            }
+        }
+    }
 
     public TestConsole WithSecrets(params string[] secrets)
     {

@@ -15,28 +15,93 @@ internal sealed partial class MountEngine
 
     private async Task DownloadAsync(PrefetchedLease? prefetched, TransferRow transfer, CancellationToken ct)
     {
-        var node = Store.GetNode(MountId, transfer.NodeId);
-        if (node is not { Kind: NodeKind.File, State: NodeState.Placeholder })
+        BeginLeaseUse(transfer.NodeId);
+        try
+        {
+            var node = Store.GetNode(MountId, transfer.NodeId);
+            if (node is not { Kind: NodeKind.File, State: NodeState.Placeholder })
+            {
+                return;
+            }
+
+            var path = PathOf(node);
+            if (_rules.IsIgnored(path))
+            {
+                return;
+            }
+
+            // An eviction drops the downloads queued for a file it takes back to a placeholder: they were queued for a
+            // copy that has since been made, and running one now would bring back a file the user just made cold. A
+            // lease granted for it in a batch is not wanted either.
+            if (!Store.TransferExists(transfer.Id))
+            {
+                await AfterDiscardedDownloadAsync(node.NodeId, path, prefetched?.Grant ?? 0, ct).ConfigureAwait(false);
+                return;
+            }
+
+            var (lease, grant) = await AcquireLeaseAsync(node.NodeId, path, prefetched, ct).ConfigureAwait(false);
+            await StepAsync("download:leased", ct).ConfigureAwait(false);
+            if (await HydrateAsync(node, path, lease, ct, transfer.Id).ConfigureAwait(false))
+            {
+                await AfterDiscardedDownloadAsync(node.NodeId, path, grant, ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            EndLeaseUse(transfer.NodeId);
+            await StepAsync("download:finished", ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// A queued download an eviction removed does nothing, and leaves nothing behind: the lease granted for it goes back
+    /// unless an open or another download has asked since or is still under way, and the path is looked at again, so
+    /// whatever the user did to the file meanwhile is acted on.
+    /// </summary>
+    private async Task AfterDiscardedDownloadAsync(NodeId nodeId, string path, long grant, CancellationToken ct)
+    {
+        QueuePath(path, TimeSpan.Zero);
+        if (IsReader || grant <= 0)
         {
             return;
         }
 
-        var path = PathOf(node);
-        if (_rules.IsIgnored(path))
+        try
         {
-            return;
-        }
+            // Inside the write gate, where every grant is noted: a grant after this one, or another hydration of the
+            // file in progress, means the lease is wanted, and it is kept.
+            await MountWriteAsync(
+                async () =>
+                {
+                    if (Store.GetNode(MountId, nodeId) is { State: NodeState.Placeholder }
+                        && _grants.GetValueOrDefault(nodeId) == grant
+                        && _leaseUsers.GetValueOrDefault(nodeId) <= 1)
+                    {
+                        await Api.ReleaseLeaseAsync(nodeId, ct).ConfigureAwait(false);
+                    }
 
-        var lease = await AcquireLeaseAsync(node.NodeId, path, prefetched, ct).ConfigureAwait(false);
-        await StepAsync("download:leased", ct).ConfigureAwait(false);
-        await HydrateAsync(node, path, lease, ct).ConfigureAwait(false);
+                    return 0;
+                },
+                0,
+                ct).ConfigureAwait(false);
+        }
+        catch (DriveApiException ex)
+        {
+            _log.LogWarning(ex, "Could not release the lease on {Path} after dropping its download; it will expire.", path);
+        }
+        catch (HttpRequestException ex)
+        {
+            _log.LogWarning(ex, "Could not release the lease on {Path} after dropping its download; it will expire.", path);
+        }
     }
 
     /// <summary>
     /// Downloads the lease's version into a temp file, verifying every chunk and the whole file, then hands it to the
     /// adapter. Chunks the file's previous local content already has are copied from disk instead of fetched.
     /// </summary>
-    private async Task HydrateAsync(NodeRow node, string path, LeaseInfo lease, CancellationToken ct)
+    /// <remarks><paramref name="transferId"/> names the queued download this runs for; it is null for an open or a refresh.</remarks>
+    /// <returns>Whether the queued download was found removed by an eviction, and nothing was done.</returns>
+    private async Task<bool> HydrateAsync(NodeRow node, string path, LeaseInfo lease, CancellationToken ct, long? transferId = null)
     {
         // One hydration of a file at a time: a pull and a queued download of the same file would otherwise both
         // write it, the second after the user had already started editing the first one's result.
@@ -47,10 +112,10 @@ internal sealed partial class MountEngine
             var current = Store.GetNode(MountId, node.NodeId);
             if (current is null || (node.State == NodeState.Placeholder && current.State != NodeState.Placeholder))
             {
-                return;
+                return false;
             }
 
-            await HydrateGuardedAsync(current, path, lease, ct).ConfigureAwait(false);
+            return await HydrateGuardedAsync(current, path, lease, transferId, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -58,7 +123,7 @@ internal sealed partial class MountEngine
         }
     }
 
-    private async Task HydrateGuardedAsync(NodeRow node, string path, LeaseInfo lease, CancellationToken ct)
+    private async Task<bool> HydrateGuardedAsync(NodeRow node, string path, LeaseInfo lease, long? transferId, CancellationToken ct)
     {
         var wasPlaceholder = node.State == NodeState.Placeholder;
         var version = lease.Version;
@@ -67,7 +132,7 @@ internal sealed partial class MountEngine
             // Another device took the file after this grant was handed out (a batch grant waits for its turn): nothing
             // is fetched under it, and the file stays as it is.
             _log.LogInformation("Not downloading {Path}: the lease it was granted under has been taken.", path);
-            return;
+            return false;
         }
 
         // Recorded before the download starts: a revocation of an older grant that arrives meanwhile is then stale,
@@ -79,7 +144,34 @@ internal sealed partial class MountEngine
 
         _revokedWhileBusy.TryRemove(node.NodeId, out _);
         _hydratingVersion[node.NodeId] = version?.Number ?? 0;
-        if (wasPlaceholder)
+        if (transferId is { } queued)
+        {
+            // Decided once, under the tree lock an eviction holds while it drops downloads, and before the file is
+            // marked as downloading or anything is fetched: a download the eviction removed never starts, and one that
+            // starts cannot be removed, since only a hot file is evicted.
+            var kept = await WithTreeLockAsync(
+                () =>
+                {
+                    if (!Store.TransferExists(queued))
+                    {
+                        return Task.FromResult(false);
+                    }
+
+                    if (wasPlaceholder)
+                    {
+                        Store.SetState(MountId, node.NodeId, NodeState.Hydrating);
+                    }
+
+                    return Task.FromResult(true);
+                },
+                ct).ConfigureAwait(false);
+            if (!kept)
+            {
+                _hydratingVersion.TryRemove(node.NodeId, out _);
+                return true;
+            }
+        }
+        else if (wasPlaceholder)
         {
             Store.SetState(MountId, node.NodeId, NodeState.Hydrating);
         }
@@ -142,6 +234,19 @@ internal sealed partial class MountEngine
                         Store.SetState(MountId, node.NodeId, NodeState.Placeholder);
                     }
 
+                    return;
+                }
+
+                if (transferId is { } id && !Store.TransferExists(id))
+                {
+                    // Not reached while the decision above holds (only a hot file is evicted); kept so a download whose
+                    // transfer is gone never installs, and the path is looked at again for anything written meanwhile.
+                    if (wasPlaceholder)
+                    {
+                        Store.SetState(MountId, node.NodeId, NodeState.Placeholder);
+                    }
+
+                    QueuePath(currentPath, TimeSpan.Zero);
                     return;
                 }
 
@@ -219,6 +324,7 @@ internal sealed partial class MountEngine
             _hydratingVersion.TryRemove(node.NodeId, out _);
             DeleteQuietly(temp);
         }
+        return false;
     }
 
     /// <summary>Whether the feed has said this device lost the lease at or after the generation <paramref name="lease"/> was granted as.</summary>
@@ -356,10 +462,18 @@ internal sealed partial class MountEngine
         await _interactiveSlots.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var lease = await AcquireLeaseAsync(node.NodeId, path, null, ct).ConfigureAwait(false);
-            await HydrateAsync(node, path, lease, ct).ConfigureAwait(false);
-            // A queued download for the same file has nothing left to do.
-            Store.DeleteQueuedTransfers(MountId, node.NodeId, TransferKind.Download);
+            BeginLeaseUse(node.NodeId);
+            try
+            {
+                var (lease, _) = await AcquireLeaseAsync(node.NodeId, path, null, ct).ConfigureAwait(false);
+                await HydrateAsync(node, path, lease, ct).ConfigureAwait(false);
+                // A queued download for the same file has nothing left to do.
+                Store.DeleteQueuedTransfers(MountId, node.NodeId, TransferKind.Download);
+            }
+            finally
+            {
+                EndLeaseUse(node.NodeId);
+            }
         }
         finally
         {
@@ -420,7 +534,7 @@ internal sealed partial class MountEngine
                 }
             }
 
-            var (lease, taken) = await RequestLeaseInGateAsync(node.NodeId, path, ct).ConfigureAwait(false);
+            var (lease, taken, _) = await RequestLeaseInGateAsync(node.NodeId, path, ct).ConfigureAwait(false);
             if (lease.Version is { } version && version.Number > node.VersionNumber)
             {
                 await HydrateAsync(node, path, lease, ct).ConfigureAwait(false);
@@ -572,7 +686,10 @@ internal sealed partial class MountEngine
         var done = await WithTreeLockAsync(async () =>
         {
             var row = Store.GetNode(MountId, nodeId);
-            if (row is not { State: NodeState.Hot, Kind: NodeKind.File } || Store.ListTransfersForNode(MountId, nodeId).Count > 0)
+            // Only work that carries a change of this device's (an upload, a rename, a delete) keeps the copy. A download
+            // still queued for a hot file was queued while it was a placeholder, for the copy that is now here.
+            if (row is not { State: NodeState.Hot, Kind: NodeKind.File }
+                || Store.ListTransfersForNode(MountId, nodeId).Any(t => t.Kind != TransferKind.Download))
             {
                 return false;
             }
@@ -628,6 +745,7 @@ internal sealed partial class MountEngine
             {
                 Store.SetState(MountId, nodeId, NodeState.Placeholder);
                 Store.ReplaceChunks(MountId, nodeId, []);
+                Store.DeleteTransfers(MountId, nodeId, TransferKind.Download);
             });
             return true;
         }, ct).ConfigureAwait(false);

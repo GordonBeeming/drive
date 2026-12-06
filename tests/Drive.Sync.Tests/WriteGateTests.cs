@@ -18,39 +18,23 @@ public sealed class WriteGateTests
         var gate = new WriteGate();
         await gate.WaitAsync(false, CancellationToken.None);
         var order = new List<string>();
-        var normal1 = Task.Run(async () =>
+
+        // Each wait joins its queue before WaitAsync returns, so the queue order is the order of these calls, not of
+        // whichever thread happens to run first.
+        async Task GoThroughAsync(Task waiting, string name)
         {
-            await gate.WaitAsync(false, CancellationToken.None);
+            await waiting;
             lock (order)
             {
-                order.Add("normal1");
+                order.Add(name);
             }
 
             gate.Release();
-        });
-        await Task.Delay(100);
-        var normal2 = Task.Run(async () =>
-        {
-            await gate.WaitAsync(false, CancellationToken.None);
-            lock (order)
-            {
-                order.Add("normal2");
-            }
+        }
 
-            gate.Release();
-        });
-        await Task.Delay(100);
-        var urgent = Task.Run(async () =>
-        {
-            await gate.WaitAsync(true, CancellationToken.None);
-            lock (order)
-            {
-                order.Add("urgent");
-            }
-
-            gate.Release();
-        });
-        await Task.Delay(100);
+        var normal1 = GoThroughAsync(gate.WaitAsync(false, CancellationToken.None), "normal1");
+        var normal2 = GoThroughAsync(gate.WaitAsync(false, CancellationToken.None), "normal2");
+        var urgent = GoThroughAsync(gate.WaitAsync(true, CancellationToken.None), "urgent");
 
         gate.Release();
         await Task.WhenAll(normal1, normal2, urgent);

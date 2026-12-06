@@ -546,10 +546,13 @@ public sealed class DriveApiClientTests
             await Task.Delay(400, ct);
             return await StubHttpHandler.Json(HttpStatusCode.OK, new ChangePage([], 5, 5, false), DriveJsonContext.Default.ChangePage);
         });
+        // The answer comes at least four times the ordinary timeout after the call (a delay never ends early), which is
+        // what is checked. The long poll's own budget is far beyond that, so a slow machine waking the handler late is
+        // not mistaken for the long poll giving up; that limit has its own test below.
         var (client, _) = Create(handler, configure: o =>
         {
             o.RequestTimeout = TimeSpan.FromMilliseconds(100);
-            o.LongPollHold = TimeSpan.FromMilliseconds(600);
+            o.LongPollHold = TimeSpan.FromSeconds(30);
             o.LongPollGrace = TimeSpan.FromMilliseconds(300);
         });
 

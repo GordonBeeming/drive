@@ -104,12 +104,28 @@ public sealed class ServiceCommandTests
         using var cts = new CancellationTokenSource();
 
         var run = ServiceCommand.LogsAsync(cli.Context, follow: true, lines: 10, cts.Token);
-        await Task.Delay(300);
         await File.AppendAllTextAsync(cli.Paths.ServiceLogFile, "second\n");
-        await Task.Delay(900);
-        await cts.CancelAsync();
 
-        Assert.Equal(0, await run);
+        // Cancelled once the appended line has been printed, however long the follower took to get to it, and in every
+        // case before the test ends, so a failed check never leaves the follower polling a deleted folder.
+        int exitCode;
+        try
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+            while (!cli.Console.StdOut.Contains("second", StringComparison.Ordinal))
+            {
+                Assert.True(DateTime.UtcNow < deadline, $"The appended line was not printed; got: {cli.Console.StdOut}");
+                Assert.False(run.IsCompleted, "Following stopped before it was cancelled.");
+                await Task.Delay(20);
+            }
+        }
+        finally
+        {
+            await cts.CancelAsync();
+            exitCode = await run;
+        }
+
+        Assert.Equal(0, exitCode);
         Assert.Equal("first\nsecond\n", cli.Console.StdOut.ReplaceLineEndings("\n"));
     }
 

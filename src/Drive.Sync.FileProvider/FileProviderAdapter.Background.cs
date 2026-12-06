@@ -75,7 +75,12 @@ public sealed partial class FileProviderAdapter
     {
         try
         {
-            var failures = await _host.RequestDownloadAsync(_domain, ids, ct).ConfigureAwait(false);
+            IReadOnlyList<HostItemFailure> failures;
+            using (BeginSystemOperation(ids))
+            {
+                failures = await _host.RequestDownloadAsync(_domain, ids, ct).ConfigureAwait(false);
+            }
+
             foreach (var id in ids.Except(failures.Select(f => f.ItemId)))
             {
                 _downloadAttempts.TryRemove(id, out _);
@@ -520,13 +525,21 @@ public sealed partial class FileProviderAdapter
     /// </summary>
     private async Task CheckAgainstPendingAsync(ItemRow row, string full, DomainFileInfo info, string path, CancellationToken ct)
     {
+        var epoch = SystemEpochOf(row.Id);
         var diskHash = await ContentHash.OfFileAsync(full, ct).ConfigureAwait(false);
+        if (!StillAsSeen(new Source(full, info.Size, info.ModifiedTicks)))
+        {
+            // Read while the file was changing under the read: not a save, and the next pass looks at it again.
+            _tracked.TryRemove(path, out _);
+            TrackSoon(path);
+            return;
+        }
 
         // Tests use this to let a save land between what the poll read and what it changes.
         AfterPendingRead?.Invoke(diskHash);
         if (string.Equals(diskHash, row.CurrentHash, StringComparison.Ordinal))
         {
-            UpdateIfObserved(row, r => r with { HashedSize = info.Size, HashedTicks = info.ModifiedTicks });
+            PublishObservation(row, epoch, r => r with { HashedSize = info.Size, HashedTicks = info.ModifiedTicks });
             return;
         }
 
@@ -537,15 +550,22 @@ public sealed partial class FileProviderAdapter
 
         // A save the system delivered after the row was read replaced the staged copy this look is about; it is that
         // delivery's to upload, and the next poll compares the folder against it.
-        var replaced = UpdateIfObserved(row, r => r with
+        ItemRow? replaced = null;
+        if (!PublishObservation(row, epoch, r => replaced = r with
+            {
+                CurrentHash = diskHash,
+                Size = info.Size,
+                HashedSize = info.Size,
+                HashedTicks = info.ModifiedTicks,
+                StagedPath = null,
+                StagedKind = StagedKind.None,
+            }))
         {
-            CurrentHash = diskHash,
-            Size = info.Size,
-            HashedSize = info.Size,
-            HashedTicks = info.ModifiedTicks,
-            StagedPath = null,
-            StagedKind = StagedKind.None,
-        });
+            _tracked.TryRemove(path, out _);
+            TrackSoon(path);
+            return;
+        }
+
         if (replaced is null)
         {
             return;
@@ -682,6 +702,9 @@ public sealed partial class FileProviderAdapter
         }
     }
 
+    /// <summary>Test seam: runs after a watched path's busy check and before the file is looked at.</summary>
+    internal Func<string, Task>? BeforeWatchedLook { get; set; }
+
     /// <summary>
     /// A path in the domain folder changed. When the content of a file the system holds differs from what the
     /// engine last saw, tell the engine now instead of waiting for the system to report the edit.
@@ -702,6 +725,18 @@ public sealed partial class FileProviderAdapter
             return;
         }
 
+        // The system is taking or placing this file's bytes for us; it is looked at again when it has finished.
+        if (IsSystemBusy(row.Id))
+        {
+            return;
+        }
+
+        // Tests use this to let the system start work on the file just after the check above.
+        if (BeforeWatchedLook is { } beforeLook)
+        {
+            await beforeLook(row.Id).ConfigureAwait(false);
+        }
+
         var full = LocalFile(_domainPath, path);
         if (_fs.Stat(full) is not { IsDirectory: false, IsDataless: false } info)
         {
@@ -715,7 +750,18 @@ public sealed partial class FileProviderAdapter
         }
 
         var before = row.CurrentHash;
-        var hash = await CurrentHashAsync(row, new Source(full, info.Size, info.ModifiedTicks), ct).ConfigureAwait(false);
+        var seen = new Source(full, info.Size, info.ModifiedTicks);
+        var (hash, counts) = await ObserveHashAsync(row, seen, ct).ConfigureAwait(false);
+
+        // A look that was set aside recorded nothing, so the next one still finds the difference and reports it; it is
+        // made from the file's next sighting, whether or not its size and time move again.
+        if (!counts)
+        {
+            _tracked.TryRemove(path, out _);
+            TrackSoon(path);
+            return;
+        }
+
         if (string.Equals(hash, before, StringComparison.Ordinal)
             || (before is null && string.Equals(hash, row.CleanHash, StringComparison.Ordinal)))
         {
