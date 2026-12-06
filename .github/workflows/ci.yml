@@ -59,12 +59,14 @@ jobs:
       - name: Smoke test the CLI
         run: ./src/Drive.Cli/bin/Release/net11.0/osx-arm64/publish/drive --version
 
-      # These two need the system security tool, LibreSSL and a pseudo-terminal, so they skip on Linux.
+      # These need the system security tool, LibreSSL, codesign or a pseudo-terminal, so they skip on Linux.
       - name: Script tests that need macOS
         run: |
           set -euo pipefail
           scripts/tests/import-certificate.test.sh
           scripts/tests/store-notary-credentials.test.sh
+          scripts/tests/verify-lib.test.sh
+          scripts/tests/check-entitlements.test.sh
 
       - name: Detect the Xcode project
         id: macos

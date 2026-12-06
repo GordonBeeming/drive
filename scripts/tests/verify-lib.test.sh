@@ -25,8 +25,13 @@ cp "$work/universal" "$work/plain"
 codesign --force --options runtime --timestamp=none --sign - "$work/hardened" 2> /dev/null
 codesign --force --timestamp=none --sign - "$work/plain" 2> /dev/null
 
-has_hardened_runtime "$work/hardened"
-assert_eq "hardened runtime: detected" 0 "$?"
+# The SIGPIPE is a race between grep leaving and codesign finishing, so one pass can get lucky; the old
+# pipe failed most of 5 passes, so repeat enough that it cannot slip through.
+detected=0
+for _ in $(seq 1 20); do
+  has_hardened_runtime "$work/hardened" && detected=$((detected + 1))
+done
+assert_eq "hardened runtime: detected on every one of 20 passes" 20 "$detected"
 has_hardened_runtime "$work/plain"
 assert_eq "no hardened runtime: not detected" 1 "$?"
 has_hardened_runtime "$work/missing"
