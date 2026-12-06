@@ -5,6 +5,10 @@
 # Env: CERTIFICATE_BASE64, CERTIFICATE_PASSWORD, RUNNER_TEMP, GITHUB_ENV; OPENSSL overrides the openssl used for the .p12.
 set -euo pipefail
 
+# shellcheck source=macos-keychain-lib.sh
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "${BASH_SOURCE[0]}")/macos-keychain-lib.sh"
+
 : "${CERTIFICATE_BASE64:?DEVELOPER_ID_CERTIFICATE is not set for this environment}"
 : "${CERTIFICATE_PASSWORD:?DEVELOPER_ID_PASSWORD is not set for this environment}"
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
@@ -28,6 +32,9 @@ echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
 # Long lock timeout so the keychain does not lock mid-notarization.
 security set-keychain-settings -lut 21600 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
+# codesign finds the identity through the user search list, so the keychain joins it, after the entries
+# already there. The default keychain is left alone; macos-remove-keychain.sh takes this entry back off.
+keychain_list_add "$keychain"
 
 # `security import` takes a .p12 passphrase only as -P on its command line (or a GUI prompt), so the
 # real one never goes near it. openssl reads it from the environment and writes the key and the
