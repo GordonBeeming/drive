@@ -9,6 +9,10 @@ if [[ $# -ne 1 ]]; then
 fi
 dmg="$1"
 
+# shellcheck source=macos-verify-lib.sh
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "${BASH_SOURCE[0]}")/macos-verify-lib.sh"
+
 work="$(mktemp -d)"
 mount_point="$work/mount"
 mkdir -p "$mount_point"
@@ -40,7 +44,9 @@ archs="$(lipo -archs "$cli")"
 for want in arm64 x86_64; do
   [[ " $archs " == *" $want "* ]] || { echo "verify: $cli is missing $want (has: $archs)" >&2; exit 1; }
 done
-codesign -dv "$cli" 2>&1 | grep -q 'flags=.*runtime' || { echo "verify: $cli lacks the hardened runtime flag" >&2; exit 1; }
-codesign -dv "$app/Contents/PlugIns/"*.appex 2>&1 | grep -q 'flags=.*runtime' || { echo "verify: extension lacks the hardened runtime flag" >&2; exit 1; }
+has_hardened_runtime "$cli" || { echo "verify: $cli lacks the hardened runtime flag" >&2; exit 1; }
+for extension in "$app/Contents/PlugIns/"*.appex; do
+  has_hardened_runtime "$extension" || { echo "verify: $extension lacks the hardened runtime flag" >&2; exit 1; }
+done
 
 echo "verify: $dmg ok ($archs)"

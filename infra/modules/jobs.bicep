@@ -171,4 +171,3 @@ resource sweep 'Microsoft.App/jobs@2025-01-01' = {
 output migrateName string = migrate.name
 output cutoverName string = cutover.name
 output sweepName string = sweep.name
-output sweepCreatedAt string = sweep.systemData.createdAt

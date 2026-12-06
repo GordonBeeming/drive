@@ -268,7 +268,9 @@ resource nsgResources 'Microsoft.Network/networkSecurityGroups@2024-05-01' = [fo
         sourcePortRange: '*'
         sourceAddressPrefix: rule.sourceAddressPrefix
         destinationAddressPrefix: rule.destinationAddressPrefix
-        destinationPortRanges: rule.destinationPortRanges
+        // Azure accepts "any port" only as the single range '*'; the list form refuses it.
+        destinationPortRange: rule.destinationPortRanges == ['*'] ? '*' : null
+        destinationPortRanges: rule.destinationPortRanges == ['*'] ? [] : rule.destinationPortRanges
       }
     }]
   }
