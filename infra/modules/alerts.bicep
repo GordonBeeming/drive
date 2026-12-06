@@ -29,10 +29,10 @@ param failureMarker string = 'Job failed'
 // the alert goes quiet, so confirm the queries return rows after the first run.
 //
 // A new environment has no successful sweep until the first nightly run, which would raise this alert
-// straight after the first deployment. The query therefore reports a success until the job is older
-// than the alert window, which gives the schedule at least one full run before silence counts.
-@description('When the sweep job was created, as an ISO 8601 time. Taken from the job itself, so it does not move on later deployments.')
-param sweepJobCreatedAt string
+// straight after the first deployment. The query therefore reports a success until the environment is
+// older than the alert window, which gives the schedule at least one full run before silence counts.
+@description('When the environment was created, as an ISO 8601 time. It is the Log Analytics workspace\'s creation date: a deployment cannot read a job\'s own creation time, and the workspace is made with the environment and does not move on later deployments.')
+param environmentCreatedAt string
 
 var sweepQuery = join([
   'union isfuzzy=true'
@@ -40,7 +40,7 @@ var sweepQuery = join([
   '  (datatable(TimeGenerated: datetime, Log: string)[])'
   '| where TimeGenerated > ago(48h)'
   '| summarize Successes = countif(Log has \'${sweepSuccessMarker}\')'
-  '| project SuccessCount = iff(now() < datetime(${sweepJobCreatedAt}) + 2d, 1, Successes)'
+  '| project SuccessCount = iff(now() < datetime(${environmentCreatedAt}) + 2d, 1, Successes)'
 ], '\n')
 
 var migrateQuery = join([

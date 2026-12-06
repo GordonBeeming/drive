@@ -361,7 +361,7 @@ module alerts 'modules/alerts.bicep' = {
     migrateJobName: jobs.outputs.migrateName
     cutoverJobName: jobs.outputs.cutoverName
     sweepJobName: jobs.outputs.sweepName
-    sweepJobCreatedAt: jobs.outputs.sweepCreatedAt
+    environmentCreatedAt: monitoring.outputs.workspaceCreatedAt
   }
 }
 

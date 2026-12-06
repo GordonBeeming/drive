@@ -38,4 +38,5 @@ resource actionGroup 'Microsoft.Insights/actionGroups@2023-01-01' = if (!empty(a
 output workspaceId string = workspace.id
 output workspaceName string = workspace.name
 output workspaceCustomerId string = workspace.properties.customerId
+output workspaceCreatedAt string = workspace.properties.createdDate
 output actionGroupId string = !empty(alertEmail) ? actionGroup.id : ''
