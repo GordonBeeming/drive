@@ -26,6 +26,9 @@ The workflow signs in with OpenID Connect, so no client secret exists. Make one 
 ENV=dev
 OWNER=<github-owner>
 SUB=<subscription-id>
+# GitHub puts the owner's and the repository's numeric ids in the subject, so a renamed or recreated
+# repository can't reuse it: repo:<owner>@<owner id>/drive@<repository id>:environment:<environment>
+SUBJECT="$(gh api "repos/$OWNER/drive" --jq '"repo:\(.owner.login)@\(.owner.id)/\(.name)@\(.id)"'):environment:$ENV"
 
 APP_ID=$(az ad app create --display-name "drive-deploy-$ENV" --query appId -o tsv)
 az ad sp create --id "$APP_ID"
@@ -33,10 +36,12 @@ az ad sp create --id "$APP_ID"
 az ad app federated-credential create --id "$APP_ID" --parameters '{
   "name": "github-'"$ENV"'",
   "issuer": "https://token.actions.githubusercontent.com",
-  "subject": "repo:'"$OWNER"'/drive:environment:'"$ENV"'",
+  "subject": "'"$SUBJECT"'",
   "audiences": ["api://AzureADTokenExchange"]
 }'
 ```
+
+If the sign-in step fails with `AADSTS700213`, the error prints the subject GitHub presented. The credential's subject must equal it exactly.
 
 Role assignments, at subscription scope because the template creates the resource group:
 
