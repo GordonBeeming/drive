@@ -20,7 +20,7 @@ Once an environment exists, the deploy workflow takes over routine deployments. 
 
 ## 2. GitHub OIDC credential for the deploy workflow
 
-The workflow signs in with OpenID Connect, so no client secret exists. Make one app registration per environment, with a federated credential that only accepts that environment.
+The workflow signs in with OpenID Connect, so no client secret exists. Make one app registration per environment, with a federated credential that only accepts that environment. This step needs the GitHub CLI signed in (`gh auth status`) as well as `az`, because the subject is read from GitHub. If the `echo` below prints an error instead of a subject, stop and fix the lookup before running the rest.
 
 ```sh
 ENV=dev
@@ -28,7 +28,10 @@ OWNER=<github-owner>
 SUB=<subscription-id>
 # GitHub puts the owner's and the repository's numeric ids in the subject, so a renamed or recreated
 # repository can't reuse it: repo:<owner>@<owner id>/drive@<repository id>:environment:<environment>
-SUBJECT="$(gh api "repos/$OWNER/drive" --jq '"repo:\(.owner.login)@\(.owner.id)/\(.name)@\(.id)"'):environment:$ENV"
+REPO_SUBJECT="$(gh api "repos/$OWNER/drive" --jq '"repo:\(.owner.login)@\(.owner.id)/\(.name)@\(.id)"')"
+# Empty when the lookup failed, so the credential below refuses to be created with a subject that can't match.
+SUBJECT="${REPO_SUBJECT:+$REPO_SUBJECT:environment:$ENV}"
+echo "${SUBJECT:?the repository lookup failed; check gh auth status and OWNER, then start this step again}"
 
 APP_ID=$(az ad app create --display-name "drive-deploy-$ENV" --query appId -o tsv)
 az ad sp create --id "$APP_ID"
@@ -36,7 +39,7 @@ az ad sp create --id "$APP_ID"
 az ad app federated-credential create --id "$APP_ID" --parameters '{
   "name": "github-'"$ENV"'",
   "issuer": "https://token.actions.githubusercontent.com",
-  "subject": "'"$SUBJECT"'",
+  "subject": "'"${SUBJECT:?no subject, run the lookup above first}"'",
   "audiences": ["api://AzureADTokenExchange"]
 }'
 ```
