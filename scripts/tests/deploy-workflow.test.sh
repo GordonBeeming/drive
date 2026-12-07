@@ -45,6 +45,7 @@ assert_contains "deploy: the secret step exists" "$secrets_step" "Write secret p
 if_line="$(grep -E '^        if:' <<< "$secrets_step")"
 assert_contains "deploy: the secret step only runs for a manual run" "$if_line" "github.event_name == 'workflow_dispatch'"
 assert_contains "deploy: the secret step needs set_secrets" "$if_line" "inputs.set_secrets"
+assert_contains "deploy: the secret step never runs in a called workflow" "$if_line" "github.workflow == 'Deploy'"
 
 # Every Key Vault secret is read inside that one step and nowhere else.
 vault_pattern='secrets\.(CLOUDFLARE_TUNNEL_TOKEN|JWT_SIGNING_KEY_[A-Z]+|REFRESH_DERIVATION_KEY_[A-Z]+|BOOTSTRAP_ADMIN_[A-Z]+)'
@@ -59,8 +60,7 @@ assert_not_contains "deploy: no BICEP_PARAMETERS_FILE in the workflow" "$(cat "$
 assert_not_contains "deploy: no BICEP_PARAMETERS_FILE in the argument script" "$(cat "$here/../deploy-args.sh")" "BICEP_PARAMETERS_FILE"
 
 params_step="$(step_of "$deploy" "Write the non-secret parameters")"
-assert_contains "deploy: the parameters file is private" "$params_step" "umask 077"
-assert_contains "deploy: environmentName is the input" "$params_step" '--arg environment_name "${INPUT_ENVIRONMENT}"'
+assert_contains "deploy: environmentName is the input" "$params_step" 'ENVIRONMENT_NAME: ${{ inputs.environment }}'
 assert_contains "deploy: sqlAdminObjectId is a secret" "$params_step" 'SQL_ADMIN_OBJECT_ID: ${{ secrets.SQL_ADMIN_OBJECT_ID }}'
 assert_contains "deploy: sqlAdminLogin is a secret" "$params_step" 'SQL_ADMIN_LOGIN: ${{ secrets.SQL_ADMIN_LOGIN }}'
 assert_contains "deploy: cloudflaredImageDigest is a variable" "$params_step" 'CLOUDFLARED_IMAGE_DIGEST: ${{ vars.CLOUDFLARED_IMAGE_DIGEST }}'
@@ -70,9 +70,10 @@ assert_contains "deploy: the cleanup removes the parameters file" "$cleanup_step
 assert_contains "deploy: the argument script reads the temp file" "$(cat "$here/../deploy-args.sh")" '@${RUNNER_TEMP}/bicep-params.json'
 
 # --- The guard and the source check -----------------------------------------------------------------------
-job_if="$(awk '/^    if: >-/{f=1; next} f && /^    [a-z]/{exit} f{print}' "$deploy")"
-assert_contains "deploy: runs from the default branch" "$job_if" "github.event.repository.default_branch"
-assert_contains "deploy: a tag ref is only for a release" "$job_if" "inputs.source == 'release' && startsWith(github.ref, 'refs/tags/v')"
+job_if="$(grep -E '^    if:' "$deploy")"
+assert_contains "deploy: runs from the default branch" "$job_if" "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+assert_not_contains "deploy: no tag ref may deploy" "$job_if" "refs/tags"
+assert_not_contains "deploy: the guard is the default branch alone" "$job_if" "||"
 source_step="$(step_of "$deploy" "Check what may be deployed here")"
 assert_contains "deploy: the pairing is checked by deploy-source.sh" "$source_step" 'scripts/deploy-source.sh "${INPUT_ENVIRONMENT}" "${INPUT_SOURCE}" "${INPUT_REFERENCE}"'
 checkout_pos="$(grep -n 'actions/checkout' "$deploy" | head -1 | cut -d: -f1)"
@@ -103,7 +104,13 @@ assert_contains "main: deploys the tested commit" "$dev_call" 'commit: ${{ githu
 assert_not_contains "main: never asks for secrets to be written" "$dev_call" "set_secrets"
 assert_contains "main: only after CI succeeded" "$(cat "$main")" "github.event.workflow_run.conclusion == 'success'"
 assert_contains "main: only for a push" "$(cat "$main")" "github.event.workflow_run.event == 'push'"
-assert_contains "main: one dev deployment at a time" "$(block_of "$main" "concurrency:")" "group: deploy-dev"
+main_group="$(block_of "$main" "concurrency:")"
+assert_contains "main: one dev deployment at a time" "$main_group" "'deploy-dev'"
+assert_contains "main: only a successful CI run joins the group" "$main_group" "github.event.workflow_run.conclusion == 'success'"
+assert_contains "main: only a push joins the group" "$main_group" "github.event.workflow_run.event == 'push'"
+assert_contains "main: only this repository joins the group" "$main_group" "github.event.workflow_run.head_repository.full_name == github.repository"
+assert_contains "main: only the current commit joins the group" "$main_group" "github.event.workflow_run.head_sha == github.sha"
+assert_contains "main: every other run gets a group of its own" "$main_group" "format('main-skipped-{0}', github.run_id)"
 assert_contains "main: a running deployment is never cancelled" "$(block_of "$main" "concurrency:")" "cancel-in-progress: false"
 main_checkouts="$(grep -c 'actions/checkout' "$main")"
 main_pinned_checkouts="$(grep -A2 'actions/checkout' "$main" | grep -c 'ref: ${{ github.event.workflow_run.head_sha }}')"
@@ -124,5 +131,20 @@ assert_contains "release: deploys the version just released" "$prod_call" 'versi
 assert_contains "release: prod deployments queue, never cancel" "$prod_call" "group: deploy-prod"
 assert_contains "release: a running prod deployment is never cancelled" "$prod_call" "cancel-in-progress: false"
 assert_not_contains "release: never asks for secrets to be written" "$prod_call" "set_secrets"
+assert_contains "release: a tag-pushed release skips prod" "$prod_call" "if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+
+prune_job="$(block_of "$main" "  prune:")"
+assert_contains "main: prune waits for the images" "$prune_job" "images"
+assert_contains "main: prune waits for a successful deployment" "$prune_job" "needs: [gate, images, deploy]"
+assert_contains "main: prune never deletes the build it deployed" "$prune_job" 'export KEEP_TAGS="main-${DEPLOYED_SHA}"'
+assert_contains "main: the deployed sha is the tested commit" "$prune_job" 'DEPLOYED_SHA: ${{ github.event.workflow_run.head_sha }}'
+
+params_run="$(step_of "$deploy" "Write the non-secret parameters")"
+assert_contains "deploy: the parameters come from the tested script" "$params_run" 'run: scripts/write-deploy-params.sh "${RUNNER_TEMP}/bicep-params.json"'
+for name in ENVIRONMENT_NAME SQL_ADMIN_OBJECT_ID SQL_ADMIN_LOGIN CLOUDFLARED_IMAGE_DIGEST SQL_ADMIN_PRINCIPAL_TYPE SQL_DATABASE_SKU ENABLE_DEFENDER_FOR_STORAGE ADDITIONAL_TRUSTED_PROXY_CIDRS ALERT_EMAIL; do
+  assert_contains "deploy: $name reaches the parameters script" "$params_run" "          ${name}: "
+done
+assert_contains "deploy: the alert email is a secret" "$params_run" 'ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}'
+assert_contains "deploy: the trusted proxy ranges are a variable" "$params_run" 'ADDITIONAL_TRUSTED_PROXY_CIDRS: ${{ vars.ADDITIONAL_TRUSTED_PROXY_CIDRS }}'
 
 finish

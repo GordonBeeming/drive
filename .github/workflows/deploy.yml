@@ -64,14 +64,10 @@ jobs:
     name: Deploy ${{ inputs.source }} to ${{ inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # A run started from any other branch is skipped before the environment's identity and secrets are
-    # released. A release started by pushing its tag runs on the tag's ref, so that is the one other ref
-    # allowed, and only for a release. Restrict the environment's deployment branches and tags too: this
-    # line lives in the ref's own copy of the workflow, so only the environment setting can stop a branch
-    # that deletes it.
-    if: >-
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-      || (inputs.source == 'release' && startsWith(github.ref, 'refs/tags/v'))
+    # A run started from any other ref is skipped before the environment's identity and secrets are
+    # released. Restrict the environment's deployment branches too: this line lives in the ref's own copy
+    # of the workflow, so only the environment setting can stop a branch that deletes it.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     # The environment makes the OIDC subject repo:<owner>/drive:environment:<name>, which is what the
     # federated credential in Entra is bound to, and lets the environment require approval.
     environment: ${{ inputs.environment }}
@@ -102,14 +98,10 @@ jobs:
         run: scripts/deploy-source.sh "${INPUT_ENVIRONMENT}" "${INPUT_SOURCE}" "${INPUT_REFERENCE}"
 
       - name: Validate configuration
-        env:
-          SQL_ADMIN_OBJECT_ID: ${{ secrets.SQL_ADMIN_OBJECT_ID }}
-          SQL_ADMIN_LOGIN: ${{ secrets.SQL_ADMIN_LOGIN }}
-          CLOUDFLARED_IMAGE_DIGEST: ${{ vars.CLOUDFLARED_IMAGE_DIGEST }}
         run: |
           set -euo pipefail
           missing=0
-          for name in AZURE_LOCATION API_PUBLIC_HOSTNAME SQL_ADMIN_OBJECT_ID SQL_ADMIN_LOGIN CLOUDFLARED_IMAGE_DIGEST; do
+          for name in AZURE_LOCATION API_PUBLIC_HOSTNAME; do
             if [[ -z "${!name}" ]]; then
               echo "${name} is not set for ${INPUT_ENVIRONMENT}" >&2
               missing=1
@@ -119,35 +111,25 @@ jobs:
             echo "API_PUBLIC_HOSTNAME must be a bare hostname" >&2
             missing=1
           fi
-          if [[ ! "${CLOUDFLARED_IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "CLOUDFLARED_IMAGE_DIGEST must look like sha256:<64 hex characters>" >&2
-            missing=1
-          fi
           exit "${missing}"
 
-      # The non-secret Bicep parameters. The environment name is the input; the SQL admin's identifiers are
-      # secrets so they stay masked in this public repository's logs. They go in a private file, never on
-      # the command line, and the file is removed at the end of the job.
+      # The Bicep parameters that are not Key Vault secrets. The environment name is the input; the SQL
+      # admin's identifiers and the alert address are secrets so they stay masked in this public repository's
+      # logs. The optional ones are written only when the environment sets them, so a routine deployment
+      # keeps what the environment chose instead of falling back to the Bicep default. They go in a private
+      # file, never on the command line, and the file is removed at the end of the job.
       - name: Write the non-secret parameters
         env:
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
           SQL_ADMIN_OBJECT_ID: ${{ secrets.SQL_ADMIN_OBJECT_ID }}
           SQL_ADMIN_LOGIN: ${{ secrets.SQL_ADMIN_LOGIN }}
           CLOUDFLARED_IMAGE_DIGEST: ${{ vars.CLOUDFLARED_IMAGE_DIGEST }}
-        run: |
-          set -euo pipefail
-          umask 077
-          jq -n \
-            --arg environment_name "${INPUT_ENVIRONMENT}" \
-            --arg sql_admin_object_id "${SQL_ADMIN_OBJECT_ID}" \
-            --arg sql_admin_login "${SQL_ADMIN_LOGIN}" \
-            --arg cloudflared_image_digest "${CLOUDFLARED_IMAGE_DIGEST}" \
-            '{"$schema":"https://schema.management.azure.com/schemas/2015-01-01/deploymentParameters.json#",
-              contentVersion:"1.0.0.0",
-              parameters:{
-                environmentName:{value:$environment_name},
-                sqlAdminObjectId:{value:$sql_admin_object_id},
-                sqlAdminLogin:{value:$sql_admin_login},
-                cloudflaredImageDigest:{value:$cloudflared_image_digest}}}' > "${RUNNER_TEMP}/bicep-params.json"
+          SQL_ADMIN_PRINCIPAL_TYPE: ${{ vars.SQL_ADMIN_PRINCIPAL_TYPE }}
+          SQL_DATABASE_SKU: ${{ vars.SQL_DATABASE_SKU }}
+          ENABLE_DEFENDER_FOR_STORAGE: ${{ vars.ENABLE_DEFENDER_FOR_STORAGE }}
+          ADDITIONAL_TRUSTED_PROXY_CIDRS: ${{ vars.ADDITIONAL_TRUSTED_PROXY_CIDRS }}
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: scripts/write-deploy-params.sh "${RUNNER_TEMP}/bicep-params.json"
 
       # Resource names follow from the environment name alone, so nothing depends on what an earlier
       # deployment, successful or not, left behind.
@@ -213,9 +195,11 @@ jobs:
 
       # Secure parameters are only sent when asked for, and only by a manual run: each one set writes a new
       # Key Vault secret version. They go in a private file, never on the command line, and only the ones
-      # that have a value. A called run has no set_secrets input, so this step can't run for it.
+      # that have a value. A called run has no set_secrets input, and github.workflow is the caller's name
+      # there, so it is "Deploy" only when this workflow was started directly. That keeps the step out of a
+      # called run even when its caller was itself started by a dispatch.
       - name: Write secret parameters
-        if: github.event_name == 'workflow_dispatch' && inputs.set_secrets
+        if: github.event_name == 'workflow_dispatch' && github.workflow == 'Deploy' && inputs.set_secrets
         env:
           CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
           JWT_SIGNING_KEY_CURRENT: ${{ secrets.JWT_SIGNING_KEY_CURRENT }}

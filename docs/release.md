@@ -11,7 +11,7 @@ Anything that lands on `main` deploys to dev. A release deploys to prod. Prod on
 - `gate` stops the run if `main` has moved on since CI started. The attestation records the commit the workflow itself ran at, and for a `workflow_run` that is the latest commit on `main`, so a build of an older commit could not be verified. The newer commit has its own CI run and its own run here.
 - `images` builds `drive-api` and `drive-migrator` from the tested commit, pushes them as `main-<full commit sha>` and attests them with `main.yml` as the signer. There is no version tag and no `latest`. A re-run for the same commit goes through the same `scripts/existing-image.sh` rule as a release: an image that already verifies is reused, one with no attestation is built over, anything else stops the run.
 - `deploy` calls `deploy.yml` with environment `dev`, source `main` and that commit.
-- `prune` keeps the newest 20 `main-*` versions of each image and deletes the rest (`scripts/prune-main-images.sh`). A version that carries any other tag, a release version or `latest`, is never touched.
+- `prune` runs only after `deploy` succeeded. It keeps the newest 20 `main-*` versions of each image and deletes the rest (`scripts/prune-main-images.sh`), except the build that was just deployed, which is passed as `KEEP_TAGS` so a re-run of an old run can't delete the commit it deployed. A version that carries any other tag, a release version or `latest`, is never touched.
 
 The concurrency group is `deploy-dev` and nothing is cancelled: a deployment in flight finishes, GitHub keeps only the newest waiting run, and dev ends on the latest commit. A failed deployment shows as a failed run on the commit and does not block the next push.
 
@@ -27,13 +27,13 @@ The concurrency group is `deploy-dev` and nothing is cancelled: a deployment in 
    - `macos` joins the two into one universal binary, builds `Drive.app`, embeds the binary, signs, notarizes, staples, wraps it in a DMG, notarizes the DMG, and verifies it.
    - `release` creates the GitHub release with `Drive-1.2.3.dmg` and `SHA256SUMS`. If the release already exists it only accepts a DMG with identical bytes; assets are never replaced.
    - `cask` checks that the published DMG matches the notarized one, renders `packaging/drive.rb.in` and pushes `Casks/drive.rb` to the tap.
-   - `deploy-prod` runs last, after `images`, `release` and `cask`, and calls `deploy.yml` with environment `prod`, source `release` and the version. A release that fails before the cask never reaches prod. Add a required reviewer to the `prod` environment if you want that to wait for a click. Its concurrency group is `deploy-prod` and it is never cancelled.
+   - `deploy-prod` runs last, after `images`, `release` and `cask`, and calls `deploy.yml` with environment `prod`, source `release` and the version. A release that fails before the cask never reaches prod. Add a required reviewer to the `prod` environment if you want that to wait for a click. Its concurrency group is `deploy-prod` and it is never cancelled. It only runs when the release was started from `main` (the dispatched release). A release started by pushing a tag skips it, because `prod` only accepts `main` and a tag's copy of a workflow must not be able to ask for prod's identity. Deploy such a release by running Deploy from `main` with source `release` and the version; its images are valid because `deploy-source.sh` accepts an attestation from the version's tag.
 
 If a job fails part way, fix the cause and re-run the failed jobs. The tap push is safe to repeat (an unchanged cask pushes nothing). Rebuilding a version whose release already exists fails at the `release` job, because a notarized rebuild never has identical bytes; cut a new version instead.
 
 ## Deploy
 
-`deploy.yml` is called by `main.yml` (dev) and `release.yml` (prod), and you can start it by hand from `main` (any other branch is skipped, except that a release started from its own tag runs on that tag). Pick the environment and the source: `release` with a released version, or `main` with a full commit sha whose images are already on ghcr.io. Only two pairings are allowed, and `scripts/deploy-source.sh` refuses the rest in the first step:
+`deploy.yml` is called by `main.yml` (dev) and `release.yml` (prod), and you can start it by hand from `main` (any other ref is skipped). Pick the environment and the source: `release` with a released version, or `main` with a full commit sha whose images are already on ghcr.io. Only two pairings are allowed, and `scripts/deploy-source.sh` refuses the rest in the first step:
 
 | Source | Image tag looked up | Signed by | Allowed environment |
 | --- | --- | --- | --- |
@@ -48,7 +48,7 @@ Leave `set_secrets` off for a routine deploy: no secret parameters are sent and 
 4. Runs `scripts/deploy-migrate-and-roll.sh`: points the `migrate` job (the stage that is safe while the old API still runs) at the new migrator image, starts it, and polls the execution until it ends or `MIGRATE_TIMEOUT_SECONDS` (900) passes. On failure it prints the job's logs from Log Analytics and exits non-zero without touching the API. On success it moves the nightly `sweep` job to the same image, updates the API container app, waits for the new revision to be provisioned, running and healthy, and waits for the old revision to stop. Only then does it run the `cutover` job, which must not run while an old writer is alive, and wait for it. A failed or timed-out cutover exits 3: the new API is already serving against the expanded schema, so the system works, the summary says so, and the cutover job can be run again once the cause is fixed.
 5. Calls `https://<API_PUBLIC_HOSTNAME>/health` through the public hostname, retrying for about a minute.
 
-A timeout leaves the execution running. Check it in the portal before deploying again, because two executions at once is exactly what the concurrency group is there to avoid.
+A timeout leaves the execution running (exit 2). The next deployment lists the running executions of the migrate and cutover jobs before it starts anything and waits up to `MIGRATE_TIMEOUT_SECONDS` for them to end. If one is still running after that it stops with exit 4, having started nothing and left the API alone, and you run the deployment again once the execution has ended. If the list itself fails it stops with exit 1 rather than assume nothing is running.
 
 ## Secrets and variables
 
@@ -79,8 +79,15 @@ One environment per deploy target (`dev` and `prod`; the name is what the OIDC s
 | `AZURE_LOCATION` | variable | Region for the subscription-scope deployment |
 | `API_PUBLIC_HOSTNAME` | variable | Cloudflare route hostname for the smoke check, no scheme (created by hand, not by Bicep) |
 | `CLOUDFLARED_IMAGE_DIGEST` | variable | Digest of the cloudflared image, `sha256:` and 64 hex characters (the `cloudflaredImageDigest` parameter) |
+| `SQL_ADMIN_PRINCIPAL_TYPE` | variable | Optional. `User` or `Group` (`sqlAdminPrincipalType`). Unset keeps the Bicep default, `User` |
+| `SQL_DATABASE_SKU` | variable | Optional. `Basic`, `S0`, `S1`, `S2`, `S3`, `S4`, `S6`, `S7`, `S9` or `S12` (`sqlDatabaseSku`). Unset keeps `S1` |
+| `ENABLE_DEFENDER_FOR_STORAGE` | variable | Optional. `true` or `false` (`enableDefenderForStorage`). Unset keeps `false` |
+| `ADDITIONAL_TRUSTED_PROXY_CIDRS` | variable | Optional. A JSON array of CIDR strings, like `["10.0.0.0/24"]` (`additionalTrustedProxyCidrs`). Unset keeps the empty list |
+| `ALERT_EMAIL` | secret | Optional. The address that receives alerts (`alertEmail`). A secret so the address doesn't show in this public repository's logs. Unset creates the alerts without an action group |
 
-No parameters file is committed. The workflow writes `environmentName` (the environment's name), `sqlAdminObjectId`, `sqlAdminLogin` and `cloudflaredImageDigest` to a private temporary file (mode 600, never the command line) and deletes it at the end of the job.
+An environment that sets any of the optional values in the Azure deployment must set the same value here, because a routine deployment applies exactly what the workflow passes and everything else falls back to the Bicep default.
+
+No parameters file is committed. `scripts/write-deploy-params.sh` writes `environmentName` (the environment's name), `sqlAdminObjectId`, `sqlAdminLogin` and `cloudflaredImageDigest`, plus each optional value that is set, to a private temporary file (mode 600, never the command line) and the job deletes it at the end. Each value is checked first, and a bad one stops the deployment before anything runs; the error names the setting, never its value.
 
 The resource group, API app, migrate, cutover and sweep jobs and the Log Analytics workspace are derived from the environment name (`scripts/resource-names.sh`), and the workspace id is looked up from its name, so none is configured here.
 
@@ -92,16 +99,17 @@ CI uses no secrets and runs safely on fork pull requests.
 
 The workflows check these things themselves, but only repository settings stop a branch from editing the workflow. Set them once, with `OWNER` replaced by the repository owner.
 
-Deployment branches and tags for each environment (run once per environment; `release` and `prod` allow `main` for dispatched releases and `v*` tags for pushed ones, because a pushed release runs on its tag; `dev` allows `main` only):
+Deployment branches and tags for each environment (run once per environment). `dev` and `prod` allow `main` only. Tag creation is open on this repository, so allowing tags into an environment that holds a cloud identity would let a tag's copy of a workflow ask for it. Only `release`, which holds the signing secrets behind a required reviewer, also allows `v*` tags, for pushed releases:
 
 ```sh
-gh api -X PUT repos/OWNER/drive/environments/dev \
-  -F 'deployment_branch_policy[protected_branches]=false' \
-  -F 'deployment_branch_policy[custom_branch_policies]=true'
-gh api -X POST repos/OWNER/drive/environments/dev/deployment-branch-policies -f name=main -f type=branch
-# release and prod, which also take the version tags (repeat the PUT above for each, with its name):
-gh api -X POST repos/OWNER/drive/environments/prod/deployment-branch-policies -f name=main -f type=branch
-gh api -X POST repos/OWNER/drive/environments/prod/deployment-branch-policies -f name='v*' -f type=tag
+for env in dev prod release; do
+  gh api -X PUT "repos/OWNER/drive/environments/$env" \
+    -F 'deployment_branch_policy[protected_branches]=false' \
+    -F 'deployment_branch_policy[custom_branch_policies]=true'
+  gh api -X POST "repos/OWNER/drive/environments/$env/deployment-branch-policies" -f name=main -f type=branch
+done
+# release only:
+gh api -X POST repos/OWNER/drive/environments/release/deployment-branch-policies -f name='v*' -f type=tag
 ```
 
 Add required reviewers to an environment in Settings, Environments, if you want a human to approve. Approval is per job, so `release` asks once for each image, once for the macOS job and once for the cask.
@@ -120,7 +128,7 @@ gh api -X POST repos/OWNER/drive/rulesets --input - <<'JSON'
 JSON
 ```
 
-`scripts/check-repo-settings.sh owner/drive` asserts all of the above through `gh api` and prints what is missing: exactly `main` on `dev`; exactly `main` and `v*` on `prod`; exactly `main` and `v*` on `release`, with required reviewers; an active tag ruleset that covers exactly `refs/tags/v*` with no exclusions and no bypass actors (set `ALLOW_TAG_RULESET_BYPASS=1` if you cut tags by hand; the actors are still listed); and a default branch that requires pull requests through a ruleset or branch protection (bypass actors on its ruleset are listed). Run it once the repository is on GitHub and after any settings change.
+`scripts/check-repo-settings.sh owner/drive` asserts all of the above through `gh api` and prints what is missing: exactly `main` on `dev` and on `prod`; exactly `main` and `v*` on `release`, with required reviewers; an active tag ruleset that covers exactly `refs/tags/v*` with no exclusions and no bypass actors (set `ALLOW_TAG_RULESET_BYPASS=1` if you cut tags by hand; the actors are still listed); and a default branch that requires pull requests through a ruleset or branch protection (bypass actors on its ruleset are listed). Run it once the repository is on GitHub and after any settings change.
 
 The ruleset deliberately leaves tag creation open: the dispatched release creates its tag with `GITHUB_TOKEN`. A pushed tag is still refused by the `version` job unless its commit is on `main`.
 

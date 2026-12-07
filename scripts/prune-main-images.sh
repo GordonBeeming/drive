@@ -5,9 +5,13 @@
 # a release tag, `latest`, any other tag, or no tag at all is never touched, so a release can't lose its
 # image to this script even when a tag was added to a main build later.
 #
+# A version that carries any tag in KEEP_TAGS is never deleted, however old it is. The workflow passes the
+# build it just deployed, so a re-run of an old run that deploys an old commit can't delete what it deployed.
+#
 # usage: prune-main-images.sh <package name, like drive-api>
 # Env:   OWNER (lowercase user or organization that owns the package), GH_TOKEN,
-#        KEEP (how many main builds to keep, default 20)
+#        KEEP (how many main builds to keep, default 20),
+#        KEEP_TAGS (space separated tags that are never deleted, default none)
 # Exit:  0 pruned or nothing to prune, 1 on any failed call
 set -euo pipefail
 
@@ -31,6 +35,18 @@ if [[ ! "$keep" =~ ^[1-9][0-9]*$ ]]; then
   exit 64
 fi
 
+keep_tags=()
+if [[ -n "${KEEP_TAGS:-}" ]]; then
+  read -r -a keep_tags <<< "$KEEP_TAGS"
+  for tag in "${keep_tags[@]}"; do
+    if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+      echo "prune-main-images: KEEP_TAGS has an entry that is not a tag" >&2
+      exit 64
+    fi
+  done
+fi
+keep_tags_json="$(jq -cn '$ARGS.positional' --args ${keep_tags[@]+"${keep_tags[@]}"})"
+
 # The two owner kinds have different endpoints for the same package.
 owner_type="$(gh api "users/${OWNER}" --jq .type)"
 case "$owner_type" in
@@ -47,10 +63,11 @@ versions="$(gh api --paginate "$base" \
   --jq '.[] | {id: .id, created_at: .created_at, tags: (.metadata.container.tags // [])}')"
 
 # Newest first; the first KEEP stay, the rest are deleted.
-doomed="$(jq -rs --argjson keep "$keep" '
+doomed="$(jq -rs --argjson keep "$keep" --argjson keep_tags "$keep_tags_json" '
   map(select((.tags | length) > 0 and all(.tags[]; test("^main-[0-9a-f]{40}$"))))
   | sort_by(.created_at) | reverse
   | .[$keep:][]
+  | select(.tags | any(. as $t | $keep_tags | index($t)) | not)
   | "\(.id) \(.tags | join(","))"' <<< "$versions")"
 
 if [[ -z "$doomed" ]]; then

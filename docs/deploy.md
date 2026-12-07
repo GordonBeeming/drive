@@ -2,7 +2,7 @@
 
 Everything is private: no resource has a public endpoint, and the only way in is the Cloudflare tunnel. These steps run once per environment, starting with `dev`. Run the whole list for `dev`, check it, and only then start again for the next environment (`prod`).
 
-Once an environment exists, the deploy workflow takes over routine deployments. Every push to `main` that passes CI deploys to `dev`, and a release deploys to `prod` after its cask is published (see `docs/release.md`). Prod only takes a release and dev only takes a build of `main`. The workflow does steps 7 to 9 for you, except the public hostname route. The first deployment of an environment is still done by hand, because it needs the Key Vault secrets (the workflow's `set_secrets` option, on a manual run only), the SQL grants in SSMS and the tunnel route. Steps 1 to 6 stay manual.
+Once an environment exists, the deploy workflow takes over routine deployments. Every push to `main` that passes CI deploys to `dev`, and a release started from `main` deploys to `prod` after its cask is published (a release started by pushing a tag is deployed by running Deploy from `main`; see `docs/release.md`). Prod only takes a release and dev only takes a build of `main`. The workflow does steps 7 to 9 for you, except the public hostname route. The first deployment of an environment is still done by hand, because it needs the Key Vault secrets (the workflow's `set_secrets` option, on a manual run only), the SQL grants in SSMS and the tunnel route. Steps 1 to 6 stay manual.
 
 ## 1. Prerequisites
 

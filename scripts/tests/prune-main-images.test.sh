@@ -27,7 +27,7 @@ build_fixture() { # count, extra json array
 
 prune() { # env assignments...
   : > "$FAKE_GH_LOG"
-  out="$(env PATH="$work/bin:$PATH" OWNER=o "$@" bash "$here/../prune-main-images.sh" drive-api 2>&1)"
+  out="$(env -u KEEP -u KEEP_TAGS PATH="$work/bin:$PATH" OWNER=o "$@" bash "$here/../prune-main-images.sh" drive-api 2>&1)"
   code=$?
   calls="$(cat "$FAKE_GH_LOG")"
   deleted="$(grep -c 'DELETE' <<< "$calls" || true)"
@@ -102,6 +102,25 @@ assert_eq "KEEP=0: nothing deleted" 0 "$deleted"
 prune KEEP=abc
 assert_eq "KEEP not a number: refused" 64 "$code"
 
+# A build the deployment just used survives however old it is.
+build_fixture 25
+prune "KEEP_TAGS=main-$(sha_of 1) main-$(sha_of 3)"
+assert_eq "kept tags: exit 0" 0 "$code"
+assert_eq "kept tags: 3 deleted instead of 5" 3 "$deleted"
+assert_not_contains "kept tags: the oldest is kept" "$calls" "versions/1001"
+assert_contains "kept tags: the second oldest goes" "$calls" "versions/1002"
+assert_not_contains "kept tags: the third is kept" "$calls" "versions/1003"
+prune "KEEP_TAGS=main-$(sha_of 25)"
+assert_eq "kept tag inside the newest 20: still 5 deleted" 5 "$deleted"
+prune "KEEP_TAGS=main-$(sha_of 999)"
+assert_eq "kept tag that matches nothing: 5 deleted" 5 "$deleted"
+# shellcheck disable=SC2016 # the command substitution is meant to stay literal
+for bad in 'x;rm' '-bad' 'a/b' 'main-$(id)'; do
+  prune "KEEP_TAGS=ok $bad"
+  assert_eq "malformed KEEP_TAGS entry '${bad}': refused" 64 "$code"
+  assert_eq "malformed KEEP_TAGS entry '${bad}': nothing deleted" 0 "$deleted"
+done
+
 # Organization-owned packages use the organization endpoints.
 build_fixture 21
 prune FAKE_PKG_OWNER_TYPE=Organization
@@ -118,11 +137,11 @@ prune FAKE_PKG_FAIL_DELETE=1001
 assert_eq "failed delete: exit 1" 1 "$code"
 
 # Bad input.
-out="$(env PATH="$work/bin:$PATH" OWNER=o bash "$here/../prune-main-images.sh" 'drive-api/../x' 2>&1)"
+out="$(env -u KEEP -u KEEP_TAGS PATH="$work/bin:$PATH" OWNER=o bash "$here/../prune-main-images.sh" 'drive-api/../x' 2>&1)"
 assert_eq "package name with a slash: refused" 64 "$?"
-out="$(env PATH="$work/bin:$PATH" OWNER=O bash "$here/../prune-main-images.sh" drive-api 2>&1)"
+out="$(env -u KEEP -u KEEP_TAGS PATH="$work/bin:$PATH" OWNER=O bash "$here/../prune-main-images.sh" drive-api 2>&1)"
 assert_eq "owner with capitals: refused" 64 "$?"
-out="$(env PATH="$work/bin:$PATH" bash "$here/../prune-main-images.sh" drive-api 2>&1)"
+out="$(env -u OWNER -u KEEP -u KEEP_TAGS PATH="$work/bin:$PATH" bash "$here/../prune-main-images.sh" drive-api 2>&1)"
 assert_eq "no owner: refused" 1 "$?"
 
 finish

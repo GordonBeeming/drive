@@ -28,7 +28,7 @@ good_fixtures() {
   rm -rf "$FIXTURES"
   mkdir -p "$FIXTURES"
   policy_env dev branch:main
-  policy_env prod branch:main 'tag:v*'
+  policy_env prod branch:main
   policy_env release branch:main 'tag:v*'
   echo '{"deployment_branch_policy":{"custom_branch_policies":true},"protection_rules":[{"type":"required_reviewers"}]}' > "$FIXTURES/environments_release.json"
   echo '[{"id":7,"target":"tag","enforcement":"active"}]' > "$FIXTURES/rulesets.json"
@@ -76,20 +76,20 @@ assert_eq "dev that takes tags: exit 1" 1 "$code"
 assert_contains "dev that takes tags: named" "$out" "environment 'dev' should allow exactly the branch main (has:"
 
 good_fixtures
-policy_env prod branch:main
+policy_env prod branch:main 'tag:v*'
 check
-assert_eq "prod without the tag pattern: exit 1" 1 "$code"
-assert_contains "prod without the tag pattern: named" "$out" "environment 'prod' should allow exactly the branch main and the tag pattern v*"
+assert_eq "prod that takes tags: exit 1" 1 "$code"
+assert_contains "prod that takes tags: named" "$out" "environment 'prod' should allow exactly the branch main (has:"
 
 good_fixtures
-policy_env prod branch:main 'tag:v*' branch:feature
+policy_env prod branch:main branch:feature
 check
 assert_eq "prod with an extra branch: exit 1" 1 "$code"
 
 good_fixtures
-policy_env prod 'tag:v*' branch:main
+policy_env prod 'tag:v*'
 check
-assert_eq "prod's allowed refs in any order: exit 0" 0 "$code"
+assert_eq "prod with only a tag pattern: exit 1" 1 "$code"
 
 good_fixtures
 rm "$FIXTURES/environments_dev.json"

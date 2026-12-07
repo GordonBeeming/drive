@@ -74,10 +74,12 @@ assert_eq "a version given as the main commit: refused" 1 "$code"
 source_of prod release "$sha"
 assert_eq "a commit given as the release version: refused" 1 "$code"
 
-out="$(env REPOSITORY=o/drive DEFAULT_BRANCH=main bash "$here/../deploy-source.sh" dev main 2>&1)"
+out="$(env -u GITHUB_OUTPUT REPOSITORY=o/drive DEFAULT_BRANCH=main bash "$here/../deploy-source.sh" dev main 2>&1)"
 assert_eq "too few arguments: usage error" 64 "$?"
-out="$(env -u REPOSITORY DEFAULT_BRANCH=main bash "$here/../deploy-source.sh" prod release 1.2.3 2>&1)"
+out="$(env -u REPOSITORY -u GITHUB_OUTPUT DEFAULT_BRANCH=main bash "$here/../deploy-source.sh" prod release 1.2.3 2>&1)"
 assert_eq "no repository: refused" 1 "$?"
+out="$(env -u DEFAULT_BRANCH -u GITHUB_OUTPUT REPOSITORY=o/drive bash "$here/../deploy-source.sh" prod release 1.2.3 2>&1)"
+assert_eq "no default branch: refused" 1 "$?"
 
 # A non-default branch name flows through to the source refs.
 : > "$work/output"

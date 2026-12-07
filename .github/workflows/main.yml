@@ -13,9 +13,16 @@ permissions:
   contents: read
 
 # One dev deployment at a time, and a run in flight finishes. GitHub keeps only the newest waiting run,
-# so dev ends on the latest commit.
+# so dev ends on the latest commit. Only a run that will deploy joins the group: a failed or stale CI run
+# would otherwise replace a valid run that is waiting and then skip itself. Those get a group of their own,
+# and the gate job says why they skipped.
 concurrency:
-  group: deploy-dev
+  group: >-
+    ${{ github.event.workflow_run.conclusion == 'success'
+    && github.event.workflow_run.event == 'push'
+    && github.event.workflow_run.head_repository.full_name == github.repository
+    && github.event.workflow_run.head_sha == github.sha
+    && 'deploy-dev' || format('main-skipped-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -167,11 +174,11 @@ jobs:
       source: main
       commit: ${{ github.event.workflow_run.head_sha }}
 
-  # Runs beside the deploy: only builds older than the newest 20 are removed, so neither the one being
-  # deployed nor the one deployed last is at risk.
+  # Only after the deployment succeeded, and never the build it deployed: a re-run of an old run deploys an
+  # old commit, which must not then be pruned as one of the oldest.
   prune:
     name: Prune old main images
-    needs: [gate, images]
+    needs: [gate, images, deploy]
     if: needs.gate.outputs.current == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -188,9 +195,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_OWNER: ${{ github.repository_owner }}
+          DEPLOYED_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           export OWNER="${REPO_OWNER,,}"
+          export KEEP_TAGS="main-${DEPLOYED_SHA}"
           for image in drive-api drive-migrator; do
             scripts/prune-main-images.sh "${image}"
           done

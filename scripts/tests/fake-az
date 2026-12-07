@@ -9,6 +9,9 @@
 #   FAKE_AZ_START_FAILS         job names, each wrapped in spaces, whose `job start` fails
 #   FAKE_AZ_OTHER_ACTIVE        what `revision list` prints: other revisions still active (default none)
 #   FAKE_AZ_CUTOVER_STATUSES    like FAKE_AZ_JOB_STATUSES, for executions of the cutover job (default: Succeeded)
+#   FAKE_AZ_ACTIVE_MIGRATE      space separated answers to successive `job execution list` calls for the migrate job (last repeats):
+#                               "-" none running, a name is a running execution, FAIL makes the call fail (default: -)
+#   FAKE_AZ_ACTIVE_CUTOVER      the same, for the cutover job
 #   FAKE_AZ_WORKSPACE_ID        customer id `monitoring log-analytics workspace show` prints
 set -euo pipefail
 
@@ -22,6 +25,26 @@ case "$1 $2 $3" in
     case "$7" in *cutover*) echo "cutover-exec-1" ;; *) echo "migrate-exec-1" ;; esac
     ;;
   "containerapp job execution")
+    if [[ "$4" == list ]]; then
+      list_var="${FAKE_AZ_ACTIVE_MIGRATE:--}"
+      list_counter="${FAKE_AZ_LOG}.active-migrate"
+      if [[ "$*" == *cutover* ]]; then
+        list_var="${FAKE_AZ_ACTIVE_CUTOVER:--}"
+        list_counter="${FAKE_AZ_LOG}.active-cutover"
+      fi
+      read -r -a answers <<< "$list_var"
+      n=0
+      [[ -f "$list_counter" ]] && n="$(cat "$list_counter")"
+      idx=$n
+      ((idx >= ${#answers[@]})) && idx=$((${#answers[@]} - 1))
+      echo $((n + 1)) > "$list_counter"
+      case "${answers[$idx]}" in
+        FAIL) echo "ERROR: boom" >&2; exit 1 ;;
+        -) ;;
+        *) echo "${answers[$idx]}" ;;
+      esac
+      exit 0
+    fi
     statuses_var="${FAKE_AZ_JOB_STATUSES:?}"
     counter="${FAKE_AZ_LOG}.count"
     if [[ "$*" == *cutover* ]]; then
