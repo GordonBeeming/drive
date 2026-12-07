@@ -68,7 +68,7 @@ jobs:
     # released. Restrict the environment's deployment branches too: this line lives in the ref's own copy
     # of the workflow, so only the environment setting can stop a branch that deletes it.
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    # The environment makes the OIDC subject repo:<owner>/drive:environment:<name>, which is what the
+    # The environment makes the OIDC subject end in :environment:<name>, which is what the
     # federated credential in Entra is bound to, and lets the environment require approval.
     environment: ${{ inputs.environment }}
     permissions:
