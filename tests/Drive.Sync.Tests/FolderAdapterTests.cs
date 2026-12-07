@@ -258,6 +258,29 @@ public sealed class FolderAdapterTests : IDisposable
     }
 
     [Fact]
+    public async Task Two_clean_files_with_one_size_and_time_are_told_apart_by_their_file_object_when_one_moves()
+    {
+        var stamp = new DateTime(2024, 5, 6, 7, 8, 9, 123, DateTimeKind.Utc);
+        foreach (var name in new[] { "gone.txt", "old.txt" })
+        {
+            var full = Path.Combine(_root, name);
+            File.WriteAllBytes(full, [1, 2, 3, 4]);
+            File.SetLastWriteTimeUtc(full, stamp);
+            await _adapter.MarkCleanAsync(name, default);
+        }
+
+        File.Delete(Path.Combine(_root, "gone.txt"));
+        File.Move(Path.Combine(_root, "old.txt"), Path.Combine(_root, "new.txt"));
+
+        var oldState = await _adapter.GetStateAsync("old.txt", default);
+        var newState = await _adapter.GetStateAsync("new.txt", default);
+
+        Assert.Equal("new.txt", oldState.MovedTo);
+        Assert.Equal("old.txt", newState.MovedFrom);
+        Assert.Null((await _adapter.GetStateAsync("gone.txt", default)).MovedTo);
+    }
+
+    [Fact]
     public async Task A_deleted_placeholder_is_missing_with_no_move_and_is_forgotten()
     {
         await _adapter.MaterializePlaceholderAsync(new PlaceholderSpec("a.txt", NodeKind.File, 77, 3), default);
