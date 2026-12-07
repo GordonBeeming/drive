@@ -393,3 +393,25 @@ jobs:
         env:
           HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
         run: scripts/publish-cask.sh "${RUNNER_TEMP}/drive.rb"
+
+  # A release that fails before the cask never reaches prod. A required reviewer on the prod environment
+  # turns this into a click without changing the workflow.
+  deploy-prod:
+    name: Deploy to prod
+    needs: [version, images, release, cask]
+    # prod allows the default branch only, because any tag's copy of a workflow could otherwise ask for its
+    # identity. A release started by pushing a tag skips this job; deploy it by running Deploy from main.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    # Not the release group: that one is held by this run. A manual deploy shares this name, so the two queue.
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: prod
+      source: release
+      version: ${{ needs.version.outputs.version }}

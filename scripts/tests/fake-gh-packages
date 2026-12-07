@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Stand-in for the `gh api` calls prune-main-images.sh makes. Answers from $FAKE_PKG_VERSIONS (a JSON array in
+# GitHub's package versions shape) and logs every call to $FAKE_GH_LOG.
+#   FAKE_PKG_OWNER_TYPE  User (default) or Organization
+#   FAKE_PKG_FAIL_DELETE id whose DELETE fails with a 500
+set -euo pipefail
+echo "$*" >> "${FAKE_GH_LOG:?}"
+[[ "$1" == api ]] || { echo "fake-gh-packages: unexpected: $*" >&2; exit 99; }
+shift
+
+method=GET
+path=""
+jq_expr=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -X) method="$2"; shift 2 ;;
+    --paginate) shift ;;
+    --jq) jq_expr="$2"; shift 2 ;;
+    *) path="$1"; shift ;;
+  esac
+done
+
+case "$method $path" in
+  "GET users/"*/packages/container/*/versions)
+    jq -c "$jq_expr" "${FAKE_PKG_VERSIONS:?}" ;;
+  "GET orgs/"*/packages/container/*/versions)
+    jq -c "$jq_expr" "${FAKE_PKG_VERSIONS:?}" ;;
+  "GET users/"*)
+    echo "${FAKE_PKG_OWNER_TYPE:-User}" ;;
+  "DELETE "*/versions/*)
+    if [[ "${path##*/}" == "${FAKE_PKG_FAIL_DELETE:-}" ]]; then
+      echo "gh: Internal Server Error (HTTP 500)" >&2
+      exit 1
+    fi
+    ;;
+  *) echo "fake-gh-packages: unexpected: $method $path" >&2; exit 99 ;;
+esac

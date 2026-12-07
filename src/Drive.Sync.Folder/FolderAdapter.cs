@@ -1194,6 +1194,13 @@ public sealed class FolderAdapter : IPlatformAdapter
         {
             // Likewise a hydrated file keeps its size and modification time through a rename.
             var moved = _index.FindCleanPaths(entry.Length, ticks).Where(p => p != path && !PathExists(p)).ToList();
+            if (moved.Count > 1 && entry.Ino != 0)
+            {
+                // Files written within one timestamp tick share size and time; a rename keeps the file object, so the
+                // inode tells which of them this is.
+                moved = moved.Where(p => _index.GetClean(p) is { Ino: var recorded } && recorded == entry.Ino).ToList();
+            }
+
             if (moved.Count == 1)
             {
                 movedFrom = moved[0];
@@ -1228,7 +1235,7 @@ public sealed class FolderAdapter : IPlatformAdapter
         if (_index.GetPlaceholder(path) is not null)
         {
             var stamp = _index.GetPlaceholderStamp(path);
-            var found = stamp > 0 ? FindFile(info => info.Length == 0 && info.LastWriteTimeUtc.Ticks == stamp) : null;
+            var found = stamp > 0 ? FindFile((_, info) => info.Length == 0 && info.LastWriteTimeUtc.Ticks == stamp) : null;
             return found is not null ? LocalState.Missing with { MovedTo = found } : LocalState.Missing;
         }
 
@@ -1237,7 +1244,8 @@ public sealed class FolderAdapter : IPlatformAdapter
         // the path later is dropped then.
         if (_index.GetClean(path) is { } clean)
         {
-            var found = FindFile(info => info.Length == clean.Size && info.LastWriteTimeUtc.Ticks == clean.MTimeTicks);
+            var found = FindFile((rel, info) => info.Length == clean.Size && info.LastWriteTimeUtc.Ticks == clean.MTimeTicks
+                && (clean.Ino == 0 || _fs.Stat(rel)?.Ino == clean.Ino));
             if (found is not null)
             {
                 return LocalState.Missing with { MovedTo = found };
@@ -1254,7 +1262,7 @@ public sealed class FolderAdapter : IPlatformAdapter
         string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{entry.Length}:{entry.MTimeTicks}:{entry.Ino}:{entry.CTimeTicks}");
 
     /// <summary>The first file with no index entry of its own that satisfies <paramref name="match"/>.</summary>
-    private string? FindFile(Func<FileInfo, bool> match)
+    private string? FindFile(Func<string, FileInfo, bool> match)
     {
         var pending = new Stack<string>();
         pending.Push(string.Empty);
@@ -1282,7 +1290,7 @@ public sealed class FolderAdapter : IPlatformAdapter
                 {
                     pending.Push(rel);
                 }
-                else if (child is FileInfo file && match(file)
+                else if (child is FileInfo file && match(rel, file)
                     && _index.GetPlaceholder(rel) is null && _index.GetClean(rel) is null)
                 {
                     return rel;

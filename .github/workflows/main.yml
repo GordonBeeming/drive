@@ -1,0 +1,205 @@
+name: Main
+
+# Runs after CI has passed on a push to main, so a red main never deploys, and CI itself keeps no secrets and
+# stays safe for fork pull requests. This workflow runs from the default branch's copy of the file, whatever
+# commit CI tested; the jobs below check out and build the tested commit, never a moving ref.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One dev deployment at a time, and a run in flight finishes. GitHub keeps only the newest waiting run,
+# so dev ends on the latest commit. Only a run that will deploy joins the group: a failed or stale CI run
+# would otherwise replace a valid run that is waiting and then skip itself. Those get a group of their own,
+# and the gate job says why they skipped.
+concurrency:
+  group: >-
+    ${{ github.event.workflow_run.conclusion == 'success'
+    && github.event.workflow_run.event == 'push'
+    && github.event.workflow_run.head_repository.full_name == github.repository
+    && github.event.workflow_run.head_sha == github.sha
+    && 'deploy-dev' || format('main-skipped-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Check the tested commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+    outputs:
+      current: ${{ steps.check.outputs.current }}
+    steps:
+      # The attestation records the commit the workflow itself ran at, which for a workflow_run is the
+      # default branch's latest commit, not the one CI tested. The two differ only when main moved while CI
+      # ran. Such a run stops here: the newer commit has its own CI run and its own main run.
+      - id: check
+        env:
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${TESTED_SHA}" == "${RUN_SHA}" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::main moved on from ${TESTED_SHA} to ${RUN_SHA} while CI ran, so ${TESTED_SHA} is not deployed; the newer commit's own run covers it."
+          fi
+
+  images:
+    name: Image ${{ matrix.image }}
+    needs: gate
+    if: needs.gate.outputs.current == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: drive-api
+            dockerfile: src/Drive.Api/Dockerfile
+          - image: drive-migrator
+            dockerfile: src/Drive.Api.Migrator/Dockerfile
+    env:
+      COMMIT: ${{ github.event.workflow_run.head_sha }}
+      REGISTRY_IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      # Names the tag and the signer and source ref the attestation must have, from the same rule deploy
+      # uses to look the image up.
+      - name: Work out the image tag
+        id: source
+        env:
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: scripts/deploy-source.sh dev main "${COMMIT}"
+
+      # ghcr.io only accepts lowercase repository paths.
+      - name: Lowercase the image name
+        run: echo "REGISTRY_IMAGE=${REGISTRY_IMAGE,,}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Re-running for the same commit reuses an image that already verifies for it, and builds over a tag
+      # that has no attestation at all: this job never attests bytes it did not build, and deploy refuses
+      # anything unattested. An image whose attestations do not match, or a lookup that fails, stops the run.
+      - name: Look for an existing image for this commit
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          IMAGE_TAG: ${{ steps.source.outputs.image_tag }}
+          SIGNER_WORKFLOW: ${{ steps.source.outputs.signer_workflow }}
+          SOURCE_REFS: ${{ steps.source.outputs.source_refs }}
+        run: scripts/existing-image.sh
+
+      # Buildx's own provenance is off: the signed attestation below is what consumers verify, and it
+      # keeps the pushed tag a plain single-platform manifest.
+      - id: build
+        if: steps.existing.outputs.digest == ''
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ env.REGISTRY_IMAGE }}:${{ steps.source.outputs.image_tag }}
+          # Links the package to this repository, so it takes the repository's visibility and permissions.
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.event.workflow_run.head_sha }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,scope=${{ matrix.image }},mode=max
+
+      # Only the digest this run just pushed is attested.
+      - if: steps.build.outcome == 'success'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY_IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      # Whatever path got here, the digest that deploy will resolve must verify, and name this commit.
+      - name: Verify the attestation names this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          SIGNER_WORKFLOW: ${{ steps.source.outputs.signer_workflow }}
+          SOURCE_REFS: ${{ steps.source.outputs.source_refs }}
+          DIGEST: ${{ steps.build.outputs.digest || steps.existing.outputs.digest }}
+        run: scripts/verify-image-attestation.sh "${REGISTRY_IMAGE}@${DIGEST}"
+
+      - name: Record the digest
+        env:
+          IMAGE_TAG: ${{ steps.source.outputs.image_tag }}
+          DIGEST: ${{ steps.build.outputs.digest || steps.existing.outputs.digest }}
+        run: |
+          echo "${REGISTRY_IMAGE}:${IMAGE_TAG} is ${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy to dev
+    needs: [gate, images]
+    if: needs.gate.outputs.current == 'true'
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: dev
+      source: main
+      commit: ${{ github.event.workflow_run.head_sha }}
+
+  # Only after the deployment succeeded, and never the build it deployed: a re-run of an old run deploys an
+  # old commit, which must not then be pruned as one of the oldest.
+  prune:
+    name: Prune old main images
+    needs: [gate, images, deploy]
+    if: needs.gate.outputs.current == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Delete main builds beyond the newest 20
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          DEPLOYED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          export OWNER="${REPO_OWNER,,}"
+          export KEEP_TAGS="main-${DEPLOYED_SHA}"
+          for image in drive-api drive-migrator; do
+            scripts/prune-main-images.sh "${image}"
+          done

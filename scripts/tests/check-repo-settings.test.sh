@@ -27,7 +27,8 @@ policy_env() { # name, "type:name"...
 good_fixtures() {
   rm -rf "$FIXTURES"
   mkdir -p "$FIXTURES"
-  for e in dev uat prod; do policy_env "$e" branch:main; done
+  policy_env dev branch:main
+  policy_env prod branch:main
   policy_env release branch:main 'tag:v*'
   echo '{"deployment_branch_policy":{"custom_branch_policies":true},"protection_rules":[{"type":"required_reviewers"}]}' > "$FIXTURES/environments_release.json"
   echo '[{"id":7,"target":"tag","enforcement":"active"}]' > "$FIXTURES/rulesets.json"
@@ -58,15 +59,45 @@ assert_eq "missing environment: exit 1" 1 "$code"
 assert_contains "missing environment: named" "$out" "environment 'prod' does not exist"
 
 good_fixtures
-echo '{"deployment_branch_policy":null,"protection_rules":[]}' > "$FIXTURES/environments_uat.json"
+echo '{"deployment_branch_policy":null,"protection_rules":[]}' > "$FIXTURES/environments_dev.json"
 check
 assert_eq "no branch policy: exit 1" 1 "$code"
-assert_contains "no branch policy: named" "$out" "environment 'uat' has no custom deployment branch policy"
+assert_contains "no branch policy: named" "$out" "environment 'dev' has no custom deployment branch policy"
 
 good_fixtures
 policy_env dev branch:main branch:feature
 check
 assert_contains "extra allowed branch: named" "$out" "environment 'dev' should allow exactly the branch main"
+
+good_fixtures
+policy_env dev branch:main 'tag:v*'
+check
+assert_eq "dev that takes tags: exit 1" 1 "$code"
+assert_contains "dev that takes tags: named" "$out" "environment 'dev' should allow exactly the branch main (has:"
+
+good_fixtures
+policy_env prod branch:main 'tag:v*'
+check
+assert_eq "prod that takes tags: exit 1" 1 "$code"
+assert_contains "prod that takes tags: named" "$out" "environment 'prod' should allow exactly the branch main (has:"
+
+good_fixtures
+policy_env prod branch:main branch:feature
+check
+assert_eq "prod with an extra branch: exit 1" 1 "$code"
+
+good_fixtures
+policy_env prod 'tag:v*'
+check
+assert_eq "prod with only a tag pattern: exit 1" 1 "$code"
+
+good_fixtures
+rm "$FIXTURES/environments_dev.json"
+check DEPLOY_ENVIRONMENTS=prod
+assert_eq "only the listed environments are checked: exit 0" 0 "$code"
+check
+assert_contains "dev is checked by default" "$out" "environment 'dev' does not exist"
+assert_not_contains "uat is not an environment any more" "$out" "'uat'"
 
 good_fixtures
 policy_env release branch:main

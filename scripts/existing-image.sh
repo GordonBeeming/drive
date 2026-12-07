@@ -9,33 +9,36 @@
 # attestation. When attestations exist but do not match this commit, or the lookup itself fails, the
 # run stops: it can not tell a repairable gap from a foreign image, so a new version is needed.
 #
-# Env: REGISTRY_IMAGE, VERSION, REPOSITORY, COMMIT, DEFAULT_BRANCH, GH_TOKEN
+# The tag is IMAGE_TAG, or VERSION when that is not set. SIGNER_WORKFLOW and SOURCE_REFS, when set, reach
+# verify-image-attestation.sh, so the main build checks its own signer rather than the release's.
+#
+# Env: REGISTRY_IMAGE, REPOSITORY, COMMIT, GH_TOKEN, IMAGE_TAG or VERSION; with VERSION also DEFAULT_BRANCH
+#      unless SOURCE_REFS is set
 set -euo pipefail
 
 : "${REGISTRY_IMAGE:?REGISTRY_IMAGE is required}"
-: "${VERSION:?VERSION is required}"
 : "${REPOSITORY:?REPOSITORY is required}"
 : "${COMMIT:?COMMIT is required}"
-: "${DEFAULT_BRANCH:?DEFAULT_BRANCH is required}"
-export REPOSITORY COMMIT VERSION DEFAULT_BRANCH
+tag="${IMAGE_TAG:-${VERSION:?IMAGE_TAG or VERSION is required}}"
+export REPOSITORY COMMIT
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 out="${GITHUB_OUTPUT:-/dev/stdout}"
 err="$(mktemp)"
 trap 'rm -f -- "$err"' EXIT
 
 rc=0
-digest="$("$here/image-digest.sh" "${REGISTRY_IMAGE}:${VERSION}")" || rc=$?
+digest="$("$here/image-digest.sh" "${REGISTRY_IMAGE}:${tag}")" || rc=$?
 case "$rc" in
   0) ;;
   3)
-    echo "existing-image: ${REGISTRY_IMAGE}:${VERSION} does not exist, it will be built"
+    echo "existing-image: ${REGISTRY_IMAGE}:${tag} does not exist, it will be built"
     echo "digest=" >> "$out"
     exit 0
     ;;
   *) exit 1 ;;
 esac
 
-echo "existing-image: ${REGISTRY_IMAGE}:${VERSION} is at ${digest}"
+echo "existing-image: ${REGISTRY_IMAGE}:${tag} is at ${digest}"
 if "$here/verify-image-attestation.sh" "${REGISTRY_IMAGE}@${digest}"; then
   echo "digest=${digest}" >> "$out"
   exit 0
@@ -47,7 +50,7 @@ if ! count="$(gh api "repos/${REPOSITORY}/attestations/${digest}" --jq '.attesta
     count=0
   else
     cat "$err" >&2
-    echo "existing-image: could not list the attestations of ${digest}; not touching ${VERSION}" >&2
+    echo "existing-image: could not list the attestations of ${digest}; not touching ${tag}" >&2
     exit 1
   fi
 fi
@@ -60,5 +63,5 @@ if [[ "$count" -ne 0 ]]; then
   exit 1
 fi
 
-echo "existing-image: ${digest} has no attestation, so it was never deployable; this run builds and overwrites ${VERSION}"
+echo "existing-image: ${digest} has no attestation, so it was never deployable; this run builds and overwrites ${tag}"
 echo "digest=" >> "$out"

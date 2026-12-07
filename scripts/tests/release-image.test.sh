@@ -59,6 +59,21 @@ existing FAKE_GH_VERIFY_MSG="Error: dial tcp: i/o timeout" FAKE_GH_ATTESTATIONS=
 assert_eq "existing: a failing lookup stops the run" 1 "$code"
 assert_eq "existing: a failing lookup writes no output" "" "$written"
 
+# The main build looks for its own tag and signer; an image the release workflow signed does not count.
+main_sha="$(printf 'b%.0s' {1..40})"
+main_signer=o/drive/.github/workflows/main.yml
+existing FAKE_GH_VERIFY_REF=refs/heads/main FAKE_GH_VERIFY_SIGNER="$main_signer" \
+  IMAGE_TAG="main-${main_sha}" SIGNER_WORKFLOW="$main_signer" SOURCE_REFS=refs/heads/main
+assert_eq "existing: a main build attested by main.yml exits 0" 0 "$code"
+assert_eq "existing: a main build attested by main.yml is reused" "digest=$existing_digest" "$written"
+existing FAKE_GH_VERIFY_REF=refs/heads/main FAKE_GH_VERIFY_SIGNER=o/drive/.github/workflows/release.yml \
+  FAKE_GH_VERIFY_MSG="no matching signer" FAKE_GH_ATTESTATIONS=1 \
+  IMAGE_TAG="main-${main_sha}" SIGNER_WORKFLOW="$main_signer" SOURCE_REFS=refs/heads/main
+assert_eq "existing: a main build signed by release.yml stops the run" 1 "$code"
+existing FAKE_DOCKER_MODE=missing IMAGE_TAG="main-${main_sha}" SIGNER_WORKFLOW="$main_signer" SOURCE_REFS=refs/heads/main
+assert_eq "existing: a main tag that does not exist is built" "digest=" "$written"
+assert_contains "existing: the message names the main tag" "$out" "drive-api:main-${main_sha}"
+
 # The workflow must not attest a digest it did not build.
 workflow="$here/../../.github/workflows/release.yml"
 attest_if="$(grep -B2 'actions/attest-build-provenance' "$workflow" | grep -E '^\s+- if:')"
@@ -83,6 +98,28 @@ verify FAKE_GH_VERIFY_REF=refs/heads/attacker
 assert_eq "verify: an attestation from another branch is refused" 1 "$code"
 verify FAKE_GH_VERIFY_REF=refs/tags/v9.9.9
 assert_eq "verify: an attestation from another version's tag is refused" 1 "$code"
+
+# The main build's own signer and ref list.
+verify FAKE_GH_VERIFY_REF=refs/heads/main FAKE_GH_VERIFY_SIGNER="$main_signer" \
+  SIGNER_WORKFLOW="$main_signer" SOURCE_REFS=refs/heads/main VERSION= DEFAULT_BRANCH=
+assert_eq "verify: a main build signed by main.yml is accepted" 0 "$code"
+assert_contains "verify: the main signer is passed to gh" "$calls" "--signer-workflow ${main_signer}"
+assert_contains "verify: the main source ref is passed to gh" "$calls" "--source-ref refs/heads/main"
+verify FAKE_GH_VERIFY_REF=refs/heads/main FAKE_GH_VERIFY_SIGNER=o/drive/.github/workflows/release.yml \
+  SIGNER_WORKFLOW="$main_signer" SOURCE_REFS=refs/heads/main
+assert_eq "verify: an attestation from the wrong signer workflow is refused" 1 "$code"
+verify FAKE_GH_VERIFY_REF=refs/tags/v1.2.3 FAKE_GH_VERIFY_SIGNER="$main_signer" \
+  SIGNER_WORKFLOW="$main_signer" SOURCE_REFS=refs/heads/main
+assert_eq "verify: a main attestation made on a tag is refused" 1 "$code"
+verify FAKE_GH_VERIFY_REF=refs/heads/attacker FAKE_GH_VERIFY_SIGNER="$main_signer" \
+  SIGNER_WORKFLOW="$main_signer" SOURCE_REFS=refs/heads/main
+assert_eq "verify: a main attestation made on another branch is refused" 1 "$code"
+verify FAKE_GH_VERIFY_REF=refs/heads/main FAKE_GH_VERIFY_SIGNER="$main_signer"
+assert_eq "verify: the release default does not accept the main signer" 1 "$code"
+verify FAKE_GH_VERIFY_REF=refs/tags/v2.0.0 SOURCE_REFS="refs/tags/v2.0.0 refs/heads/main"
+assert_eq "verify: an explicit ref list replaces the default" 0 "$code"
+verify VERSION= FAKE_GH_VERIFY_REF=refs/heads/main
+assert_eq "verify: the release default needs a version" 1 "$code"
 
 branch() { # env assignments...
   out="$(env PATH="$work/bin:$PATH" SHA=cccc REPO=o/drive DEFAULT_BRANCH=main "$@" bash "$here/../require-default-branch.sh" 2>&1)"

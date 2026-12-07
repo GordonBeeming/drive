@@ -11,8 +11,15 @@
 #
 # The images are digest references (name@sha256:...), never tags.
 #
-# Exit codes: 0 done, 1 migration failed or API unhealthy, 2 migration timed out,
-#             3 cutover failed or timed out (the API is already rolled and serving), 64 bad usage.
+# Nothing is started while an earlier execution of the migrate or cutover job is still running: a run that
+# gave up on a timeout leaves its execution going, and the next run, once the concurrency group is free,
+# would otherwise start a second migration beside it. The script waits up to MIGRATE_TIMEOUT_SECONDS for
+# those to end.
+#
+# Exit codes: 0 done, 1 migration failed, API unhealthy, or the running executions could not be listed,
+#             2 migration timed out, 3 cutover failed or timed out (the API is already rolled and serving),
+#             4 an earlier execution was still running after the wait (nothing was started or changed),
+#             64 bad usage.
 set -euo pipefail
 
 : "${RESOURCE_GROUP:?RESOURCE_GROUP is required}"
@@ -152,6 +159,36 @@ run_job() { # job name, label
     sleep "$POLL_INTERVAL_SECONDS"
   done
 }
+
+# Prints the names of executions of a job that have not reached an end state. A failed list is an error,
+# never "none running": the answer decides whether a second migration may start.
+running_executions() { # job -> names on stdout
+  az containerapp job execution list \
+    --resource-group "$RESOURCE_GROUP" --name "$1" \
+    --query "[?!contains(['Succeeded','Failed','Stopped','Degraded','Cancelled'], properties.status)].name" \
+    --output tsv
+}
+
+deadline=$((SECONDS + MIGRATE_TIMEOUT_SECONDS))
+while :; do
+  busy=""
+  for job in "$MIGRATE_JOB_NAME" "$CUTOVER_JOB_NAME"; do
+    if ! names="$(running_executions "$job")"; then
+      echo "deploy: could not list the executions of $job, so it is not known whether one is still running. Nothing was started." >&2
+      summary "Could not list the executions of \`$job\`. Nothing was started and the API was not touched."
+      exit 1
+    fi
+    [[ -z "$names" ]] || busy+="${busy:+ }$job: ${names//$'\n'/, }"
+  done
+  [[ -z "$busy" ]] && break
+  echo "deploy: an earlier execution is still running (${busy}), waiting"
+  if ((SECONDS >= deadline)); then
+    echo "deploy: still running after ${MIGRATE_TIMEOUT_SECONDS}s (${busy}). Nothing was started and the API was not touched; run the deployment again once it has ended." >&2
+    summary "An earlier execution was still running after ${MIGRATE_TIMEOUT_SECONDS}s (${busy}). Nothing was started and the API was not touched."
+    exit 4
+  fi
+  sleep "$POLL_INTERVAL_SECONDS"
+done
 
 execution=""
 last_status=""
