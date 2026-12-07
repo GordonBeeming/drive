@@ -3,14 +3,15 @@
 # the repository is on GitHub, and again after changing settings.
 #
 # usage: check-repo-settings.sh [owner/repo]   (default: the repository of the current directory)
-# Env:   DEPLOY_ENVIRONMENTS (space separated, default "dev uat prod") are checked for a main-only
-#        deployment branch policy; the release environment is always checked.
+# Env:   DEPLOY_ENVIRONMENTS (space separated, default "dev prod") are checked for their deployment
+#        policy: dev takes main only, prod takes main and v* tags (a pushed release deploys from its tag).
+#        The release environment is always checked.
 #        ALLOW_TAG_RULESET_BYPASS=1 accepts bypass actors on the tag ruleset (they are still listed).
 # Exit:  0 when everything is in place, 1 when something is missing.
 set -uo pipefail
 
 repo="${1:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}"
-deploy_envs="${DEPLOY_ENVIRONMENTS:-dev uat prod}"
+deploy_envs="${DEPLOY_ENVIRONMENTS:-dev prod}"
 missing=0
 
 problem() {
@@ -40,10 +41,17 @@ check_policy_on() { # environment
   ok "environment '$env' restricts deployments to named refs"
 }
 
+# prod also takes v* tags because a pushed release deploys from its tag; any other environment is main only.
 for env in $deploy_envs; do
   if check_policy_on "$env"; then
-    list="$(policies "$env")"
-    if [[ "$list" != "branch:main" ]]; then
+    list="$(policies "$env" | sort)"
+    if [[ "$env" == prod ]]; then
+      if [[ "$list" != $'branch:main\ntag:v*' ]]; then
+        problem "environment '$env' should allow exactly the branch main and the tag pattern v* (has: ${list//$'\n'/, })"
+      else
+        ok "environment '$env' allows exactly main and v* tags"
+      fi
+    elif [[ "$list" != "branch:main" ]]; then
       problem "environment '$env' should allow exactly the branch main (has: ${list//$'\n'/, })"
     else
       ok "environment '$env' allows only main"

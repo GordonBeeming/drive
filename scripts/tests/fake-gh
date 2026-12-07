@@ -8,7 +8,8 @@
 #                         race (422, and from then on the ref exists at FAKE_GH_RACE_SHA: another run won)
 #   FAKE_GH_COMPARE       status compare/<default>...<sha> answers (default behind); ERROR makes the call fail
 #   FAKE_GH_VERIFY_REF    the only --source-ref `gh attestation verify` accepts; unset or "none" refuses every ref
-#   FAKE_GH_VERIFY_MSG    what a refused verify prints
+#   FAKE_GH_VERIFY_SIGNER when set, the only --signer-workflow `gh attestation verify` accepts
+#   FAKE_GH_VERIFY_MSG   what a refused verify prints
 #   FAKE_GH_ATTESTATIONS  how many attestations repos/<r>/attestations/<digest> lists; 404 or ERROR fail the call
 # commits/<ref> answers 422 for a missing tag, as the real endpoint does, to prove it is not used.
 set -euo pipefail
@@ -17,11 +18,14 @@ state="${FAKE_GH_LOG}.state"
 
 if [[ "$1" == attestation ]]; then
   ref=""
+  signer=""
   argv=("$@")
   for ((i = 0; i < ${#argv[@]} - 1; i++)); do
     [[ "${argv[$i]}" == "--source-ref" ]] && ref="${argv[$((i + 1))]}"
+    [[ "${argv[$i]}" == "--signer-workflow" ]] && signer="${argv[$((i + 1))]}"
   done
-  if [[ -n "${FAKE_GH_VERIFY_REF:-}" && "${FAKE_GH_VERIFY_REF}" == "$ref" ]]; then
+  if [[ -n "${FAKE_GH_VERIFY_REF:-}" && "${FAKE_GH_VERIFY_REF}" == "$ref" \
+    && ( -z "${FAKE_GH_VERIFY_SIGNER:-}" || "${FAKE_GH_VERIFY_SIGNER}" == "$signer" ) ]]; then
     echo "Loaded digest and attestation; verification succeeded"
     exit 0
   fi

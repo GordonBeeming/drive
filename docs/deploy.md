@@ -1,8 +1,8 @@
 # Deploying drive to Azure
 
-Everything is private: no resource has a public endpoint, and the only way in is the Cloudflare tunnel. These steps run once per environment, starting with `dev`. Run the whole list for `dev`, check it, and only then start again for the next environment (`uat`, `prod`, or whatever you name it).
+Everything is private: no resource has a public endpoint, and the only way in is the Cloudflare tunnel. These steps run once per environment, starting with `dev`. Run the whole list for `dev`, check it, and only then start again for the next environment (`prod`).
 
-Nothing here runs from CI yet. The deploy workflow automates steps 7 to 9 later; steps 1 to 6 stay manual.
+Once an environment exists, the deploy workflow takes over routine deployments. Every push to `main` that passes CI deploys to `dev`, and a release deploys to `prod` after its cask is published (see `docs/release.md`). Prod only takes a release and dev only takes a build of `main`. The workflow does steps 7 to 9 for you, except the public hostname route. The first deployment of an environment is still done by hand, because it needs the Key Vault secrets (the workflow's `set_secrets` option, on a manual run only), the SQL grants in SSMS and the tunnel route. Steps 1 to 6 stay manual.
 
 ## 1. Prerequisites
 
@@ -47,7 +47,7 @@ az role assignment create --assignee "$APP_ID" --role "User Access Administrator
 
 `Contributor` creates the resources and starts the jobs. `User Access Administrator` is needed because the template assigns Key Vault and Storage roles to the managed identities. After the first deployment you can narrow both to the `rg-drive-<env>` resource group, keeping `Contributor` on `NetworkWatcherRG` for the flow log.
 
-Store `APP_ID`, the tenant id and the subscription id as variables on the matching GitHub environment. They are identifiers, not secrets.
+Store `APP_ID`, the tenant id and the subscription id as the secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` on the matching GitHub environment, and the SQL administrator's object id and login as the secrets `SQL_ADMIN_OBJECT_ID` and `SQL_ADMIN_LOGIN`. This is a public repository, so keeping identifiers as secrets masks them in the logs. The cloudflared digest from step 4 goes in as the variable `CLOUDFLARED_IMAGE_DIGEST`. `docs/release.md` lists every name an environment needs.
 
 ## 3. Cloudflare tunnel
 
@@ -63,7 +63,7 @@ Copy `infra/main.bicepparam` to `infra/main.<env>.bicepparam` and replace each `
 
 | Parameter | Value |
 | --- | --- |
-| `environmentName` | `dev`, `uat`, `prod`. Lowercase letters and digits, 8 at most. |
+| `environmentName` | `dev` or `prod`. Lowercase letters and digits, 8 at most. The workflow uses the GitHub environment's name. |
 | `location` | The Azure region. |
 | `imageOwner`, `apiImageDigest`, `migratorImageDigest` | The ghcr.io owner and the image digests (`sha256:...`) to run. |
 | `cloudflaredImageDigest` | Digest of the cloudflared image, `docker buildx imagetools inspect cloudflare/cloudflared:<version>`. The deployment refuses `latest`. |
@@ -242,7 +242,7 @@ The API believes the `CF-Connecting-IP` header only when the rightmost `X-Forwar
 
 ## 11. The next environment
 
-Repeat steps 2 to 10 with the next `environmentName`, its own app registration, tunnel, parameter file and secrets. Do not start one until the previous environment passed step 10.
+Repeat steps 2 to 10 with `prod`, its own app registration, tunnel, parameter file and secrets, and the GitHub environment `prod` set up as described in `docs/release.md`. Do not start one until the previous environment passed step 10.
 
 ## Rotating secrets
 

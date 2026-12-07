@@ -7,33 +7,71 @@ on:
         description: GitHub environment to deploy to (its name is part of the OIDC subject)
         required: true
         type: environment
+      source:
+        description: What to deploy. A release goes to prod only, a build of main goes to dev only.
+        required: true
+        type: choice
+        options: [release, main]
+      version:
+        description: Released version when the source is release, like 1.2.3 (images must already be on ghcr.io)
+        required: false
+        type: string
+      commit:
+        description: Full commit sha when the source is main (its images must already be on ghcr.io)
+        required: false
+        type: string
       set_secrets:
         description: Also write the Key Vault secret parameters from this environment's secrets (leave off for a routine deploy)
         required: false
         default: false
         type: boolean
-      version:
-        description: Released version to deploy, like 1.2.3 (images must already be on ghcr.io)
+  # There is no set_secrets here on purpose: a deployment started by another workflow never sends Key Vault secrets.
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub environment to deploy to
         required: true
         type: string
+      source:
+        description: release or main
+        required: true
+        type: string
+      version:
+        description: Released version when the source is release
+        required: false
+        type: string
+        default: ""
+      commit:
+        description: Full commit sha when the source is main
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
-# Two deploys to one environment must never overlap: both would start the migrate job.
+# Two deploys to one environment must never overlap: both would start the migrate job. A manual run shares
+# the names of the callers' groups (deploy-dev in main.yml, deploy-prod in release.yml), so it queues behind
+# them. A called run gets a group of its own: a callee in its caller's group would wait for the caller, which
+# is waiting for it. In a called workflow github.workflow is the caller's name, so it is "Deploy" only when
+# this workflow was started directly.
 concurrency:
-  group: deploy-${{ inputs.environment }}
+  group: ${{ github.workflow == 'Deploy' && format('deploy-{0}', inputs.environment) || format('deploy-called-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
   deploy:
-    name: Deploy ${{ inputs.version }} to ${{ inputs.environment }}
+    name: Deploy ${{ inputs.source }} to ${{ inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # A run started from any other branch is skipped before the environment's identity and secrets are
-    # released. Restrict the environment's deployment branches too: this line lives in the branch's own copy
-    # of the workflow, so only the environment setting can stop a branch that deletes it.
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # released. A release started by pushing its tag runs on the tag's ref, so that is the one other ref
+    # allowed, and only for a release. Restrict the environment's deployment branches and tags too: this
+    # line lives in the ref's own copy of the workflow, so only the environment setting can stop a branch
+    # that deletes it.
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      || (inputs.source == 'release' && startsWith(github.ref, 'refs/tags/v'))
     # The environment makes the OIDC subject repo:<owner>/drive:environment:<name>, which is what the
     # federated credential in Entra is bound to, and lets the environment require approval.
     environment: ${{ inputs.environment }}
@@ -44,24 +82,36 @@ jobs:
     env:
       AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
       API_PUBLIC_HOSTNAME: ${{ vars.API_PUBLIC_HOSTNAME }}
-      # Non-secret Bicep parameters (environmentName, sqlAdminObjectId, sqlAdminLogin,
-      # cloudflaredImageDigest) as a JSON parameters file committed in the repo.
-      BICEP_PARAMETERS_FILE: ${{ vars.BICEP_PARAMETERS_FILE }}
-      INPUT_VERSION: ${{ inputs.version }}
       INPUT_ENVIRONMENT: ${{ inputs.environment }}
       INPUT_SET_SECRETS: ${{ inputs.set_secrets }}
     steps:
-      - name: Validate inputs and configuration
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Refuses every environment and source pairing that is not on the list (a release goes to prod only,
+      # a build of main to dev only) before anything else runs, and says which image tag, signer and
+      # source refs the rest of the job must see.
+      - name: Check what may be deployed here
+        id: source
+        env:
+          INPUT_SOURCE: ${{ inputs.source }}
+          INPUT_REFERENCE: ${{ inputs.source == 'release' && inputs.version || inputs.commit }}
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: scripts/deploy-source.sh "${INPUT_ENVIRONMENT}" "${INPUT_SOURCE}" "${INPUT_REFERENCE}"
+
+      - name: Validate configuration
+        env:
+          SQL_ADMIN_OBJECT_ID: ${{ secrets.SQL_ADMIN_OBJECT_ID }}
+          SQL_ADMIN_LOGIN: ${{ secrets.SQL_ADMIN_LOGIN }}
+          CLOUDFLARED_IMAGE_DIGEST: ${{ vars.CLOUDFLARED_IMAGE_DIGEST }}
         run: |
           set -euo pipefail
-          if [[ ! "${INPUT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "version must look like 1.2.3, got '${INPUT_VERSION}'" >&2
-            exit 1
-          fi
           missing=0
-          for name in AZURE_LOCATION API_PUBLIC_HOSTNAME BICEP_PARAMETERS_FILE; do
+          for name in AZURE_LOCATION API_PUBLIC_HOSTNAME SQL_ADMIN_OBJECT_ID SQL_ADMIN_LOGIN CLOUDFLARED_IMAGE_DIGEST; do
             if [[ -z "${!name}" ]]; then
-              echo "environment variable ${name} is not set for ${INPUT_ENVIRONMENT}" >&2
+              echo "${name} is not set for ${INPUT_ENVIRONMENT}" >&2
               missing=1
             fi
           done
@@ -69,42 +119,73 @@ jobs:
             echo "API_PUBLIC_HOSTNAME must be a bare hostname" >&2
             missing=1
           fi
+          if [[ ! "${CLOUDFLARED_IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "CLOUDFLARED_IMAGE_DIGEST must look like sha256:<64 hex characters>" >&2
+            missing=1
+          fi
           exit "${missing}"
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          persist-credentials: false
+      # The non-secret Bicep parameters. The environment name is the input; the SQL admin's identifiers are
+      # secrets so they stay masked in this public repository's logs. They go in a private file, never on
+      # the command line, and the file is removed at the end of the job.
+      - name: Write the non-secret parameters
+        env:
+          SQL_ADMIN_OBJECT_ID: ${{ secrets.SQL_ADMIN_OBJECT_ID }}
+          SQL_ADMIN_LOGIN: ${{ secrets.SQL_ADMIN_LOGIN }}
+          CLOUDFLARED_IMAGE_DIGEST: ${{ vars.CLOUDFLARED_IMAGE_DIGEST }}
+        run: |
+          set -euo pipefail
+          umask 077
+          jq -n \
+            --arg environment_name "${INPUT_ENVIRONMENT}" \
+            --arg sql_admin_object_id "${SQL_ADMIN_OBJECT_ID}" \
+            --arg sql_admin_login "${SQL_ADMIN_LOGIN}" \
+            --arg cloudflared_image_digest "${CLOUDFLARED_IMAGE_DIGEST}" \
+            '{"$schema":"https://schema.management.azure.com/schemas/2015-01-01/deploymentParameters.json#",
+              contentVersion:"1.0.0.0",
+              parameters:{
+                environmentName:{value:$environment_name},
+                sqlAdminObjectId:{value:$sql_admin_object_id},
+                sqlAdminLogin:{value:$sql_admin_login},
+                cloudflaredImageDigest:{value:$cloudflared_image_digest}}}' > "${RUNNER_TEMP}/bicep-params.json"
 
       # Resource names follow from the environment name alone, so nothing depends on what an earlier
       # deployment, successful or not, left behind.
       - name: Work out the resource names
         run: |
           set -euo pipefail
-          environment_name="$(jq -er '.parameters.environmentName.value' "${BICEP_PARAMETERS_FILE}")"
-          scripts/resource-names.sh "${environment_name}" | tee -a "$GITHUB_ENV"
+          scripts/resource-names.sh "${INPUT_ENVIRONMENT}" | tee -a "$GITHUB_ENV"
 
-      # The version tag is resolved to a digest once, here. Everything after this uses the digest, so
-      # a tag moved mid-deploy cannot change what runs. The tag's commit must be on the default branch,
-      # because a writer can tag any commit, including one that edits release.yml; and the digest must
-      # carry provenance signed by release.yml of this repository for that commit, from the tag's own
-      # run or a run on the default branch.
+      # The image tag is resolved to a digest once, here. Everything after this uses the digest, so a
+      # tag moved mid-deploy cannot change what runs. The commit must be on the default branch, because a
+      # writer can tag or build any commit, including one that edits the build workflows; and the digest
+      # must carry provenance signed by the workflow the source names (release.yml or main.yml of this
+      # repository) for that commit, from one of the refs the source allows.
       - name: Resolve and verify the images
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_OWNER: ${{ github.repository_owner }}
           REPOSITORY: ${{ github.repository }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          IMAGE_TAG: ${{ steps.source.outputs.image_tag }}
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+          SIGNER_WORKFLOW: ${{ steps.source.outputs.signer_workflow }}
+          SOURCE_REFS: ${{ steps.source.outputs.source_refs }}
         run: |
           set -euo pipefail
           owner="${REPO_OWNER,,}"
-          commit="$(gh api "repos/${REPOSITORY}/commits/v${INPUT_VERSION}" --jq .sha)"
+          # A main build names its commit; a release is a tag, which is resolved to the commit it points at.
+          commit="${SOURCE_COMMIT}"
+          if [[ -z "${commit}" ]]; then
+            commit="$(gh api "repos/${REPOSITORY}/commits/v${IMAGE_TAG}" --jq .sha)"
+          fi
           SHA="${commit}" REPO="${REPOSITORY}" scripts/require-default-branch.sh
           echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           for image in drive-api drive-migrator; do
             name="ghcr.io/${owner}/${image}"
-            digest="$(scripts/image-digest.sh "${name}:${INPUT_VERSION}")"
-            COMMIT="${commit}" VERSION="${INPUT_VERSION}" scripts/verify-image-attestation.sh "${name}@${digest}"
-            echo "${name}:${INPUT_VERSION} is ${digest} (built from ${commit})" >> "$GITHUB_STEP_SUMMARY"
+            digest="$(scripts/image-digest.sh "${name}:${IMAGE_TAG}")"
+            COMMIT="${commit}" scripts/verify-image-attestation.sh "${name}@${digest}"
+            echo "${name}:${IMAGE_TAG} is ${digest} (built from ${commit})" >> "$GITHUB_STEP_SUMMARY"
             case "${image}" in
               drive-api) echo "API_DIGEST=${digest}" >> "$GITHUB_ENV"; echo "API_IMAGE=${name}@${digest}" >> "$GITHUB_ENV" ;;
               drive-migrator) echo "MIGRATOR_DIGEST=${digest}" >> "$GITHUB_ENV"; echo "MIGRATOR_IMAGE=${name}@${digest}" >> "$GITHUB_ENV" ;;
@@ -130,10 +211,11 @@ jobs:
           scripts/resolve-installed-digests.sh | tee -a "$GITHUB_ENV"
           tail -n 2 "$GITHUB_ENV" | sed 's/^/Bicep keeps /' >> "$GITHUB_STEP_SUMMARY"
 
-      # Secure parameters are only sent when asked for: each one set writes a new Key Vault secret
-      # version. They go in a private file, never on the command line, and only the ones that have a value.
+      # Secure parameters are only sent when asked for, and only by a manual run: each one set writes a new
+      # Key Vault secret version. They go in a private file, never on the command line, and only the ones
+      # that have a value. A called run has no set_secrets input, so this step can't run for it.
       - name: Write secret parameters
-        if: inputs.set_secrets
+        if: github.event_name == 'workflow_dispatch' && inputs.set_secrets
         env:
           CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
           JWT_SIGNING_KEY_CURRENT: ${{ secrets.JWT_SIGNING_KEY_CURRENT }}
@@ -192,9 +274,9 @@ jobs:
           source scripts/deploy-args.sh
           az deployment sub create --name "drive-${INPUT_ENVIRONMENT}" "${args[@]}" --only-show-errors --output none
 
-      - name: Remove secret parameters
+      - name: Remove parameter files
         if: always()
-        run: rm -f "${RUNNER_TEMP}/secret-params.json"
+        run: rm -f "${RUNNER_TEMP}/bicep-params.json" "${RUNNER_TEMP}/secret-params.json"
 
       # Only used to print a failed job's logs, so a lookup that fails is a warning, not a stop.
       - name: Look up the log workspace
