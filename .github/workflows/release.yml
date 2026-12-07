@@ -411,6 +411,10 @@ jobs:
       group: deploy-prod
       cancel-in-progress: false
     uses: ./.github/workflows/deploy.yml
+    # A called workflow sees no secrets unless the caller hands them on, and that includes the secrets of the
+    # environment its own job names. The caller has no environment, so what reaches the job is that
+    # environment's secrets and nothing this job could read itself.
+    secrets: inherit
     with:
       environment: prod
       source: release
