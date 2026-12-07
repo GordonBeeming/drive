@@ -53,7 +53,10 @@ in_file="$(grep -cE "$vault_pattern" "$deploy")"
 in_step="$(grep -cE "$vault_pattern" <<< "$secrets_step")"
 assert_eq "deploy: Key Vault secrets are read only in the set_secrets step" "$in_file" "$in_step"
 assert_eq "deploy: all seven Key Vault secrets are in that step" 7 "$in_step"
-assert_not_contains "deploy: the called workflow does not inherit every secret" "$(cat "$main" "$release")" "secrets: inherit"
+# Without this the called job reads its environment's secrets as empty, and the deployment stops at the
+# first one it needs. Writing Key Vault secrets stays shut by the set_secrets step's own condition above.
+assert_contains "main: the dev deployment hands its secrets on" "$(block_of "$main" "  deploy:")" "secrets: inherit"
+assert_contains "release: the prod deployment hands its secrets on" "$(block_of "$release" "  deploy-prod:")" "secrets: inherit"
 
 # --- No parameters file named by a variable ---------------------------------------------------------------
 assert_not_contains "deploy: no BICEP_PARAMETERS_FILE in the workflow" "$(cat "$deploy")" "BICEP_PARAMETERS_FILE"
