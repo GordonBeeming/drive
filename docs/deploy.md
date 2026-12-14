@@ -202,7 +202,7 @@ A good result: lines that say a connection to Cloudflare was registered. In the 
 
 ## 9. Public hostname route
 
-The deploy workflow sets this up, so nothing is added in the Cloudflare dashboard. After the infrastructure deployment, the step "Route the public hostname through the tunnel" runs `scripts/ensure-tunnel-route.sh`, which finds the account, the tunnel and the zone through the Cloudflare API and makes two things true:
+There are two ways to set this up. Give the workflow a Cloudflare API token and it manages the route on every deploy, or add the route once in the Cloudflare dashboard and leave the token unset (see the end of this step). With a token, after the infrastructure deployment, the step "Route the public hostname through the tunnel" runs `scripts/ensure-tunnel-route.sh`, which finds the account, the tunnel and the zone through the Cloudflare API and makes two things true:
 
 - The tunnel's ingress is one rule that sends `API_PUBLIC_HOSTNAME` to `https://<apiInternalFqdn>`, with the same FQDN as the HTTP Host header (the Container Apps edge proxy routes on it) and No TLS Verify on, followed by a catch-all that answers 404. The environment's default certificate is not issued by a public authority, so cloudflared can not verify it. The hop from the tunnel container to the API stays inside the VNet. To verify it instead, give the environment a custom domain with a certificate your tunnel trusts and set Origin Server Name to that domain, which means changing the script.
 - A proxied CNAME for `API_PUBLIC_HOSTNAME` points at `<tunnel id>.cfargotunnel.com`.
@@ -219,7 +219,9 @@ To give the workflow access, create an API token in the Cloudflare dashboard (My
 - Zone, Zone: Read, limited to the one zone that holds `API_PUBLIC_HOSTNAME`. The step looks the zone up by name, and a token without this sees no zones.
 - Zone, DNS: Edit, limited to the same zone.
 
-Save it in your password manager and set it as the `CLOUDFLARE_API_TOKEN` secret on each GitHub environment (`dev` and `prod`). The step fails with a message naming the secret when it is missing. The tunnel must be in the account that owns the zone, because the step takes the account from the zone.
+Save it in your password manager and set it as the `CLOUDFLARE_API_TOKEN` secret on each GitHub environment (`dev` and `prod`). The tunnel must be in the account that owns the zone, because the step takes the account from the zone.
+
+Without the secret the step changes nothing in Cloudflare and says so in the job summary. Add the route yourself instead: in the Cloudflare dashboard open the tunnel, add a published application for `API_PUBLIC_HOSTNAME` with the service `https://<apiInternalFqdn>`, set the HTTP Host header to the same FQDN and turn on No TLS Verify. The dashboard creates the DNS record. The smoke check in step 10 of the workflow run fails if the route is missing or wrong. If the environment is ever recreated its internal FQDN changes, and the route has to be edited to match.
 
 ## 10. Smoke test
 
