@@ -78,6 +78,7 @@ jobs:
           scripts/tests/store-notary-credentials.test.sh
           scripts/tests/verify-lib.test.sh
           scripts/tests/check-entitlements.test.sh
+          scripts/tests/macos-bundle.test.sh
 
       - name: Detect the Xcode project
         id: macos
