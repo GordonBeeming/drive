@@ -147,7 +147,9 @@ The cask is pushed to `GordonBeeming/homebrew-tap` with a key that can write to 
 ## Decisions
 
 - **Universal binary.** One `drive` built for both architectures with `lipo`, so there is one app, one DMG, one notarization and one cask with no architecture branches. The cost is a larger download. The Xcode build also targets both architectures.
-- **CLI location.** `Drive.app/Contents/Helpers/drive`. `Contents/MacOS` is for the bundle's main executable; Helpers is where extra executables belong. The script signs it first with its own identifier, then the extension, then the app, so the app's seal covers it. The cask links it onto the PATH with `binary`.
+- **CLI location.** `Drive.app/Contents/Helpers/drive`. `Contents/MacOS` is for the bundle's main executable; Helpers is where extra executables belong. The script signs it with its own identifier, after the library below, then the extension, then the app, so the app's seal covers it. The cask links it onto the PATH with `binary`.
+- **SQLite library.** The Native AOT publish writes `libe_sqlite3.dylib` beside `drive`, and the CLI cannot open its sync state database without it. macOS has no static build of it in the package, so it ships as `Drive.app/Contents/Helpers/libe_sqlite3.dylib`. The hardened runtime only lets the loader find it next to the executable. `release.yml` uploads both files for each architecture and combines both with `lipo`, `macos-sign-app.sh` refuses to run when the library is not beside the CLI, and signs it before the CLI.
+- **`drive service check`.** Opens and closes a throwaway sync state database in a temporary folder, with no sign-in, running service, keychain or network, and exits non-zero with the cause when the library can't be loaded. CI runs it on the published CLI after copying only the two shipped files into an empty folder. `release.yml` runs it on the signed app before notarization, and `macos-verify.sh` runs it again on the app copied out of the finished DMG, after checking that the library is present, universal, signed and hardened.
 - **DMG.** It matches the other casks in the tap and gives non-Homebrew installs a drag target. The app is notarized and stapled before it goes in the DMG, and the DMG is notarized and stapled too.
 - **Unsigned Xcode build, signed afterwards.** `xcodebuild` runs with signing off so the app is signed once, after the CLI is in. The project derives the signing team and the app group (`<team>.dev.drivesync`) from `DRIVE_TEAM_ID`, which the build script writes into `macos/Local.xcconfig` and then checks against the resolved `DRIVE_APP_GROUP`. Xcode expands `$(DRIVE_APP_GROUP)` in the entitlements only when it signs, so `macos-sign-app.sh` expands each target's entitlements itself from the target's build settings and refuses to sign if any setting stays unresolved. `macos-check-entitlements.sh` reads the entitlements back out of the signed app and extension, and `macos-verify.sh` runs it on the DMG: both must carry the same group, equal to `<signing team>.dev.drivesync`. Set `APP_ENTITLEMENTS` or `EXTENSION_ENTITLEMENTS` to override the source files.
 - **Tools in the signing job are pinned.** xcodegen is downloaded from its GitHub release and checked against a SHA-256 kept in `scripts/install-xcodegen.sh`, not installed with Homebrew.
@@ -165,6 +167,8 @@ spctl --assess --type execute --verbose=2 "$app"
 xcrun stapler validate "$app"
 codesign -dv --verbose=4 "$app" 2>&1 | grep -E 'Authority|TeamIdentifier|flags'
 lipo -archs "$app/Contents/Helpers/drive"      # arm64 x86_64
+lipo -archs "$app/Contents/Helpers/libe_sqlite3.dylib"  # arm64 x86_64
+"$app/Contents/Helpers/drive" service check
 "$(command -v drive)" --version                # resolves into the app bundle
 readlink "$(command -v drive)"
 ```
@@ -175,7 +179,7 @@ To check the download itself: `shasum -a 256 -c SHA256SUMS` next to the DMG, and
 
 ## Test the scripts locally
 
-`scripts/tests/run.sh` runs the deploy script against a fake `az` (success, failed migration, timeout, unhealthy revision, cutover failure and ordering), the release and deploy guards against a fake `gh` and `docker`, the repository settings check against fixtures, the certificate import against a throwaway `.p12` and the notary password flow against a stub prompt (both macOS only), renders the cask and checks it with `ruby -c`, `brew style` and `brew audit` (skipped without Homebrew), and pushes to a local bare repository standing in for the tap. `actionlint` and `shellcheck -x scripts/*.sh scripts/tests/*` cover the rest, and CI runs all three.
+`scripts/tests/run.sh` runs the deploy script against a fake `az` (success, failed migration, timeout, unhealthy revision, cutover failure and ordering), the release and deploy guards against a fake `gh` and `docker`, the repository settings check against fixtures, the certificate import against a throwaway `.p12` and the notary password flow against a stub prompt (both macOS only), checks the signed bundle's SQLite library handling and the new workflow steps (`macos-bundle.test.sh`), renders the cask and checks it with `ruby -c`, `brew style` and `brew audit` (skipped without Homebrew), and pushes to a local bare repository standing in for the tap. `actionlint` and `shellcheck -x scripts/*.sh scripts/tests/*` cover the rest, and CI runs all three.
 
 ## Only provable once the repository is on GitHub
 

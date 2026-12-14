@@ -2,6 +2,8 @@ using System.CommandLine;
 using System.Text;
 using Drive.Cli.Output;
 using Drive.Contracts;
+using Drive.Sync.State;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Hosting;
 
 namespace Drive.Cli.Commands;
@@ -24,6 +26,7 @@ internal static class ServiceCommand
         service.Subcommands.Add(CreateLogs(context));
         service.Subcommands.Add(CreateReset(context));
         service.Subcommands.Add(CreateRun(context));
+        service.Subcommands.Add(CreateCheck(context));
         return service;
     }
 
@@ -128,6 +131,77 @@ internal static class ServiceCommand
         });
 
         return run;
+    }
+
+    private static Command CreateCheck(CliContext context)
+    {
+        var check = new Command("check", "Check that this install can run the sync service.");
+        check.SetHandler(context, (_, _) => Task.FromResult(Check(context, StateStoreProbe.OpenAndClose)));
+        return check;
+    }
+
+    /// <summary>
+    /// Opens and closes a throwaway state database through <paramref name="open"/>. That is the first thing the service does, and
+    /// it is where a missing or unloadable SQLite library shows up, so it proves the install without sign-in, the
+    /// keychain or the network.
+    /// </summary>
+    internal static int Check(CliContext context, Action<string> open)
+    {
+        string? directory = null;
+        try
+        {
+            directory = Directory.CreateTempSubdirectory("drive-check-").FullName;
+            open(Path.Combine(directory, "state.db"));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException
+            or SqliteException or IOException or UnauthorizedAccessException
+            or TypeInitializationException or System.Reflection.TargetInvocationException)
+        {
+            var cause = Unwrap(ex);
+            // The loader's message lists every path it tried; the first sentence is the part a person reads.
+            var firstLine = cause.Message.Split('\n', 2)[0];
+            var sentenceEnd = firstLine.IndexOf(". ", StringComparison.Ordinal);
+            var detail = (sentenceEnd > 0 ? firstLine[..(sentenceEnd + 1)] : firstLine).Trim().TrimEnd(':');
+            throw new CommandFailedException(
+                cause is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException
+                    ? $"This install cannot load the SQLite library the sync service needs: {detail}"
+                    : $"This install cannot open the sync state database: {detail}",
+                ex);
+        }
+        finally
+        {
+            if (directory is not null)
+            {
+                TryDelete(directory);
+            }
+        }
+
+        context.Console.Out.WriteLine("The sync service can run on this install.");
+        return ExitCodes.Success;
+    }
+
+    /// <summary>Static initializers and reflection wrap the real cause, which is the part worth showing.</summary>
+    private static Exception Unwrap(Exception ex)
+    {
+        while (ex is TypeInitializationException or System.Reflection.TargetInvocationException && ex.InnerException is { } inner)
+        {
+            ex = inner;
+        }
+
+        return ex;
+    }
+
+    private static void TryDelete(string directory)
+    {
+        try
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A leftover empty temp folder must not turn a passing check into a failure, but it is worth saying.
+            Console.Error.WriteLine($"warning: could not remove {directory}: {ex.Message}");
+        }
     }
 
     internal static async Task<int> InstallAsync(CliContext context, string? binaryOption, CancellationToken cancellationToken)

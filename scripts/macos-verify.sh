@@ -45,6 +45,12 @@ for want in arm64 x86_64; do
   [[ " $archs " == *" $want "* ]] || { echo "verify: $cli is missing $want (has: $archs)" >&2; exit 1; }
 done
 has_hardened_runtime "$cli" || { echo "verify: $cli lacks the hardened runtime flag" >&2; exit 1; }
+
+# The CLI loads its SQLite library at start, so a bundle without it installs fine and then cannot run the sync service.
+verify_sqlite_library "$app"
+
+# Runs the packaged files from the quarantined copy, so a library the loader refuses fails here.
+"$cli" service check
 for extension in "$app/Contents/PlugIns/"*.appex; do
   has_hardened_runtime "$extension" || { echo "verify: $extension lacks the hardened runtime flag" >&2; exit 1; }
 done

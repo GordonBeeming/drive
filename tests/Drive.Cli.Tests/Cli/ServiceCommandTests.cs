@@ -82,6 +82,79 @@ public sealed class ServiceCommandTests
     }
 
     [Fact]
+    public async Task Check_opens_a_real_state_database_and_leaves_nothing_behind()
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(0, await cli.RunAsync("service", "check"));
+
+        Assert.Contains("can run", cli.Console.StdOut);
+        Assert.Empty(cli.Console.StdErr);
+    }
+
+    [Fact]
+    public void Check_removes_its_temp_directory_whether_or_not_it_passes()
+    {
+        using var cli = new CliHarness();
+        var seen = new List<string>();
+
+        Assert.Equal(0, ServiceCommand.Check(cli.Context, path =>
+        {
+            seen.Add(Path.GetDirectoryName(path)!);
+        }));
+        Assert.Throws<CommandFailedException>(() => ServiceCommand.Check(cli.Context, path =>
+        {
+            seen.Add(Path.GetDirectoryName(path)!);
+            throw new DllNotFoundException("Unable to load shared library 'e_sqlite3'");
+        }));
+
+        Assert.Equal(2, seen.Count);
+        Assert.All(seen, directory => Assert.False(Directory.Exists(directory)));
+    }
+
+    [Fact]
+    public async Task Check_names_the_cause_and_exits_1_when_the_sqlite_library_is_missing()
+    {
+        using var cli = new CliHarness();
+        var run = () => CommandRunner.RunAsync(cli.Context, () => Task.FromResult(ServiceCommand.Check(
+            cli.Context, _ => throw new DllNotFoundException("Unable to load shared library 'e_sqlite3'"))));
+
+        Assert.Equal(ExitCodes.Failure, await run());
+
+        Assert.Contains("SQLite library", cli.Console.StdErr);
+        Assert.Contains("e_sqlite3", cli.Console.StdErr);
+        Assert.DoesNotContain("   at ", cli.Console.StdErr);
+        Assert.Empty(cli.Console.StdOut);
+    }
+
+    [Fact]
+    public async Task Check_shows_the_cause_inside_a_failed_type_initializer()
+    {
+        using var cli = new CliHarness();
+
+        var code = await CommandRunner.RunAsync(cli.Context, () => Task.FromResult(ServiceCommand.Check(
+            cli.Context, _ => throw new TypeInitializationException("SQLitePCL.raw", new DllNotFoundException("Unable to load shared library 'e_sqlite3'")))));
+
+        Assert.Equal(ExitCodes.Failure, code);
+        Assert.Contains("SQLite library", cli.Console.StdErr);
+        Assert.Contains("e_sqlite3", cli.Console.StdErr);
+        Assert.DoesNotContain("type initializer", cli.Console.StdErr);
+    }
+
+    [Fact]
+    public async Task Check_reports_a_database_that_cannot_be_opened()
+    {
+        using var cli = new CliHarness();
+
+        var code = await CommandRunner.RunAsync(cli.Context, () => Task.FromResult(ServiceCommand.Check(
+            cli.Context, _ => throw new IOException("disk full"))));
+
+        Assert.Equal(ExitCodes.Failure, code);
+        Assert.Contains("state database", cli.Console.StdErr);
+        Assert.Contains("disk full", cli.Console.StdErr);
+    }
+
+    [Fact]
     public async Task Logs_prints_the_tail_and_says_so_when_there_is_no_log()
     {
         using var cli = new CliHarness();
