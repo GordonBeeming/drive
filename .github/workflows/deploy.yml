@@ -258,6 +258,24 @@ jobs:
           source scripts/deploy-args.sh
           az deployment sub create --name "drive-${INPUT_ENVIRONMENT}" "${args[@]}" --only-show-errors --output none
 
+      # Points the tunnel at the API's internal address and the public hostname at the tunnel, so nobody
+      # does it in the Cloudflare dashboard. It runs before the rollout so the smoke check has a route to
+      # reach, and it owns the tunnel's whole ingress list. See the script for what it changes.
+      - name: Route the public hostname through the tunnel
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TUNNEL_NAME: ${{ vars.CLOUDFLARE_TUNNEL_NAME || format('drive-{0}', inputs.environment) }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CLOUDFLARE_API_TOKEN}" ]]; then
+            echo "The CLOUDFLARE_API_TOKEN secret is not set for ${INPUT_ENVIRONMENT}; add it to the environment's secrets" >&2
+            exit 1
+          fi
+          API_INTERNAL_FQDN="$(az deployment sub show --name "drive-${INPUT_ENVIRONMENT}" \
+            --query properties.outputs.apiInternalFqdn.value --output tsv --only-show-errors)"
+          export API_INTERNAL_FQDN
+          scripts/ensure-tunnel-route.sh
+
       - name: Remove parameter files
         if: always()
         run: rm -f "${RUNNER_TEMP}/bicep-params.json" "${RUNNER_TEMP}/secret-params.json"

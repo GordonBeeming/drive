@@ -2,7 +2,7 @@
 
 Everything is private: no resource has a public endpoint, and the only way in is the Cloudflare tunnel. These steps run once per environment, starting with `dev`. Run the whole list for `dev`, check it, and only then start again for the next environment (`prod`).
 
-Once an environment exists, the deploy workflow takes over routine deployments. Every push to `main` that passes CI deploys to `dev`, and a release started from `main` deploys to `prod` after its cask is published (a release started by pushing a tag is deployed by running Deploy from `main`; see `docs/release.md`). Prod only takes a release and dev only takes a build of `main`. The workflow does steps 7 to 9 for you, except the public hostname route. The first deployment of an environment is still done by hand, because it needs the Key Vault secrets (the workflow's `set_secrets` option, on a manual run only), the SQL grants in SSMS and the tunnel route. Steps 1 to 6 stay manual.
+Once an environment exists, the deploy workflow takes over routine deployments. Every push to `main` that passes CI deploys to `dev`, and a release started from `main` deploys to `prod` after its cask is published (a release started by pushing a tag is deployed by running Deploy from `main`; see `docs/release.md`). Prod only takes a release and dev only takes a build of `main`. The workflow does steps 7 to 9 for you, including the public hostname route, which needs the `CLOUDFLARE_API_TOKEN` secret (step 9). The first deployment of an environment is still done by hand, because it needs the Key Vault secrets (the workflow's `set_secrets` option, on a manual run only) and the SQL grants in SSMS. Steps 1 to 6 stay manual.
 
 ## 1. Prerequisites
 
@@ -63,7 +63,7 @@ Store `APP_ID`, the tenant id and the subscription id as the secrets `AZURE_CLIE
 2. On the install screen, copy the token. It is the long string after `--token` in the displayed command. Do not run the command; the container does that.
 3. Keep the token in your password manager. Step 5 puts it in Key Vault.
 
-The public hostname route comes after the deployment, in step 9, because it needs the API's internal address.
+The public hostname route is set by the deploy workflow after the deployment, in step 9, because it needs the API's internal address.
 
 ## 4. Parameter file
 
@@ -201,13 +201,23 @@ A good result: lines that say a connection to Cloudflare was registered. In the 
 
 ## 9. Public hostname route
 
-In the tunnel's Public Hostname tab add a route:
+The deploy workflow sets this up, so nothing is added in the Cloudflare dashboard. After the infrastructure deployment, the step "Route the public hostname through the tunnel" runs `scripts/ensure-tunnel-route.sh`, which finds the account, the tunnel and the zone through the Cloudflare API and makes two things true:
 
-- Subdomain and domain: the name clients will use, for example `drive.example.com`.
-- Service type: `HTTPS`.
-- URL: the value of `apiInternalFqdn`, with no scheme.
-- Additional application settings, HTTP Settings, HTTP Host Header: the same FQDN. The Container Apps edge proxy routes on the host header.
-- Additional application settings, TLS: turn on No TLS Verify. The environment's default certificate is not issued by a public authority, so cloudflared can not verify it. The hop from the tunnel container to the API stays inside the VNet. To verify it instead, give the environment a custom domain with a certificate your tunnel trusts and set Origin Server Name to that domain.
+- The tunnel's ingress is one rule that sends `API_PUBLIC_HOSTNAME` to `https://<apiInternalFqdn>`, with the same FQDN as the HTTP Host header (the Container Apps edge proxy routes on it) and No TLS Verify on, followed by a catch-all that answers 404. The environment's default certificate is not issued by a public authority, so cloudflared can not verify it. The hop from the tunnel container to the API stays inside the VNet. To verify it instead, give the environment a custom domain with a certificate your tunnel trusts and set Origin Server Name to that domain, which means changing the script.
+- A proxied CNAME for `API_PUBLIC_HOSTNAME` points at `<tunnel id>.cfargotunnel.com`.
+
+It writes nothing when both are already right. A CNAME that points elsewhere or is not proxied is corrected. If the name already has an A, AAAA or other record, the step stops without deleting it; remove that record yourself and deploy again.
+
+This tunnel's ingress belongs to the deployment. Any other rule on it, including one added by hand in the dashboard, is removed on the next deploy, and the step's log says which. Use a separate tunnel for anything else.
+
+The tunnel is found by its exact name, `drive-<environment>`. If yours is named differently, set the `CLOUDFLARE_TUNNEL_NAME` variable on the environment. The name must match one tunnel that is not deleted.
+
+To give the workflow access, create an API token in the Cloudflare dashboard (My Profile, API Tokens, Create Token, custom token) with these permissions:
+
+- Account, Cloudflare Tunnel: Edit, limited to the account that owns the tunnel.
+- Zone, DNS: Edit, limited to the one zone that holds `API_PUBLIC_HOSTNAME`.
+
+Save it in your password manager and set it as the `CLOUDFLARE_API_TOKEN` secret on each GitHub environment (`dev` and `prod`). The step fails with a message naming the secret when it is missing. The token must see exactly one account.
 
 ## 10. Smoke test
 

@@ -150,4 +150,24 @@ done
 assert_contains "deploy: the alert email is a secret" "$params_run" 'ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}'
 assert_contains "deploy: the trusted proxy ranges are a variable" "$params_run" 'ADDITIONAL_TRUSTED_PROXY_CIDRS: ${{ vars.ADDITIONAL_TRUSTED_PROXY_CIDRS }}'
 
+# --- The tunnel route -------------------------------------------------------------------------------------
+route_step="$(step_of "$deploy" "Route the public hostname through the tunnel")"
+assert_contains "deploy: the route step exists" "$route_step" "Route the public hostname through the tunnel"
+assert_contains "deploy: the Cloudflare token is a secret" "$route_step" 'CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}'
+assert_contains "deploy: the tunnel name defaults to drive-<environment>" "$route_step" \
+  "TUNNEL_NAME: \${{ vars.CLOUDFLARE_TUNNEL_NAME || format('drive-{0}', inputs.environment) }}"
+assert_contains "deploy: a missing token fails and names the secret" "$route_step" 'The CLOUDFLARE_API_TOKEN secret is not set'
+assert_contains "deploy: the internal FQDN is read from the deployment's outputs" "$route_step" \
+  'az deployment sub show --name "drive-${INPUT_ENVIRONMENT}"'
+assert_contains "deploy: it reads the apiInternalFqdn output" "$route_step" 'properties.outputs.apiInternalFqdn.value'
+assert_contains "deploy: it runs the tested script" "$route_step" 'scripts/ensure-tunnel-route.sh'
+assert_not_contains "deploy: the route step has no condition that could skip it" "$route_step" "if:"
+infra_pos="$(grep -n 'name: Deploy infrastructure' "$deploy" | cut -d: -f1)"
+route_pos="$(grep -n 'name: Route the public hostname through the tunnel' "$deploy" | cut -d: -f1)"
+roll_pos="$(grep -n 'name: Migrate, then roll the API' "$deploy" | cut -d: -f1)"
+assert_eq "deploy: the route is set after the infrastructure and before the rollout" "true" \
+  "$([[ "$infra_pos" -lt "$route_pos" && "$route_pos" -lt "$roll_pos" ]] && echo true || echo false)"
+assert_eq "deploy: the Cloudflare token is read in this step only" 1 "$(grep -c 'secrets\.CLOUDFLARE_API_TOKEN' "$deploy")"
+assert_eq "deploy: the tunnel name variable is read in this step only" 1 "$(grep -c 'vars\.CLOUDFLARE_TUNNEL_NAME' "$deploy")"
+
 finish
