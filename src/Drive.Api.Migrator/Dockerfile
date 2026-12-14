@@ -1,6 +1,6 @@
 # Build context is the repository root:
 #   docker build -f src/Drive.Api.Migrator/Dockerfile .
-# The image is run with a verb: `migrate` applies migrations and creates the first admin, `sweep` runs housekeeping.
+# The image is run with a verb: `migrate` applies migrations and creates the first admin, `sweep` runs housekeeping, `grant` creates the database users.
 FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /src
 

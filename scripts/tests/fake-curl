@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Stand-in for curl that answers like the Cloudflare API from a table of canned responses, and records
+# every call it received.
+#   FAKE_CURL_LOG     file the calls are appended to, one line each: METHOD <TAB> URL <TAB> body
+#   FAKE_CURL_ROUTES  tab-separated table, one route per line:
+#                       METHOD  URL-substring  HTTP-status  body-file  [times]
+#                     The first route that matches and still has uses left answers. `times` defaults to
+#                     unlimited; use it for "5xx once, then success". A body-file of `-` means an empty body.
+#   FAKE_CURL_AUTH    file the Authorization header from --config is copied to, so a test can check the
+#                     token reached the header and nowhere else
+#   FAKE_CURL_TRANSPORT_FAIL  when set, the call fails like a refused connection
+# A call no route matches exits 99, which a script under test must treat as an error.
+set -euo pipefail
+
+method=GET
+url=""
+body=""
+output=""
+config=""
+write_out=""
+argv=("$@")
+i=0
+while [[ $i -lt ${#argv[@]} ]]; do
+  arg="${argv[$i]}"
+  case "$arg" in
+    --request) method="${argv[$((i + 1))]}"; i=$((i + 2)) ;;
+    --data-binary) body="${argv[$((i + 1))]}"; i=$((i + 2)) ;;
+    --output) output="${argv[$((i + 1))]}"; i=$((i + 2)) ;;
+    --config) config="${argv[$((i + 1))]}"; i=$((i + 2)) ;;
+    --write-out) write_out="${argv[$((i + 1))]}"; i=$((i + 2)) ;;
+    --header | --connect-timeout | --max-time) i=$((i + 2)) ;;
+    --silent | --show-error | --fail-with-body | --fail) i=$((i + 1)) ;;
+    https://*) url="$arg"; i=$((i + 1)) ;;
+    *) echo "fake-curl: unexpected argument: $arg" >&2; exit 99 ;;
+  esac
+done
+
+printf '%s\t%s\t%s\n' "$method" "$url" "$body" >> "${FAKE_CURL_LOG:?}"
+if [[ -n "$config" && -n "${FAKE_CURL_AUTH:-}" ]]; then
+  cp "$config" "$FAKE_CURL_AUTH"
+fi
+if [[ -n "${FAKE_CURL_TRANSPORT_FAIL:-}" ]]; then
+  echo "curl: (7) Failed to connect" >&2
+  exit 7
+fi
+
+routes="${FAKE_CURL_ROUTES:?}"
+state="${FAKE_CURL_LOG}.uses"
+mkdir -p "$state"
+row=0
+routes_dir="$(dirname "$routes")"
+while IFS=$'\t' read -r r_method r_match r_status r_file r_times <&3; do
+  row=$((row + 1))
+  [[ -n "$r_method" ]] || continue
+  [[ "$r_method" == "$method" && "$url" == *"$r_match"* ]] || continue
+  used=0
+  [[ -f "$state/$row" ]] && used="$(<"$state/$row")"
+  if [[ -n "${r_times:-}" && "$used" -ge "$r_times" ]]; then continue; fi
+  echo $((used + 1)) > "$state/$row"
+  if [[ "$r_file" == - ]]; then : > "$output"; else cat "$routes_dir/$r_file" > "$output"; fi
+  [[ "$write_out" == '%{http_code}' ]] && printf '%s' "$r_status"
+  exit 0
+done 3< "$routes"
+
+echo "fake-curl: no route for $method $url" >&2
+exit 99

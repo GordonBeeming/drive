@@ -5,7 +5,7 @@ param location string
 param tags object
 
 // Separate identities so each workload holds only the rights it needs: the API can not change the
-// schema, and cloudflared can read exactly one secret.
+// schema, cloudflared can read exactly one secret, and only the grant job holds the SQL server's admin rights.
 resource api 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: 'id-drive-api-${environmentName}'
   location: location
@@ -20,6 +20,12 @@ resource ops 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
 
 resource cloudflared 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: 'id-drive-cloudflared-${environmentName}'
+  location: location
+  tags: tags
+}
+
+resource sqlAdmin 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: 'id-drive-sqladmin-${environmentName}'
   location: location
   tags: tags
 }
@@ -41,4 +47,10 @@ output cloudflared object = {
   name: cloudflared.name
   principalId: cloudflared.properties.principalId
   clientId: cloudflared.properties.clientId
+}
+output sqlAdmin object = {
+  id: sqlAdmin.id
+  name: sqlAdmin.name
+  principalId: sqlAdmin.properties.principalId
+  clientId: sqlAdmin.properties.clientId
 }

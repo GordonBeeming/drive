@@ -13,6 +13,7 @@ out="$(bash "$script" dev 2>&1)"
 assert_eq "names: exit 0" 0 $?
 assert_contains "names: resource group" "$out" "RESOURCE_GROUP=rg-drive-dev"
 assert_contains "names: api app" "$out" "API_APP_NAME=ca-drive-api-dev"
+assert_contains "names: grant job" "$out" "GRANT_JOB_NAME=job-drive-grant-dev"
 assert_contains "names: migrate job" "$out" "MIGRATE_JOB_NAME=job-drive-migrate-dev"
 assert_contains "names: cutover job" "$out" "CUTOVER_JOB_NAME=job-drive-cutover-dev"
 assert_contains "names: sweep job" "$out" "SWEEP_JOB_NAME=job-drive-sweep-dev"
@@ -30,6 +31,7 @@ check_template() { # file pattern what
 }
 check_template main.bicep 'rg-drive-${environmentName}' "the resource group"
 check_template modules/api-app.bicep 'ca-drive-api-${environmentName}' "the API app"
+check_template modules/jobs.bicep 'job-drive-grant-${environmentName}' "the grant job"
 check_template modules/jobs.bicep 'job-drive-migrate-${environmentName}' "the migrate job"
 check_template modules/jobs.bicep 'job-drive-cutover-${environmentName}' "the cutover job"
 check_template modules/jobs.bicep 'job-drive-sweep-${environmentName}' "the sweep job"

@@ -8,14 +8,11 @@ param workspaceId string
 param peSubnetId string
 param sqlDnsZoneId string
 
-@description('Object id of the Entra user or group that administers the server.')
-param adminObjectId string
+@description('Client id of the managed identity that administers the server. For an application or managed identity the administrator is identified by its application (client) id, not its object id; a user or group would be its object id.')
+param adminClientId string
 
-@description('Display name or UPN of the Entra admin.')
+@description('Name of the admin managed identity.')
 param adminLogin string
-
-@allowed(['User', 'Group'])
-param adminPrincipalType string
 
 @description('DTU tier of the database.')
 @allowed(['Basic', 'S0', 'S1', 'S2', 'S3', 'S4', 'S6', 'S7', 'S9', 'S12'])
@@ -36,10 +33,23 @@ resource server 'Microsoft.Sql/servers@2023-08-01' = {
       administratorType: 'ActiveDirectory'
       azureADOnlyAuthentication: true
       login: adminLogin
-      principalType: adminPrincipalType
-      sid: adminObjectId
+      principalType: 'Application'
+      sid: adminClientId
       tenantId: subscription().tenantId
     }
+  }
+}
+
+// The server's own administrators block only applies when the server is created or replaced. This child
+// resource is what moves the admin on a server that already exists with someone else as admin.
+resource admin 'Microsoft.Sql/servers/administrators@2023-08-01' = {
+  parent: server
+  name: 'ActiveDirectory'
+  properties: {
+    administratorType: 'ActiveDirectory'
+    login: adminLogin
+    sid: adminClientId
+    tenantId: subscription().tenantId
   }
 }
 

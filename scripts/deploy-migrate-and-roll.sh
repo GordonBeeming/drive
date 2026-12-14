@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# Migrates the database in two stages around the API roll, and rolls the API only in between.
+# Creates the database users, migrates the database in two stages around the API roll, and rolls the API
+# only in between.
 #
+#   0. grant: makes the API and ops identities database users with their roles. It runs as the SQL
+#      server's admin identity and nothing else does. A failed grant stops here, before any migration.
 #   1. migrate: the stage that is safe while the old API still runs (expand and backfill).
 #   2. Move the sweep job, roll the API, wait until the new revision is healthy and the old one is gone.
 #   3. cutover: the stage that is only safe once no old writer is left.
 #
-# The migrate job runs inside the VNet, so the runner never touches SQL: every call here is an ARM
+# The grant and migrate jobs run inside the VNet, so the runner never touches SQL: every call here is an ARM
 # call. The API is never touched unless the migrate execution ends in Succeeded. A failed cutover
 # leaves a working system (the new API serves against the expanded schema) and is reported on its own.
 #
 # The images are digest references (name@sha256:...), never tags.
 #
-# Nothing is started while an earlier execution of the migrate or cutover job is still running: a run that
+# Nothing is started while an earlier execution of the grant, migrate or cutover job is still running: a run that
 # gave up on a timeout leaves its execution going, and the next run, once the concurrency group is free,
 # would otherwise start a second migration beside it. The script waits up to MIGRATE_TIMEOUT_SECONDS for
 # those to end.
@@ -19,10 +22,13 @@
 # Exit codes: 0 done, 1 migration failed, API unhealthy, or the running executions could not be listed,
 #             2 migration timed out, 3 cutover failed or timed out (the API is already rolled and serving),
 #             4 an earlier execution was still running after the wait (nothing was started or changed),
+#             5 the grant failed (nothing after it was started; the migration and the API were not touched),
+#             6 the grant timed out (its execution is left running; nothing after it was started),
 #             64 bad usage.
 set -euo pipefail
 
 : "${RESOURCE_GROUP:?RESOURCE_GROUP is required}"
+: "${GRANT_JOB_NAME:?GRANT_JOB_NAME is required}"
 : "${MIGRATE_JOB_NAME:?MIGRATE_JOB_NAME is required}"
 : "${CUTOVER_JOB_NAME:?CUTOVER_JOB_NAME is required}"
 : "${SWEEP_JOB_NAME:?SWEEP_JOB_NAME is required}"
@@ -41,7 +47,7 @@ LOG_QUERY_DELAY_SECONDS="${LOG_QUERY_DELAY_SECONDS:-30}"
 
 # These names end up inside a KQL string, so refuse anything that isn't a plain resource name.
 name_pattern='^[A-Za-z0-9][A-Za-z0-9._-]*$'
-for pair in "RESOURCE_GROUP=$RESOURCE_GROUP" "MIGRATE_JOB_NAME=$MIGRATE_JOB_NAME" "CUTOVER_JOB_NAME=$CUTOVER_JOB_NAME" "SWEEP_JOB_NAME=$SWEEP_JOB_NAME" "API_APP_NAME=$API_APP_NAME"; do
+for pair in "RESOURCE_GROUP=$RESOURCE_GROUP" "GRANT_JOB_NAME=$GRANT_JOB_NAME" "MIGRATE_JOB_NAME=$MIGRATE_JOB_NAME" "CUTOVER_JOB_NAME=$CUTOVER_JOB_NAME" "SWEEP_JOB_NAME=$SWEEP_JOB_NAME" "API_APP_NAME=$API_APP_NAME"; do
   if [[ ! "${pair#*=}" =~ $name_pattern ]]; then
     echo "deploy: ${pair%%=*} is not a plain resource name" >&2
     exit 64
@@ -172,7 +178,7 @@ running_executions() { # job -> names on stdout
 deadline=$((SECONDS + MIGRATE_TIMEOUT_SECONDS))
 while :; do
   busy=""
-  for job in "$MIGRATE_JOB_NAME" "$CUTOVER_JOB_NAME"; do
+  for job in "$GRANT_JOB_NAME" "$MIGRATE_JOB_NAME" "$CUTOVER_JOB_NAME"; do
     if ! names="$(running_executions "$job")"; then
       echo "deploy: could not list the executions of $job, so it is not known whether one is still running. Nothing was started." >&2
       summary "Could not list the executions of \`$job\`. Nothing was started and the API was not touched."
@@ -189,6 +195,27 @@ while :; do
   fi
   sleep "$POLL_INTERVAL_SECONDS"
 done
+
+execution=""
+last_status=""
+rc=0
+run_job "$GRANT_JOB_NAME" grant || rc=$?
+case "$rc" in
+  0) ;;
+  1)
+    echo "deploy: grant ended as ${last_status:-failed}, nothing after it will run" >&2
+    summary "Grant execution \`${execution:-none}\` ended as **${last_status:-failed}**. The migration and the API were not touched."
+    [[ -z "$execution" ]] || print_job_logs "$GRANT_JOB_NAME" "$execution"
+    exit 5
+    ;;
+  *)
+    echo "deploy: grant still $last_status after ${MIGRATE_TIMEOUT_SECONDS}s, giving up. Nothing after it will run." >&2
+    echo "deploy: execution $execution is left running; check it before deploying again." >&2
+    summary "Grant execution \`$execution\` timed out (last status **$last_status**). The migration and the API were not touched."
+    exit 6
+    ;;
+esac
+summary "Grant execution \`$execution\` succeeded."
 
 execution=""
 last_status=""

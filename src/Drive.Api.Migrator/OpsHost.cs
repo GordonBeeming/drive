@@ -23,9 +23,9 @@ public static class OpsRunner
 {
     public static async Task<int> RunAsync(string[] args, TextWriter error, CancellationToken ct, Action<HostApplicationBuilder>? configure = null)
     {
-        if (args.Length == 0 || args[0] is not (OpsHost.MigrateVerb or OpsHost.CutoverVerb or OpsHost.SweepVerb))
+        if (args.Length == 0 || args[0] is not (OpsHost.MigrateVerb or OpsHost.CutoverVerb or OpsHost.SweepVerb or OpsHost.GrantVerb))
         {
-            await error.WriteLineAsync($"{OpsConsole.FailureMarker}: usage: Drive.Api.Migrator <{OpsHost.MigrateVerb} [{OpsHost.CutoverFlag}]|{OpsHost.CutoverVerb}|{OpsHost.SweepVerb}>").ConfigureAwait(false);
+            await error.WriteLineAsync($"{OpsConsole.FailureMarker}: usage: Drive.Api.Migrator <{OpsHost.MigrateVerb} [{OpsHost.CutoverFlag}]|{OpsHost.CutoverVerb}|{OpsHost.SweepVerb}|{OpsHost.GrantVerb}>").ConfigureAwait(false);
             return 2;
         }
 
@@ -40,6 +40,7 @@ public static class OpsRunner
             {
                 OpsHost.MigrateVerb => await host.Services.GetRequiredService<MigrateCommand>().RunAsync(ct, cutoverFlag).ConfigureAwait(false),
                 OpsHost.CutoverVerb => await host.Services.GetRequiredService<MigrateCommand>().CutoverAsync(ct).ConfigureAwait(false),
+                OpsHost.GrantVerb => await host.Services.GetRequiredService<GrantCommand>().RunAsync(ct).ConfigureAwait(false),
                 _ => await host.Services.GetRequiredService<SweepCommand>().RunAsync(ct).ConfigureAwait(false),
             };
             if (code != 0)
@@ -65,6 +66,7 @@ public static class OpsHost
     public const string MigrateVerb = "migrate";
     public const string CutoverVerb = "cutover";
     public const string SweepVerb = "sweep";
+    public const string GrantVerb = "grant";
 
     /// <summary>Makes <c>migrate</c> run the cutover as well, for an environment with no old writer to wait for.</summary>
     public const string CutoverFlag = "--cutover";
@@ -79,7 +81,9 @@ public static class OpsHost
 
         builder.Services.Configure<DriveOptions>(builder.Configuration.GetSection(DriveOptions.SectionName));
         builder.Services.Configure<SweepOptions>(builder.Configuration.GetSection("Drive:Sweep"));
+        builder.Services.Configure<GrantOptions>(builder.Configuration.GetSection(GrantOptions.SectionName));
         builder.Services.AddSingleton(TimeProvider.System);
+        builder.Services.AddSingleton<IGrantUserForm, EntraGrantUserForm>();
 
         // No retry strategy: the sweep keeps one connection open for its SQL application lock.
         builder.Services.AddDriveDatabase(retryOnFailure: false, commandTimeoutSeconds: 120);
@@ -88,6 +92,7 @@ public static class OpsHost
 
         builder.Services.AddTransient<MigrateCommand>();
         builder.Services.AddTransient<SweepCommand>();
+        builder.Services.AddTransient<GrantCommand>();
         return builder;
     }
 }
