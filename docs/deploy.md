@@ -149,7 +149,9 @@ The `grant` job runs the migrator image with the `grant` verb inside the VNet. I
 
 Each user is created from the identity's client id as its SID (`CREATE USER ... WITH SID = ..., TYPE = E`), so the server needs no Microsoft Graph permission to look the identity up. If a user with that name already exists with a different SID, the job fails and says so rather than grant roles to someone else's principal. In that case drop the user from a session of your own, or fix the identity, and deploy again.
 
-The workflow starts the job before the migration, with the same wait and timeout as the migration, and prints its logs if it fails. A failed grant stops the run before the migration and leaves the running API alone (exit 5, or 6 on a timeout). To run it by hand:
+The workflow starts the job before the migration, with the same wait and timeout as the migration, and prints its logs if it fails. A failed grant stops the run before the migration and leaves the running API alone (exit 5, or 6 on a timeout).
+
+The job's trigger is manual, so nothing starts it after a deployment you ran yourself in step 5. In that case start it here, and wait for `Succeeded` before step 7, because the migration signs in as a user this job creates:
 
 ```sh
 az containerapp job start -g <resourceGroupName> -n <grantJobName>
@@ -214,7 +216,8 @@ The tunnel is found by its exact name, `drive-<environment>`. If yours is named 
 To give the workflow access, create an API token in the Cloudflare dashboard (My Profile, API Tokens, Create Token, custom token) with these permissions:
 
 - Account, Cloudflare Tunnel: Edit, limited to the account that owns the tunnel.
-- Zone, DNS: Edit, limited to the one zone that holds `API_PUBLIC_HOSTNAME`.
+- Zone, Zone: Read, limited to the one zone that holds `API_PUBLIC_HOSTNAME`. The step looks the zone up by name, and a token without this sees no zones.
+- Zone, DNS: Edit, limited to the same zone.
 
 Save it in your password manager and set it as the `CLOUDFLARE_API_TOKEN` secret on each GitHub environment (`dev` and `prod`). The step fails with a message naming the secret when it is missing. The token must see exactly one account.
 

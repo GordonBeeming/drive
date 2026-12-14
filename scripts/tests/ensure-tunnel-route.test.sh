@@ -359,6 +359,7 @@ base_routes
 run_script
 assert_eq "no zone: exits 1" 1 "$status"
 assert_contains "no zone: names the hostname" "$(<"$err")" "no zone in the account matches $host"
+assert_contains "no zone: points at the Zone: Read permission" "$(<"$err")" "Zone: Read"
 assert_eq "no zone: nothing written, not even the ingress" 0 "$(writes)"
 
 # The longest zone name the hostname ends with wins.
@@ -429,6 +430,78 @@ base_routes
 run_script
 status_args="$(env PATH="$fake_path" FAKE_CURL_LOG="$log" FAKE_CURL_ROUTES="$routes" bash "$script" extra > /dev/null 2>&1; echo $?)"
 assert_eq "an argument: exits 64" 64 "$status_args"
+
+# --- A DNS create is not blindly resent after a 5xx -------------------------------------------------------
+create_case() { # a case whose first read of the name finds nothing and whose POST answers 502 $1 times
+  new_case
+  config_is "$desired_ingress"
+  envelope '[]' > "$case_dir/dns-before.json"
+  route GET /dns_records?name= 200 dns-before.json 1
+  route POST /dns_records 502 html.json "$1"
+}
+
+create_case 1
+envelope "$right_dns" > "$case_dir/dns-after.json"
+route GET /dns_records?name= 200 dns-after.json
+base_routes
+run_script
+assert_eq "create 5xx, record present: exits 0" 0 "$status"
+assert_eq "create 5xx, record present: one POST only" 1 "$(grep -c '^POST' "$log")"
+assert_contains "create 5xx, record present: says it confirmed by reading back" "$(<"$out")" "confirmed by reading it back"
+
+create_case 1
+route GET /dns_records?name= 200 dns-before.json 1
+base_routes
+run_script
+assert_eq "create 5xx, no record, then success: exits 0" 0 "$status"
+assert_eq "create 5xx, no record, then success: the POST was sent twice" 2 "$(grep -c '^POST' "$log")"
+assert_contains "create 5xx, no record, then success: says it created the record" "$(<"$out")" "DNS record created"
+
+create_case 1
+envelope "[{\"id\":\"rec5\",\"type\":\"CNAME\",\"name\":\"$host\",\"content\":\"old.example.net\",\"proxied\":true}]" > "$case_dir/dns-after.json"
+route GET /dns_records?name= 200 dns-after.json
+base_routes
+run_script
+assert_eq "create 5xx, different record: exits 1" 1 "$status"
+assert_eq "create 5xx, different record: one POST and no other write" 1 "$(writes)"
+assert_contains "create 5xx, different record: says nothing more was changed" "$(<"$err")" "nothing more was changed"
+
+create_case 99
+route GET /dns_records?name= 200 dns-before.json
+base_routes
+run_script
+assert_eq "create 5xx every time: exits 1" 1 "$status"
+assert_eq "create 5xx every time: four POSTs, no more" 4 "$(grep -c '^POST' "$log")"
+assert_contains "create 5xx every time: says how many attempts" "$(<"$err")" "after 4 attempts"
+
+create_case 1
+route GET /dns_records?name= 500 html.json
+base_routes
+run_script
+assert_eq "create 5xx then the re-read fails: exits 1" 1 "$status"
+assert_eq "create 5xx then the re-read fails: one POST only" 1 "$(grep -c '^POST' "$log")"
+
+# A 429 on the create was not processed, so it is resent.
+new_case
+config_is "$desired_ingress"
+dns_is "[]"
+route POST /dns_records 429 throttled.json 1
+base_routes
+run_script
+assert_eq "create 429 then success: exits 0" 0 "$status"
+assert_eq "create 429 then success: the POST was sent twice" 2 "$(grep -c '^POST' "$log")"
+
+# --- Retry delay ------------------------------------------------------------------------------------------
+for value in 0 10; do
+  new_case
+  config_is "$desired_ingress"
+  dns_is "$right_dns"
+  base_routes
+  run_script CLOUDFLARE_RETRY_DELAY="$value"
+  assert_eq "retry delay $value: accepted" 0 "$status"
+done
+malformed "retry delay with a leading zero" CLOUDFLARE_RETRY_DELAY "08"
+malformed "retry delay 00" CLOUDFLARE_RETRY_DELAY "00"
 
 # --- The token never leaks --------------------------------------------------------------------------------
 # Every scenario above wrote its stdout, stderr and recorded calls under $tmp.

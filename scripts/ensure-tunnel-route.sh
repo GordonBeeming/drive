@@ -15,7 +15,8 @@
 # written, so a missing zone does not leave a half-applied change.
 #
 # Required environment:
-#   CLOUDFLARE_API_TOKEN   secret; Account > Cloudflare Tunnel: Edit and Zone > DNS: Edit on the one zone.
+#   CLOUDFLARE_API_TOKEN   secret; Account > Cloudflare Tunnel: Edit, Zone > Zone: Read and Zone > DNS: Edit on
+#                          the one zone.
 #                          Sent only in the Authorization header, from a private file, never in a URL or
 #                          on a command line, and never printed.
 #   API_PUBLIC_HOSTNAME    the name clients use, no scheme
@@ -80,8 +81,9 @@ if [[ -z "$tunnel_name" ]]; then
 elif [[ ! "$tunnel_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
   bad "TUNNEL_NAME must be 1 to 64 letters, digits, dots, underscores or hyphens"
 fi
-if [[ ! "$retry_delay" =~ ^[0-9]+$ ]]; then
-  bad "CLOUDFLARE_RETRY_DELAY must be a whole number of seconds"
+# No leading zero: bash would read 08 as an invalid octal number in the doubling.
+if [[ ! "$retry_delay" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  bad "CLOUDFLARE_RETRY_DELAY must be a whole number of seconds without a leading zero"
 fi
 [[ $problems -eq 0 ]] || exit 1
 
@@ -102,6 +104,10 @@ trap 'rm -rf "$work"' EXIT
 unset token
 
 # cf METHOD PATH [JSON BODY]: prints the response body once it is a 2xx with success == true.
+# 429 and 5xx are retried, which is safe for reads and for the ingress PUT and DNS PATCH because repeating
+# them changes nothing. A DNS create is not safe to repeat blindly: one that committed but answered 5xx
+# would be rejected as a duplicate the second time. With cf_stop_on_5xx set, a 5xx returns 75 instead so the
+# caller can read the record back and decide; 429 is still retried, since that request was not processed.
 cf() {
   local method="$1" path="$2" body="${3-}"
   local attempt=1 delay="$retry_delay" status
@@ -115,6 +121,10 @@ cf() {
     : > "$work/response"
     if ! status="$(curl "${args[@]}" "${api}${path}" 2> "$work/curl-error")"; then
       die "${method} ${path%%\?*} did not complete: $(tr -d '\r' < "$work/curl-error" | head -n 1)"
+    fi
+    if [[ -n "${cf_stop_on_5xx:-}" && "$status" =~ ^5[0-9][0-9]$ ]]; then
+      echo "Cloudflare answered ${status} to ${method} ${path%%\?*}; the request may have been applied" >&2
+      return 75
     fi
     if [[ "$status" == 429 || "$status" =~ ^5[0-9][0-9]$ ]]; then
       if [[ $attempt -lt $max_attempts ]]; then
@@ -176,7 +186,7 @@ while [[ "$candidate" == *.* ]]; do
   fi
   candidate="${candidate#*.}"
 done
-[[ -n "$zone_id" ]] || die "no zone in the account matches ${public_host} (looked for it and each parent name down to two labels)"
+[[ -n "$zone_id" ]] || die "no zone in the account matches ${public_host} (looked for it and each parent name down to two labels); a token without Zone: Read on the zone sees no zones"
 [[ "$zone_id" =~ ^[A-Za-z0-9]+$ ]] || die "the zone had no usable id"
 
 records="$(cf GET "/zones/${zone_id}/dns_records?name=${public_host}&per_page=100")"
@@ -222,8 +232,35 @@ dns_body="$(jq -nc --arg name "$public_host" --arg target "$target" \
   '{type: "CNAME", name: $name, content: $target, proxied: true, ttl: 1}')"
 dns_state="unchanged"
 if [[ "$cname_count" -eq 0 ]]; then
-  result="$(cf POST "/zones/${zone_id}/dns_records" "$dns_body")"
-  jq -e '.result.id | strings' <<< "$result" > /dev/null || die "the DNS create did not return a record id"
+  create_attempt=1
+  create_delay="$retry_delay"
+  while :; do
+    create_status=0
+    result="$(cf_stop_on_5xx=1 cf POST "/zones/${zone_id}/dns_records" "$dns_body")" || create_status=$?
+    if [[ $create_status -eq 0 ]]; then
+      jq -e '.result.id | strings' <<< "$result" > /dev/null || die "the DNS create did not return a record id"
+      break
+    fi
+    [[ $create_status -eq 75 ]] || exit "$create_status"
+    # The create may have committed before the 5xx. Read the name again instead of sending it twice.
+    after="$(cf GET "/zones/${zone_id}/dns_records?name=${public_host}&per_page=100")"
+    jq -e '.result | type == "array"' <<< "$after" > /dev/null || die "the DNS record list had no result list"
+    found="$(jq -r --arg target "$target" '
+      .result | if length == 0 then "none"
+      elif length == 1 and .[0].type == "CNAME" and ((.[0].content // "") | ascii_downcase) == $target and .[0].proxied == true then "wanted"
+      else "other" end' <<< "$after")"
+    case "$found" in
+      wanted) echo "DNS create answered with an error but the record is there; confirmed by reading it back"; break ;;
+      other) die "the DNS create answered with an error and ${public_host} now has a record that is not the wanted CNAME; nothing more was changed" ;;
+    esac
+    if [[ $create_attempt -ge $max_attempts ]]; then
+      die "the DNS create still failed after ${max_attempts} attempts and no record exists"
+    fi
+    echo "The DNS create did not happen; retrying in ${create_delay}s (attempt ${create_attempt} of ${max_attempts})" >&2
+    sleep "$create_delay"
+    create_delay=$((create_delay * 2))
+    create_attempt=$((create_attempt + 1))
+  done
   dns_state="created"
   echo "DNS record created: ${public_host} CNAME ${target} (proxied) in zone ${zone_name}"
 else

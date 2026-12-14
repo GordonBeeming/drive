@@ -33,7 +33,7 @@ If a job fails part way, fix the cause and re-run the failed jobs. The tap push 
 
 ## Deploy
 
-`deploy.yml` is called by `main.yml` (dev) and `release.yml` (prod), and you can start it by hand from `main` (any other ref is skipped). Pick the environment and the source: `release` with a released version, or `main` with a full commit sha whose images are already on ghcr.io. Only two pairings are allowed, and `scripts/deploy-source.sh` refuses the rest in the first step:
+`deploy.yml` is called by `main.yml` (dev) and `release.yml` (prod), and you can start it by hand from `main` (any other ref is skipped). Pick the environment and the source: `release` with a released version, or `main` with a full commit sha whose images are already on ghcr.io. An image built before the `grant` job existed can't be deployed: the rollout starts the grant job on the image it is given, and an older image has no such command, so the run stops at that step (exit 5) with the API untouched. Only two pairings are allowed, and `scripts/deploy-source.sh` refuses the rest in the first step:
 
 | Source | Image tag looked up | Signed by | Allowed environment |
 | --- | --- | --- | --- |
@@ -76,7 +76,7 @@ One environment per deploy target (`dev` and `prod`; the name is what the OIDC s
 | --- | --- | --- |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | secret | The app registration and subscription the federated credential belongs to |
 | `CLOUDFLARE_TUNNEL_TOKEN`, `JWT_SIGNING_KEY_CURRENT`, `JWT_SIGNING_KEY_PREVIOUS`, `REFRESH_DERIVATION_KEY_CURRENT`, `REFRESH_DERIVATION_KEY_PREVIOUS`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | secret | Optional. Only read when a deploy is started with `set_secrets` ticked; see below |
-| `CLOUDFLARE_API_TOKEN` | secret | Sets the tunnel's public hostname and DNS record on each deploy. Account, Cloudflare Tunnel: Edit, and Zone, DNS: Edit on the one zone (`docs/deploy.md`, step 9). The deploy fails when it is missing |
+| `CLOUDFLARE_API_TOKEN` | secret | Sets the tunnel's public hostname and DNS record on each deploy. Account, Cloudflare Tunnel: Edit, and Zone, Zone: Read and Zone, DNS: Edit on the one zone (`docs/deploy.md`, step 9). The deploy fails when it is missing |
 | `AZURE_LOCATION` | variable | Region for the subscription-scope deployment |
 | `API_PUBLIC_HOSTNAME` | variable | The API's public hostname, no scheme. The deploy points the tunnel and its DNS record at the API, and the smoke check calls it |
 | `CLOUDFLARE_TUNNEL_NAME` | variable | Optional. The tunnel's exact name. Unset uses `drive-<environment>` |
