@@ -10,3 +10,16 @@ has_hardened_runtime() {
   details="$(codesign -dv "$1" 2>&1)" || return 1
   [[ "$details" =~ flags=[^[:space:]]*\(([a-z,]*,)?runtime(,[a-z,]*)?\) ]]
 }
+
+# usage: verify_sqlite_library <Drive.app>
+# The CLI's SQLite library has to be in the bundle, universal, signed and hardened like the CLI beside it.
+verify_sqlite_library() {
+  local sqlite="$1/Contents/Helpers/libe_sqlite3.dylib" archs want
+  [[ -f "$sqlite" ]] || { echo "verify: $sqlite is missing" >&2; return 1; }
+  archs="$(lipo -archs "$sqlite")" || { echo "verify: lipo could not read $sqlite" >&2; return 1; }
+  for want in arm64 x86_64; do
+    [[ " $archs " == *" $want "* ]] || { echo "verify: $sqlite is missing $want (has: $archs)" >&2; return 1; }
+  done
+  codesign --verify --strict --verbose=2 "$sqlite" || { echo "verify: $sqlite is not validly signed" >&2; return 1; }
+  has_hardened_runtime "$sqlite" || { echo "verify: $sqlite lacks the hardened runtime flag" >&2; return 1; }
+}

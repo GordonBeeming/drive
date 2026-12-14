@@ -205,12 +205,14 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           dotnet publish src/Drive.Cli -c Release -r "${RID}" -p:Version="${VERSION}" -warnaserror -o "publish/${RID}"
-          file "publish/${RID}/drive"
+          file "publish/${RID}/drive" "publish/${RID}/libe_sqlite3.dylib"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: drive-${{ matrix.rid }}
-          path: publish/${{ matrix.rid }}/drive
+          path: |
+            publish/${{ matrix.rid }}/drive
+            publish/${{ matrix.rid }}/libe_sqlite3.dylib
           if-no-files-found: error
           retention-days: 7
 
@@ -235,13 +237,16 @@ jobs:
           pattern: drive-osx-*
           path: cli
 
-      # One universal binary keeps a single app, DMG, notarization and cask for both architectures.
-      - name: Combine the CLI into one universal binary
+      # One universal binary keeps a single app, DMG, notarization and cask for both architectures. The SQLite
+      # library ships beside the CLI and gets the same treatment.
+      - name: Combine the CLI and its SQLite library into universal files
         run: |
           set -euo pipefail
-          lipo -create cli/drive-osx-arm64/drive cli/drive-osx-x64/drive -output cli/drive
+          for file in drive libe_sqlite3.dylib; do
+            lipo -create "cli/drive-osx-arm64/${file}" "cli/drive-osx-x64/${file}" -output "cli/${file}"
+            lipo -info "cli/${file}"
+          done
           chmod +x cli/drive
-          lipo -info cli/drive
 
       - name: Install xcodegen
         run: scripts/install-xcodegen.sh
@@ -270,6 +275,12 @@ jobs:
         env:
           APP_PATH: ${{ steps.build.outputs.app_path }}
         run: scripts/macos-sign-app.sh "${APP_PATH}" cli/drive
+
+      # Fails the release before notarization if the signed bundle cannot run the sync service.
+      - name: Check the signed app can run the sync service
+        env:
+          APP_PATH: ${{ steps.build.outputs.app_path }}
+        run: '"${APP_PATH}/Contents/Helpers/drive" service check'
 
       - name: Notarize and staple the app
         env:

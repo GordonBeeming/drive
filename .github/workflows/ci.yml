@@ -59,6 +59,17 @@ jobs:
       - name: Smoke test the CLI
         run: ./src/Drive.Cli/bin/Release/net11.0/osx-arm64/publish/drive --version
 
+      # Only the files a release ships, in a folder of their own and run from elsewhere, so a library the
+      # publish folder happens to hold but the release leaves out fails here.
+      - name: Check the shipped files can run the sync service
+        run: |
+          set -euo pipefail
+          publish="${GITHUB_WORKSPACE}/src/Drive.Cli/bin/Release/net11.0/osx-arm64/publish"
+          shipped="$(mktemp -d)"
+          cp "${publish}/drive" "${publish}/libe_sqlite3.dylib" "${shipped}/"
+          cd "${RUNNER_TEMP}"
+          "${shipped}/drive" service check
+
       # These need the system security tool, LibreSSL, codesign or a pseudo-terminal, so they skip on Linux.
       - name: Script tests that need macOS
         run: |
@@ -67,6 +78,7 @@ jobs:
           scripts/tests/store-notary-credentials.test.sh
           scripts/tests/verify-lib.test.sh
           scripts/tests/check-entitlements.test.sh
+          scripts/tests/macos-bundle.test.sh
 
       - name: Detect the Xcode project
         id: macos
