@@ -14,7 +14,7 @@ public sealed class DriveOptions
     public StorageOptions Storage { get; set; } = new();
 
     /// <summary>Clients below this version get <c>426 client_too_old</c>. Empty disables the check.</summary>
-    public string MinimumClientVersion { get; set; } = "0.1.0";
+    public string MinimumClientVersion { get; set; } = "0.0.1";
 
     /// <summary>How long a lease lasts before it must be renewed.</summary>
     public int LeaseHours { get; set; } = 24;

@@ -155,7 +155,8 @@ assert_contains "deploy: the route step exists" "$route_step" "Route the public 
 assert_contains "deploy: the Cloudflare token is a secret" "$route_step" 'CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}'
 assert_contains "deploy: the tunnel name defaults to drive-<environment>" "$route_step" \
   "TUNNEL_NAME: \${{ vars.CLOUDFLARE_TUNNEL_NAME || format('drive-{0}', inputs.environment) }}"
-assert_contains "deploy: a missing token fails and names the secret" "$route_step" 'The CLOUDFLARE_API_TOKEN secret is not set'
+assert_contains "deploy: a missing token leaves the route alone and says so" "$route_step" 'the tunnel route is not managed by this deploy'
+assert_not_contains "deploy: a missing token does not fail the deploy" "$route_step" 'exit 1'
 assert_contains "deploy: the internal FQDN is read from the deployment's outputs" "$route_step" \
   'az deployment sub show --name "drive-${INPUT_ENVIRONMENT}"'
 assert_contains "deploy: it reads the apiInternalFqdn output" "$route_step" 'properties.outputs.apiInternalFqdn.value'
