@@ -219,7 +219,7 @@ To give the workflow access, create an API token in the Cloudflare dashboard (My
 - Zone, Zone: Read, limited to the one zone that holds `API_PUBLIC_HOSTNAME`. The step looks the zone up by name, and a token without this sees no zones.
 - Zone, DNS: Edit, limited to the same zone.
 
-Save it in your password manager and set it as the `CLOUDFLARE_API_TOKEN` secret on each GitHub environment (`dev` and `prod`). The step fails with a message naming the secret when it is missing. The token must see exactly one account.
+Save it in your password manager and set it as the `CLOUDFLARE_API_TOKEN` secret on each GitHub environment (`dev` and `prod`). The step fails with a message naming the secret when it is missing. The tunnel must be in the account that owns the zone, because the step takes the account from the zone.
 
 ## 10. Smoke test
 

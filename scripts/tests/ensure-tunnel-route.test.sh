@@ -31,9 +31,8 @@ new_case() {
   : > "$routes"
   log="$case_dir/calls.log"
   : > "$log"
-  envelope '[{"id":"acct1"}]' > "$case_dir/accounts.json"
   envelope '[{"id":"tun-1111","name":"drive-dev","deleted_at":null}]' > "$case_dir/tunnels.json"
-  envelope '[{"id":"zone1","name":"example.com"}]' > "$case_dir/zones.json"
+  envelope '[{"id":"zone1","name":"example.com","account":{"id":"acct1","name":"Example"}}]' > "$case_dir/zones.json"
   envelope '[]' > "$case_dir/empty.json"
   envelope '{"id":"rec1"}' > "$case_dir/written.json"
   envelope '{"config":{"ingress":[]}}' > "$case_dir/put-result.json"
@@ -47,7 +46,6 @@ route() { printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5:-}" >> "$routes
 
 # Reads shared by the cases, appended after a case's own routes so the case's rows win.
 base_routes() {
-  route GET /accounts? 200 accounts.json
   route GET /cfd_tunnel? 200 tunnels.json
   route GET /zones? 200 zones.json
   route PUT /configurations 200 put-result.json
@@ -94,6 +92,7 @@ base_routes
 run_script
 assert_eq "right: exits 0" 0 "$status"
 assert_eq "right: no write call" 0 "$(writes)"
+assert_eq "right: /accounts is never called" 0 "$(grep -c '/accounts?' "$log")"
 assert_contains "right: says the ingress is already right" "$(<"$out")" "ingress already right"
 assert_contains "right: says the DNS record is already right" "$(<"$out")" "DNS record already right"
 assert_contains "right: the token went out in the Authorization header" "$(<"$case_dir/auth")" "Authorization: Bearer $token"
@@ -194,7 +193,7 @@ done
 
 # --- The API says success: false --------------------------------------------------------------------------
 new_case
-route GET /accounts? 403 failure.json
+route GET /zones? 403 failure.json
 base_routes
 run_script
 assert_eq "success false: exits 1" 1 "$status"
@@ -202,7 +201,7 @@ assert_contains "success false: prints Cloudflare's message" "$(<"$err")" "Inval
 assert_eq "success false: nothing written" 0 "$(writes)"
 
 new_case
-route GET /accounts? 200 failure.json
+route GET /zones? 200 failure.json
 base_routes
 run_script
 assert_eq "success false on a 200: exits 1" 1 "$status"
@@ -217,7 +216,7 @@ assert_eq "a refused write: exits 1" 1 "$status"
 assert_contains "a refused write: prints Cloudflare's message" "$(<"$err")" "Invalid or missing zone id"
 
 new_case
-route GET /accounts? 502 html.json
+route GET /zones? 502 html.json
 base_routes
 run_script FAKE_CURL_UNUSED=1
 assert_eq "html error body: fails" 1 "$status"
@@ -226,7 +225,7 @@ assert_not_contains "html error body is not echoed" "$(<"$err")" "<html>"
 # A 200 with success true but without the fields used is an error, never a guess.
 new_case
 printf '{"success":true,"errors":[],"result":{"oops":1}}' > "$case_dir/noresult.json"
-route GET /accounts? 200 noresult.json
+route GET /zones? 200 noresult.json
 base_routes
 run_script
 assert_eq "result without a list: exits 1" 1 "$status"
@@ -250,7 +249,7 @@ assert_eq "a create without a record id: exits 1" 1 "$status"
 
 new_case
 printf 'not json' > "$case_dir/garbage.json"
-route GET /accounts? 200 garbage.json
+route GET /zones? 200 garbage.json
 base_routes
 run_script
 assert_eq "a body that is not JSON: exits 1" 1 "$status"
@@ -265,20 +264,20 @@ assert_eq "connection failure: not retried" 1 "$(calls)"
 new_case
 config_is "$desired_ingress"
 dns_is "$right_dns"
-route GET /accounts? 503 html.json 2
+route GET /zones? 503 html.json 2
 base_routes
 run_script
 assert_eq "5xx then success: exits 0" 0 "$status"
-assert_eq "5xx then success: the account call was made three times" 3 "$(grep -c '/accounts?' "$log")"
+assert_eq "5xx then success: the first zone call was made three times" 3 "$(grep -c 'zones?name=drive.example.com' "$log")"
 assert_contains "5xx then success: says it is retrying" "$(<"$err")" "retrying"
 
 # 5xx every time: fails after the bound.
 new_case
-route GET /accounts? 500 html.json
+route GET /zones? 500 html.json
 base_routes
 run_script
 assert_eq "5xx every time: exits 1" 1 "$status"
-assert_eq "5xx every time: four attempts, no more" 4 "$(grep -c '/accounts?' "$log")"
+assert_eq "5xx every time: four attempts, no more" 4 "$(grep -c 'zones?name=drive.example.com' "$log")"
 assert_contains "5xx every time: says how many attempts" "$(<"$err")" "after 4 attempts"
 
 # 429 is retried, and a client error is not.
@@ -292,17 +291,17 @@ assert_eq "429 then success: exits 0" 0 "$status"
 assert_eq "429 then success: the tunnel call was made twice" 2 "$(grep -c '/cfd_tunnel?' "$log")"
 
 new_case
-route GET /accounts? 403 failure.json
+route GET /zones? 403 failure.json
 base_routes
 run_script
-assert_eq "403: not retried" 1 "$(grep -c '/accounts?' "$log")"
+assert_eq "403: not retried" 1 "$(grep -c 'zones?name=drive.example.com' "$log")"
 
 new_case
-route GET /accounts? 429 throttled.json
+route GET /zones? 429 throttled.json
 base_routes
 run_script
 assert_eq "429 every time: exits 1" 1 "$status"
-assert_eq "429 every time: four attempts" 4 "$(grep -c '/accounts?' "$log")"
+assert_eq "429 every time: four attempts" 4 "$(grep -c 'zones?name=drive.example.com' "$log")"
 
 # A retried write is a write the API never took: a 5xx on the PUT is retried too.
 new_case
@@ -344,12 +343,15 @@ run_script
 assert_eq "deleted and similar tunnels are ignored: exits 0" 0 "$status"
 
 new_case
-envelope '[{"id":"acct1"},{"id":"acct2"}]' > "$case_dir/two-accounts.json"
-route GET /accounts? 200 two-accounts.json
+envelope '[{"id":"zone1","name":"example.com"}]' > "$case_dir/zones-noacct.json"
+route GET /zones? 200 zones-noacct.json
+config_is "[]"
+dns_is "[]"
 base_routes
 run_script
-assert_eq "two accounts: exits 1" 1 "$status"
-assert_contains "two accounts: says to limit the token" "$(<"$err")" "exactly one account"
+assert_eq "zone without account.id: exits 1" 1 "$status"
+assert_contains "zone without account.id: says so" "$(<"$err")" "no usable account.id"
+assert_eq "zone without account.id: nothing written" 0 "$(writes)"
 
 new_case
 route GET /zones? 200 empty.json
@@ -365,7 +367,7 @@ assert_eq "no zone: nothing written, not even the ingress" 0 "$(writes)"
 # The longest zone name the hostname ends with wins.
 new_case
 host2="api.eu.example.com"
-envelope '[{"id":"zoneEU","name":"eu.example.com"}]' > "$case_dir/zones-eu.json"
+envelope '[{"id":"zoneEU","name":"eu.example.com","account":{"id":"acct1"}}]' > "$case_dir/zones-eu.json"
 route GET "/zones?name=api.eu.example.com" 200 empty.json
 route GET "/zones?name=eu.example.com" 200 zones-eu.json
 config_is "[]"
@@ -510,7 +512,7 @@ assert_eq "the token is in no stdout, stderr or recorded call" "" "$leaks"
 
 # Once more with tracing on and a failing call, since set -x prints every command.
 new_case
-route GET /accounts? 403 failure.json
+route GET /zones? 403 failure.json
 base_routes
 out="$case_dir/stdout"
 err="$case_dir/stderr"

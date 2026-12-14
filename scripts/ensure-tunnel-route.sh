@@ -10,9 +10,10 @@
 #      created and a CNAME that points elsewhere or is not proxied is updated. A record of any other type on
 #      that name blocks a CNAME, and is never deleted: the script stops and says so.
 #
-# The account, the tunnel (by exact name, not deleted) and the zone (the longest zone name the hostname
-# ends with) are found through the API, so no ids are stored. Everything is read before anything is
-# written, so a missing zone does not leave a half-applied change.
+# The zone (the longest zone name the hostname ends with), the account that owns it and the tunnel (by
+# exact name, not deleted, in that account) are found through the API, so no ids are stored. The tunnel
+# must therefore be in the same account as the zone, and the token needs no account-level read. Everything
+# is read before anything is written, so a missing zone does not leave a half-applied change.
 #
 # Required environment:
 #   CLOUDFLARE_API_TOKEN   secret; Account > Cloudflare Tunnel: Edit, Zone > Zone: Read and Zone > DNS: Edit on
@@ -147,13 +148,28 @@ cf() {
 }
 
 # --- Read everything first --------------------------------------------------------------------------------
-accounts="$(cf GET "/accounts?per_page=50")"
-account_count="$(jq -e '.result | if type == "array" then length else error("no result list") end' <<< "$accounts")" \
-  || die "the account list had no result list"
-[[ "$account_count" -eq 1 ]] \
-  || die "expected the token to see exactly one account, found ${account_count}; limit the token to the account that owns the tunnel"
-account_id="$(jq -er '.result[0].id | strings | select(test("^[A-Za-z0-9]+$"))' <<< "$accounts")" \
-  || die "the account had no usable id"
+# The zone is the longest suffix of the hostname that is a zone the token can see. The zone also names the
+# account that owns it, which is where the tunnel is looked for, so no account-level read is needed.
+zone_id=""
+zone_name=""
+candidate="$public_host"
+while [[ "$candidate" == *.* ]]; do
+  zones="$(cf GET "/zones?name=${candidate}&per_page=50")"
+  zone="$(jq -c --arg name "$candidate" \
+    '.result | if type == "array" then ([.[] | select(.name == $name)] | first // null) else error("no result list") end' \
+    <<< "$zones")" || die "the zone list had no result list"
+  zone_id="$(jq -r '.id // ""' <<< "$zone")"
+  if [[ -n "$zone_id" ]]; then
+    zone_name="$candidate"
+    break
+  fi
+  candidate="${candidate#*.}"
+done
+[[ -n "$zone_id" ]] || die "no zone in the account matches ${public_host} (looked for it and each parent name down to two labels); a token without Zone: Read on the zone sees no zones"
+[[ "$zone_id" =~ ^[A-Za-z0-9]+$ ]] || die "the zone had no usable id"
+account_id="$(jq -er '.account.id | strings | select(test("^[A-Za-z0-9]+$"))' <<< "$zone")" \
+  || die "the zone ${zone_name} had no usable account.id, so the tunnel's account is unknown"
+
 
 tunnels="$(cf GET "/accounts/${account_id}/cfd_tunnel?name=${tunnel_name}&is_deleted=false&per_page=50")"
 matching="$(jq -ec --arg name "$tunnel_name" \
@@ -170,24 +186,6 @@ jq -e '.result | type == "object"' <<< "$current" > /dev/null || die "the tunnel
 # A tunnel nobody has configured yet has a null config.
 config="$(jq -c '.result.config // {}' <<< "$current")"
 jq -e 'type == "object"' <<< "$config" > /dev/null || die "the tunnel configuration was not an object"
-
-# The zone is the longest suffix of the hostname that is a zone in the account.
-zone_id=""
-zone_name=""
-candidate="$public_host"
-while [[ "$candidate" == *.* ]]; do
-  zones="$(cf GET "/zones?name=${candidate}&per_page=50")"
-  zone_id="$(jq -r --arg name "$candidate" \
-    '.result | if type == "array" then ([.[] | select(.name == $name) | .id] | first // "") else error("no result list") end' \
-    <<< "$zones")" || die "the zone list had no result list"
-  if [[ -n "$zone_id" ]]; then
-    zone_name="$candidate"
-    break
-  fi
-  candidate="${candidate#*.}"
-done
-[[ -n "$zone_id" ]] || die "no zone in the account matches ${public_host} (looked for it and each parent name down to two labels); a token without Zone: Read on the zone sees no zones"
-[[ "$zone_id" =~ ^[A-Za-z0-9]+$ ]] || die "the zone had no usable id"
 
 records="$(cf GET "/zones/${zone_id}/dns_records?name=${public_host}&per_page=100")"
 jq -e '.result | type == "array"' <<< "$records" > /dev/null || die "the DNS record list had no result list"
