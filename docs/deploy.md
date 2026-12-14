@@ -221,7 +221,7 @@ To give the workflow access, create an API token in the Cloudflare dashboard (My
 
 Save it in your password manager and set it as the `CLOUDFLARE_API_TOKEN` secret on each GitHub environment (`dev` and `prod`). The tunnel must be in the account that owns the zone, because the step takes the account from the zone.
 
-Without the secret the step changes nothing in Cloudflare and says so in the job summary. Add the route yourself instead: in the Cloudflare dashboard open the tunnel, add a published application for `API_PUBLIC_HOSTNAME` with the service `https://<apiInternalFqdn>`, set the HTTP Host header to the same FQDN and turn on No TLS Verify. The dashboard creates the DNS record. The smoke check in step 10 of the workflow run fails if the route is missing or wrong. If the environment is ever recreated its internal FQDN changes, and the route has to be edited to match.
+Without the secret the step changes nothing in Cloudflare and says so in the job summary. Add the route yourself instead: in the Cloudflare dashboard open the tunnel, add a published application for `API_PUBLIC_HOSTNAME` with the service `https://<apiInternalFqdn>`, set the HTTP Host header to the same FQDN and turn on No TLS Verify. The dashboard creates the DNS record. The workflow's smoke check only proves that `/health` answers through the hostname, so it catches a missing route but not one that points at another service. Compare the route's service and Host header with the deployment's `apiInternalFqdn` output yourself. If the environment is ever recreated its internal FQDN changes, and the route has to be edited to match.
 
 ## 10. Smoke test
 

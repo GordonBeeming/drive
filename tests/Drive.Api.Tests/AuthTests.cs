@@ -233,8 +233,12 @@ public sealed class AuthTests(ApiFactory factory) : IClassFixture<ApiFactory>
         client.ClientVersionHeader = null;
         await client.ExpectAsync(HttpMethod.Post, Routes.Login, 426, ErrorCodes.ClientTooOld, new LoginRequest("a@test.local", "x"));
 
-        client.ClientVersionHeader = "0.2.0-beta.1+abc";
-        await client.ExpectAsync(HttpMethod.Post, Routes.Login, 401, ErrorCodes.InvalidCredentials, new LoginRequest("a@test.local", "x"));
+        // The minimum itself, a released version above it, and a pre-release build all get past the check.
+        foreach (var accepted in new[] { "0.0.1", "0.0.2", "0.2.0-beta.1+abc" })
+        {
+            client.ClientVersionHeader = accepted;
+            await client.ExpectAsync(HttpMethod.Post, Routes.Login, 401, ErrorCodes.InvalidCredentials, new LoginRequest("a@test.local", "x"));
+        }
     }
 
     [Fact]
