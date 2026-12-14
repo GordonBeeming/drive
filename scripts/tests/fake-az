@@ -85,7 +85,8 @@ case "$1 $2 $3" in
     echo "${FAKE_AZ_SWEEP_IMAGE:-}"
     ;;
   "containerapp revision list") printf '%b' "${FAKE_AZ_OTHER_ACTIVE:-}" ;;
-  "containerapp revision "*) printf '%b\n' "${FAKE_AZ_REVISION_STATE:-Provisioned\tRunning\tHealthy}" ;;
+  # One value per line, as the real CLI prints a flat list in tsv.
+  "containerapp revision "*) printf '%b\n' "${FAKE_AZ_REVISION_STATE:-Provisioned\tRunning\tHealthy}" | tr '\t' '\n' ;;
   "monitor log-analytics query") printf '%s\n' "${FAKE_AZ_LOG_ROWS:-}" ;;
   *) echo "fake-az: unexpected call: $*" >&2; exit 99 ;;
 esac

@@ -266,9 +266,11 @@ fi
 
 deadline=$((SECONDS + HEALTH_TIMEOUT_SECONDS))
 while :; do
+  # az prints a flat list as one value per line in tsv, so the three states are joined into one line here.
   state="$(az containerapp revision show \
     --resource-group "$RESOURCE_GROUP" --name "$API_APP_NAME" --revision "$revision" \
-    --query '[properties.provisioningState, properties.runningState, properties.healthState]' --output tsv | tr '\t' ' ')"
+    --query '[properties.provisioningState, properties.runningState, properties.healthState]' --output tsv \
+    | tr '\t\n' '  ' | sed -e 's/  */ /g' -e 's/^ //' -e 's/ $//')"
   echo "deploy: revision $revision (provisioning running health): $state"
 
   case "$state" in
