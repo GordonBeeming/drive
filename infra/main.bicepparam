@@ -13,9 +13,6 @@ param migratorImageDigest = 'sha256:00000000000000000000000000000000000000000000
 // Look it up with: docker buildx imagetools inspect cloudflare/cloudflared:<version>
 param cloudflaredImageDigest = 'sha256:0000000000000000000000000000000000000000000000000000000000000000'
 
-param sqlAdminObjectId = '<ENTRA_OBJECT_ID_OF_SQL_ADMIN>'
-param sqlAdminLogin = '<SQL_ADMIN_UPN_OR_GROUP_NAME>'
-param sqlAdminPrincipalType = 'User'
 param sqlDatabaseSku = 'S1'
 
 param enableDefenderForStorage = false

@@ -15,39 +15,31 @@ digest="sha256:$(printf 'c%.0s' {1..64})"
 params() { # env assignments...; sets $out, $code and $file
   file="$work/params.json"
   rm -f "$file"
-  out="$(env -u ENVIRONMENT_NAME -u SQL_ADMIN_OBJECT_ID -u SQL_ADMIN_LOGIN -u CLOUDFLARED_IMAGE_DIGEST \
-    -u SQL_ADMIN_PRINCIPAL_TYPE -u SQL_DATABASE_SKU -u ENABLE_DEFENDER_FOR_STORAGE \
+  out="$(env -u ENVIRONMENT_NAME -u CLOUDFLARED_IMAGE_DIGEST \
+    -u SQL_DATABASE_SKU -u ENABLE_DEFENDER_FOR_STORAGE \
     -u ADDITIONAL_TRUSTED_PROXY_CIDRS -u ALERT_EMAIL "$@" bash "$script" "$file" 2>&1)"
   code=$?
 }
-required=(ENVIRONMENT_NAME=dev SQL_ADMIN_OBJECT_ID=obj-1 SQL_ADMIN_LOGIN=admin@example.test "CLOUDFLARED_IMAGE_DIGEST=$digest")
+required=(ENVIRONMENT_NAME=dev "CLOUDFLARED_IMAGE_DIGEST=$digest")
 value_of() { jq -c ".parameters.$1.value" "$file"; }
 keys() { jq -r '.parameters | keys | join(",")' "$file"; }
 
 params "${required[@]}"
 assert_eq "required only: exit 0" 0 "$code"
-assert_eq "required only: just the four parameters" "cloudflaredImageDigest,environmentName,sqlAdminLogin,sqlAdminObjectId" "$(keys)"
+assert_eq "required only: just the two parameters, and none names a SQL admin" "cloudflaredImageDigest,environmentName" "$(keys)"
 assert_eq "required only: environmentName" '"dev"' "$(value_of environmentName)"
-assert_eq "required only: sqlAdminObjectId" '"obj-1"' "$(value_of sqlAdminObjectId)"
-assert_eq "required only: sqlAdminLogin" '"admin@example.test"' "$(value_of sqlAdminLogin)"
 assert_eq "required only: cloudflaredImageDigest" "\"$digest\"" "$(value_of cloudflaredImageDigest)"
 assert_eq "required only: the schema is the deployment parameters schema" "https://schema.management.azure.com/schemas/2015-01-01/deploymentParameters.json#" "$(jq -r '."$schema"' "$file")"
 assert_eq "required only: file mode is private" "600" "$(stat -c %a "$file" 2> /dev/null || stat -f %Lp "$file")"
 
 # Set but empty is the same as unset: GitHub hands an unset variable to the step as an empty string.
-params "${required[@]}" SQL_ADMIN_PRINCIPAL_TYPE= SQL_DATABASE_SKU= ENABLE_DEFENDER_FOR_STORAGE= ADDITIONAL_TRUSTED_PROXY_CIDRS= ALERT_EMAIL=
-assert_eq "empty optionals: left out" "cloudflaredImageDigest,environmentName,sqlAdminLogin,sqlAdminObjectId" "$(keys)"
+params "${required[@]}" SQL_DATABASE_SKU= ENABLE_DEFENDER_FOR_STORAGE= ADDITIONAL_TRUSTED_PROXY_CIDRS= ALERT_EMAIL=
+assert_eq "empty optionals: left out" "cloudflaredImageDigest,environmentName" "$(keys)"
 
-params "${required[@]}" SQL_ADMIN_PRINCIPAL_TYPE=Group
-assert_eq "principal type Group: exit 0" 0 "$code"
-assert_eq "principal type Group: written" '"Group"' "$(value_of sqlAdminPrincipalType)"
-params "${required[@]}" SQL_ADMIN_PRINCIPAL_TYPE=User
-assert_eq "principal type User: written" '"User"' "$(value_of sqlAdminPrincipalType)"
-for bad in Application user Admin 'User '; do
-  params "${required[@]}" "SQL_ADMIN_PRINCIPAL_TYPE=$bad"
-  assert_eq "principal type '$bad': refused" 1 "$code"
-  assert_eq "principal type '$bad': no file written" "no" "$([[ -e "$file" ]] && echo yes || echo no)"
-done
+# The SQL admin is a managed identity Bicep creates; a leftover value in the environment must change nothing.
+params "${required[@]}" SQL_ADMIN_OBJECT_ID=obj-1 SQL_ADMIN_LOGIN=admin@example.test SQL_ADMIN_PRINCIPAL_TYPE=Group
+assert_eq "old SQL admin variables: exit 0" 0 "$code"
+assert_eq "old SQL admin variables: ignored" "cloudflaredImageDigest,environmentName" "$(keys)"
 
 for sku in Basic S0 S1 S2 S12; do
   params "${required[@]}" "SQL_DATABASE_SKU=$sku"
@@ -85,12 +77,12 @@ for bad in plain 'a@b' '@example.test' 'two words@example.test' 'a@@example.test
   assert_not_contains "alert email '$bad': the value is not echoed" "$out" "$bad"
 done
 
-params "${required[@]}" SQL_ADMIN_PRINCIPAL_TYPE=Group SQL_DATABASE_SKU=S2 ENABLE_DEFENDER_FOR_STORAGE=true \
+params "${required[@]}" SQL_DATABASE_SKU=S2 ENABLE_DEFENDER_FOR_STORAGE=true \
   'ADDITIONAL_TRUSTED_PROXY_CIDRS=["10.1.0.0/16"]' ALERT_EMAIL=ops@example.test
-assert_eq "everything set: all nine parameters" "additionalTrustedProxyCidrs,alertEmail,cloudflaredImageDigest,enableDefenderForStorage,environmentName,sqlAdminLogin,sqlAdminObjectId,sqlAdminPrincipalType,sqlDatabaseSku" "$(keys)"
+assert_eq "everything set: all six parameters" "additionalTrustedProxyCidrs,alertEmail,cloudflaredImageDigest,enableDefenderForStorage,environmentName,sqlDatabaseSku" "$(keys)"
 
 # Required values.
-for name in ENVIRONMENT_NAME SQL_ADMIN_OBJECT_ID SQL_ADMIN_LOGIN CLOUDFLARED_IMAGE_DIGEST; do
+for name in ENVIRONMENT_NAME CLOUDFLARED_IMAGE_DIGEST; do
   rest=()
   for pair in "${required[@]}"; do [[ "${pair%%=*}" == "$name" ]] || rest+=("$pair"); done
   params "${rest[@]}"
@@ -109,18 +101,18 @@ for bad in Dev DEV d dev-1 toolongname1 'dev x'; do
 done
 
 # Every problem is reported at once, and none of the values is printed.
-params ENVIRONMENT_NAME=Bad SQL_ADMIN_OBJECT_ID=secret-object SQL_ADMIN_LOGIN=secret-login CLOUDFLARED_IMAGE_DIGEST=latest SQL_DATABASE_SKU=nope
+params ENVIRONMENT_NAME=Bad CLOUDFLARED_IMAGE_DIGEST=latest SQL_DATABASE_SKU=nope ALERT_EMAIL=secret-address
 assert_contains "several problems: the environment name is named" "$out" "ENVIRONMENT_NAME"
 assert_contains "several problems: the digest is named" "$out" "CLOUDFLARED_IMAGE_DIGEST"
 assert_contains "several problems: the sku is named" "$out" "SQL_DATABASE_SKU"
-assert_not_contains "several problems: a secret value is not printed" "$out" "secret-object"
-assert_not_contains "several problems: a secret login is not printed" "$out" "secret-login"
+assert_contains "several problems: the alert email is named" "$out" "ALERT_EMAIL"
+assert_not_contains "several problems: a secret value is not printed" "$out" "secret-address"
 
 # A value is data: it can not change the shape of the file.
-params "${required[@]}" 'SQL_ADMIN_LOGIN=a", "x": "y'
+params "${required[@]}" 'ALERT_EMAIL=a"b@example.test'
 assert_eq "quote in a value: exit 0" 0 "$code"
-assert_eq "quote in a value: kept as one string" '"a\", \"x\": \"y"' "$(value_of sqlAdminLogin)"
-assert_eq "quote in a value: no extra parameter" "cloudflaredImageDigest,environmentName,sqlAdminLogin,sqlAdminObjectId" "$(keys)"
+assert_eq "quote in a value: kept as one string" '"a\"b@example.test"' "$(value_of alertEmail)"
+assert_eq "quote in a value: no extra parameter" "alertEmail,cloudflaredImageDigest,environmentName" "$(keys)"
 
 out="$(env bash "$script" 2>&1)"
 assert_eq "no path: usage error" 64 "$?"

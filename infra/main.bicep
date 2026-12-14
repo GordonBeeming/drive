@@ -49,7 +49,7 @@ param imageOwner string
 @maxLength(71)
 param apiImageDigest string
 
-@description('Digest of the drive-migrator image, used by the migrate and sweep jobs. The deploy pipeline passes the digest the sweep job already runs and moves it forward itself once the migration has succeeded.')
+@description('Digest of the drive-migrator image, used by the grant, migrate and sweep jobs. The deploy pipeline passes the digest the sweep job already runs and moves it forward itself once the migration has succeeded.')
 @minLength(71)
 @maxLength(71)
 param migratorImageDigest string
@@ -71,15 +71,6 @@ param additionalTrustedProxyCidrs array = []
 // ---------------------------------------------------------------------------------------------
 // Data
 // ---------------------------------------------------------------------------------------------
-
-@description('Object id of the Entra user or group that administers the SQL server.')
-param sqlAdminObjectId string
-
-@description('Display name or UPN of the SQL Entra admin.')
-param sqlAdminLogin string
-
-@allowed(['User', 'Group'])
-param sqlAdminPrincipalType string = 'User'
 
 @description('DTU tier of the database. S1 is enough for steady use; S2 helps for a large first import.')
 @allowed(['Basic', 'S0', 'S1', 'S2', 'S3', 'S4', 'S6', 'S7', 'S9', 'S12'])
@@ -188,9 +179,8 @@ module sql 'modules/sql.bicep' = {
     workspaceId: monitoring.outputs.workspaceId
     peSubnetId: network.outputs.peSqlSubnetId
     sqlDnsZoneId: privateDns.outputs.sqlZoneId
-    adminObjectId: sqlAdminObjectId
-    adminLogin: sqlAdminLogin
-    adminPrincipalType: sqlAdminPrincipalType
+    adminClientId: identities.outputs.sqlAdmin.clientId
+    adminLogin: identities.outputs.sqlAdmin.name
     databaseSku: sqlDatabaseSku
   }
 }
@@ -346,6 +336,12 @@ module jobs 'modules/jobs.bicep' = {
     sqlDatabaseName: sql.outputs.databaseName
     blobEndpoint: storage.outputs.blobEndpoint
     sweepCron: sweepCron
+    sqlAdminIdentityId: identities.outputs.sqlAdmin.id
+    sqlAdminIdentityClientId: identities.outputs.sqlAdmin.clientId
+    apiIdentityName: identities.outputs.api.name
+    apiIdentityClientId: identities.outputs.api.clientId
+    opsIdentityName: identities.outputs.ops.name
+    opsIdentityClientId: identities.outputs.ops.clientId
   }
 }
 
@@ -371,6 +367,7 @@ output apiInternalFqdn string = api.outputs.fqdn
 output cloudflaredAppName string = cloudflared.outputs.name
 output migrateJobName string = jobs.outputs.migrateName
 output cutoverJobName string = jobs.outputs.cutoverName
+output grantJobName string = jobs.outputs.grantName
 output sweepJobName string = jobs.outputs.sweepName
 output containerAppsEnvironmentName string = environment.outputs.name
 output keyVaultName string = keyVault.outputs.name

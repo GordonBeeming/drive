@@ -2,15 +2,13 @@
 
 Everything is private: no resource has a public endpoint, and the only way in is the Cloudflare tunnel. These steps run once per environment, starting with `dev`. Run the whole list for `dev`, check it, and only then start again for the next environment (`prod`).
 
-Once an environment exists, the deploy workflow takes over routine deployments. Every push to `main` that passes CI deploys to `dev`, and a release started from `main` deploys to `prod` after its cask is published (a release started by pushing a tag is deployed by running Deploy from `main`; see `docs/release.md`). Prod only takes a release and dev only takes a build of `main`. The workflow does steps 7 to 9 for you, including the public hostname route, which needs the `CLOUDFLARE_API_TOKEN` secret (step 9). The first deployment of an environment is still done by hand, because it needs the Key Vault secrets (the workflow's `set_secrets` option, on a manual run only) and the SQL grants in SSMS. Steps 1 to 6 stay manual.
+Once an environment exists, the deploy workflow takes over routine deployments. Every push to `main` that passes CI deploys to `dev`, and a release started from `main` deploys to `prod` after its cask is published (a release started by pushing a tag is deployed by running Deploy from `main`; see `docs/release.md`). Prod only takes a release and dev only takes a build of `main`. The workflow does steps 6 to 9 for you, including the database users (step 6) and the public hostname route, which needs the `CLOUDFLARE_API_TOKEN` secret (step 9). The first deployment of an environment is still started by hand, because it needs the Key Vault secrets (the workflow's `set_secrets` option, on a manual run only). Steps 1 to 5 stay manual.
 
 ## 1. Prerequisites
 
 - Azure CLI 2.60 or newer with Bicep (`az bicep install`).
 - An Azure subscription where you can create a resource group and role assignments.
 - A Cloudflare account with Zero Trust enabled and a domain on Cloudflare for the public hostname.
-- An Entra user or group to be the SQL server administrator, and its object id (`az ad signed-in-user show --query id -o tsv` for yourself).
-- A way to run T-SQL against the database, such as SSMS or `sqlcmd` with Entra sign-in.
 - The images `ghcr.io/<owner>/drive-api:<tag>` and `ghcr.io/<owner>/drive-migrator:<tag>` published and public. The apps pull them without credentials.
 - The region's Network Watcher. Azure creates it the first time a VNet is made in a region; if the subscription has never had one there, create it first:
 
@@ -55,7 +53,7 @@ az role assignment create --assignee "$APP_ID" --role "User Access Administrator
 
 `Contributor` creates the resources and starts the jobs. `User Access Administrator` is needed because the template assigns Key Vault and Storage roles to the managed identities. After the first deployment you can narrow both to the `rg-drive-<env>` resource group, keeping `Contributor` on `NetworkWatcherRG` for the flow log.
 
-Store `APP_ID`, the tenant id and the subscription id as the secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` on the matching GitHub environment, and the SQL administrator's object id and login as the secrets `SQL_ADMIN_OBJECT_ID` and `SQL_ADMIN_LOGIN`. This is a public repository, so keeping identifiers as secrets masks them in the logs. The cloudflared digest from step 4 goes in as the variable `CLOUDFLARED_IMAGE_DIGEST`. `docs/release.md` lists every name an environment needs.
+Store `APP_ID`, the tenant id and the subscription id as the secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` on the matching GitHub environment. This is a public repository, so keeping identifiers as secrets masks them in the logs. The cloudflared digest from step 4 goes in as the variable `CLOUDFLARED_IMAGE_DIGEST`. `docs/release.md` lists every name an environment needs.
 
 ## 3. Cloudflare tunnel
 
@@ -75,7 +73,6 @@ Copy `infra/main.bicepparam` to `infra/main.<env>.bicepparam` and replace each `
 | `location` | The Azure region. |
 | `imageOwner`, `apiImageDigest`, `migratorImageDigest` | The ghcr.io owner and the image digests (`sha256:...`) to run. |
 | `cloudflaredImageDigest` | Digest of the cloudflared image, `docker buildx imagetools inspect cloudflare/cloudflared:<version>`. The deployment refuses `latest`. |
-| `sqlAdminObjectId`, `sqlAdminLogin`, `sqlAdminPrincipalType` | The Entra admin of the SQL server. |
 | `sqlDatabaseSku` | `S1` by default. `S2` for a large first import; change it back afterwards with another deployment. |
 | `vnetAddressPrefix` | Optional. Default `10.42.0.0/24`; use another range if it overlaps a network you peer with later. |
 | `enableDefenderForStorage` | `false` by default. |
@@ -131,35 +128,37 @@ az deployment sub create \
 
 Read the what-if first. On a first deployment everything is a create; on a routine deployment no Key Vault secret should appear; on a later one, look for anything marked delete or modify that you did not change.
 
-The outputs name everything the next steps use: `resourceGroupName`, `apiAppName`, `apiInternalFqdn`, `migrateJobName`, `sweepJobName`, `sqlServerFqdn`, `sqlDatabaseName`, and the two identities' names and client ids. Fetch them again at any time:
+The outputs name everything the next steps use: `resourceGroupName`, `apiAppName`, `apiInternalFqdn`, `grantJobName`, `migrateJobName`, `sweepJobName`, `sqlServerFqdn`, `sqlDatabaseName`, and the two identities' names and client ids. Fetch them again at any time:
 
 ```sh
 az deployment sub show --name drive-<env> --query properties.outputs
 ```
 
-A good result: provisioning state `Succeeded`, and in the portal both container apps show a running replica. The API will report unhealthy until step 6 and 7 are done, because its identity has no database user yet.
+A good result: provisioning state `Succeeded`, and in the portal both container apps show a running replica. The API will report unhealthy until steps 6 and 7 are done, because its identity has no database user yet.
 
-## 6. Grant the identities in SQL
+## 6. Create the database users
 
-The SQL server accepts no public traffic, so a tool on your laptop can not reach it as it stands. Pick one way to run the file:
+The deployment does this itself, so there is nothing to run by hand and the SQL server stays closed to everyone outside the VNet.
 
-- From a machine inside the VNet or peered to it, if you have one.
-- Or open the server briefly. Run the commands in order, and finish with the last one even if the script fails:
+Bicep creates a managed identity, `id-drive-sqladmin-<env>`, and makes it the SQL server's Entra administrator (through the `administrators` resource, so it also replaces whoever was administrator on a server that already exists). Entra-only authentication stays on, so there is still no SQL login or password. Only the `grant` job runs as this identity, and only the deploy workflow starts that job. The API, the migration, the cutover and the nightly sweep keep their own narrower identities.
 
-  ```sh
-  RG=<resourceGroupName>; SERVER=<sql server name from sqlServerFqdn, the part before the first dot>
-  MYIP=$(curl -s https://api.ipify.org)
-  az sql server update -g $RG -n $SERVER --enable-public-network true
-  az sql server firewall-rule create -g $RG -s $SERVER -n operator-temp --start-ip-address $MYIP --end-ip-address $MYIP
-  # ... run the script below ...
-  az sql server update -g $RG -n $SERVER --enable-public-network false
-  ```
+The `grant` job runs the migrator image with the `grant` verb inside the VNet. It connects to the `drivedb` database as the admin identity and makes these true, changing nothing that already is:
 
-  Disabling public access again makes the next deployment's what-if show no change on the SQL server. Delete the firewall rule if public access stays on longer than this step.
+- A user for the API identity, in `db_datareader` and `db_datawriter`.
+- A user for the ops identity, in `db_ddladmin`, `db_datareader` and `db_datawriter`.
 
-Open `infra/sql/grant-identities.sql` in your SQL tool, connected to the `drivedb` database (not `master`) as the Entra admin from step 4. Replace the four placeholders with `apiIdentityName`, `apiIdentityClientId`, `opsIdentityName` and `opsIdentityClientId` from the outputs, and run it.
+Each user is created from the identity's client id as its SID (`CREATE USER ... WITH SID = ..., TYPE = E`), so the server needs no Microsoft Graph permission to look the identity up. If a user with that name already exists with a different SID, the job fails and says so rather than grant roles to someone else's principal. In that case drop the user from a session of your own, or fix the identity, and deploy again.
 
-A good result: no error, and the closing `SELECT` returns five rows. The API identity is in `db_datareader` and `db_datawriter`. The ops identity is in `db_ddladmin`, `db_datareader` and `db_datawriter`. The script can be run again safely.
+The workflow starts the job before the migration, with the same wait and timeout as the migration, and prints its logs if it fails. A failed grant stops the run before the migration and leaves the running API alone (exit 5, or 6 on a timeout). To run it by hand:
+
+```sh
+az containerapp job start -g <resourceGroupName> -n <grantJobName>
+az containerapp job execution list -g <resourceGroupName> -n <grantJobName> -o table
+```
+
+A good result: the newest execution ends `Succeeded`, and its console log lists each user as created or already there and each role as added or already in place. Running it again is safe.
+
+Your own account is no longer the server's administrator. To look at the data yourself, ask for a read-only user to be added to the job; do not change the administrator by hand, because the next deployment sets it back.
 
 ## 7. Run the migration
 
@@ -335,7 +334,7 @@ The API rate-limits by client address and believes the `CF-Connecting-IP` header
 
 What the documentation says, and what it leaves out. The [ingress page](https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview) says "Only the rightmost IP is provided by Azure Container Apps. Any other values must be validated by the user to prevent IP spoofing." for `X-Forwarded-For`. No Microsoft networking page states the TCP source address an app sees from the ingress proxy in a workload profiles environment with a custom VNet; the [custom virtual network page](https://learn.microsoft.com/en-us/azure/container-apps/custom-virtual-networks) only says such an environment reserves `100.100.0.0/17`, `100.100.128.0/19`, `100.100.160.0/19` and `100.100.192.0/19`. So the API does not rely on the TCP peer. It believes `CF-Connecting-IP` only when the rightmost `X-Forwarded-For` entry, which Container Apps sets, is the address of whatever connected to the ingress, and for tunnel traffic that is the cloudflared replica in the apps subnet. `main.bicep` trusts the apps subnet plus `additionalTrustedProxyCidrs`. Step 10b reads the logged addresses and corrects the list.
 
-Trusting the apps subnet lets any workload in this environment set the header, because its requests also reach the API through the same ingress. Only `drive` workloads run in the environment: cloudflared, the API, and the migrate, cutover and sweep jobs, and the jobs never call the API. That is the limit of the guarantee, so do not deploy anything else into this environment. Cloudflare overwrites `CF-Connecting-IP` at its edge, so a client cannot supply the header through the tunnel. The setting names are `Drive__RateLimit__TrustedProxies__0`, `__1` and so on, one per CIDR; the apps subnet is first.
+Trusting the apps subnet lets any workload in this environment set the header, because its requests also reach the API through the same ingress. Only `drive` workloads run in the environment: cloudflared, the API, and the grant, migrate, cutover and sweep jobs, and the jobs never call the API. That is the limit of the guarantee, so do not deploy anything else into this environment. Cloudflare overwrites `CF-Connecting-IP` at its edge, so a client cannot supply the header through the tunnel. The setting names are `Drive__RateLimit__TrustedProxies__0`, `__1` and so on, one per CIDR; the apps subnet is first.
 
 ## Upgrading an environment deployed earlier
 

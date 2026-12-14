@@ -2,9 +2,8 @@
 # Writes the non-secret Bicep parameters of a deployment as an ARM parameters file, from environment
 # variables, so no parameters file with identifying values has to be committed.
 #
-# Required: ENVIRONMENT_NAME, SQL_ADMIN_OBJECT_ID, SQL_ADMIN_LOGIN, CLOUDFLARED_IMAGE_DIGEST
+# Required: ENVIRONMENT_NAME, CLOUDFLARED_IMAGE_DIGEST
 # Optional, each written only when set, so an environment that leaves one unset keeps the Bicep default:
-#   SQL_ADMIN_PRINCIPAL_TYPE         User or Group
 #   SQL_DATABASE_SKU                 one of the tiers main.bicep allows
 #   ENABLE_DEFENDER_FOR_STORAGE      true or false, written as a JSON boolean
 #   ADDITIONAL_TRUSTED_PROXY_CIDRS   a JSON array of CIDR strings
@@ -29,7 +28,7 @@ bad() {
   problems=1
 }
 
-for name in ENVIRONMENT_NAME SQL_ADMIN_OBJECT_ID SQL_ADMIN_LOGIN CLOUDFLARED_IMAGE_DIGEST; do
+for name in ENVIRONMENT_NAME CLOUDFLARED_IMAGE_DIGEST; do
   [[ -n "${!name:-}" ]] || bad "${name} is required"
 done
 environment_name="${ENVIRONMENT_NAME:-}"
@@ -39,11 +38,6 @@ fi
 digest="${CLOUDFLARED_IMAGE_DIGEST:-}"
 if [[ -n "$digest" && ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
   bad "CLOUDFLARED_IMAGE_DIGEST must look like sha256:<64 hex characters>"
-fi
-
-principal_type="${SQL_ADMIN_PRINCIPAL_TYPE:-}"
-if [[ -n "$principal_type" && "$principal_type" != User && "$principal_type" != Group ]]; then
-  bad "SQL_ADMIN_PRINCIPAL_TYPE must be User or Group"
 fi
 
 sku="${SQL_DATABASE_SKU:-}"
@@ -76,10 +70,7 @@ umask 077
 # Optional values are passed as strings and typed in jq, so a value never reaches the program text.
 jq -n \
   --arg environment_name "$environment_name" \
-  --arg sql_admin_object_id "$SQL_ADMIN_OBJECT_ID" \
-  --arg sql_admin_login "$SQL_ADMIN_LOGIN" \
   --arg cloudflared_image_digest "$digest" \
-  --arg principal_type "$principal_type" \
   --arg sku "$sku" \
   --arg defender "$defender" \
   --arg cidrs "$cidrs" \
@@ -89,11 +80,8 @@ jq -n \
     parameters:(
       {
         environmentName:{value:$environment_name},
-        sqlAdminObjectId:{value:$sql_admin_object_id},
-        sqlAdminLogin:{value:$sql_admin_login},
         cloudflaredImageDigest:{value:$cloudflared_image_digest}
       }
-      + (if $principal_type != "" then {sqlAdminPrincipalType:{value:$principal_type}} else {} end)
       + (if $sku != "" then {sqlDatabaseSku:{value:$sku}} else {} end)
       + (if $defender != "" then {enableDefenderForStorage:{value:($defender == "true")}} else {} end)
       + (if $cidrs != "" then {additionalTrustedProxyCidrs:{value:($cidrs | fromjson)}} else {} end)

@@ -64,8 +64,6 @@ assert_not_contains "deploy: no BICEP_PARAMETERS_FILE in the argument script" "$
 
 params_step="$(step_of "$deploy" "Write the non-secret parameters")"
 assert_contains "deploy: environmentName is the input" "$params_step" 'ENVIRONMENT_NAME: ${{ inputs.environment }}'
-assert_contains "deploy: sqlAdminObjectId is a secret" "$params_step" 'SQL_ADMIN_OBJECT_ID: ${{ secrets.SQL_ADMIN_OBJECT_ID }}'
-assert_contains "deploy: sqlAdminLogin is a secret" "$params_step" 'SQL_ADMIN_LOGIN: ${{ secrets.SQL_ADMIN_LOGIN }}'
 assert_contains "deploy: cloudflaredImageDigest is a variable" "$params_step" 'CLOUDFLARED_IMAGE_DIGEST: ${{ vars.CLOUDFLARED_IMAGE_DIGEST }}'
 cleanup_step="$(step_of "$deploy" "Remove parameter files")"
 assert_contains "deploy: the parameters file is removed even after a failure" "$cleanup_step" "if: always()"
@@ -144,9 +142,10 @@ assert_contains "main: the deployed sha is the tested commit" "$prune_job" 'DEPL
 
 params_run="$(step_of "$deploy" "Write the non-secret parameters")"
 assert_contains "deploy: the parameters come from the tested script" "$params_run" 'run: scripts/write-deploy-params.sh "${RUNNER_TEMP}/bicep-params.json"'
-for name in ENVIRONMENT_NAME SQL_ADMIN_OBJECT_ID SQL_ADMIN_LOGIN CLOUDFLARED_IMAGE_DIGEST SQL_ADMIN_PRINCIPAL_TYPE SQL_DATABASE_SKU ENABLE_DEFENDER_FOR_STORAGE ADDITIONAL_TRUSTED_PROXY_CIDRS ALERT_EMAIL; do
+for name in ENVIRONMENT_NAME CLOUDFLARED_IMAGE_DIGEST SQL_DATABASE_SKU ENABLE_DEFENDER_FOR_STORAGE ADDITIONAL_TRUSTED_PROXY_CIDRS ALERT_EMAIL; do
   assert_contains "deploy: $name reaches the parameters script" "$params_run" "          ${name}: "
 done
+assert_not_contains "deploy: no SQL admin secret or variable reaches the parameters" "$params_run" "SQL_ADMIN"
 assert_contains "deploy: the alert email is a secret" "$params_run" 'ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}'
 assert_contains "deploy: the trusted proxy ranges are a variable" "$params_run" 'ADDITIONAL_TRUSTED_PROXY_CIDRS: ${{ vars.ADDITIONAL_TRUSTED_PROXY_CIDRS }}'
 

@@ -12,7 +12,9 @@
 #   FAKE_AZ_ACTIVE_MIGRATE      space separated answers to successive `job execution list` calls for the migrate job (last repeats):
 #                               "-" none running, a name is a running execution, FAIL makes the call fail (default: -)
 #   FAKE_AZ_ACTIVE_CUTOVER      the same, for the cutover job
-#   FAKE_AZ_WORKSPACE_ID        customer id `monitoring log-analytics workspace show` prints
+#   FAKE_AZ_GRANT_STATUSES      like FAKE_AZ_JOB_STATUSES, for executions of the grant job (default: Succeeded)
+#   FAKE_AZ_ACTIVE_GRANT        the same as FAKE_AZ_ACTIVE_MIGRATE, for the grant job
+#   FAKE_AZ_WORKSPACE_ID       customer id `monitoring log-analytics workspace show` prints
 set -euo pipefail
 
 echo "$*" >> "${FAKE_AZ_LOG:?}"
@@ -22,7 +24,7 @@ case "$1 $2 $3" in
   "containerapp job update") ;;
   "containerapp job start")
     [[ "${FAKE_AZ_START_FAILS:-}" != *" $7 "* ]] || { echo "ERROR: could not start" >&2; exit 1; }
-    case "$7" in *cutover*) echo "cutover-exec-1" ;; *) echo "migrate-exec-1" ;; esac
+    case "$7" in *cutover*) echo "cutover-exec-1" ;; *grant*) echo "grant-exec-1" ;; *) echo "migrate-exec-1" ;; esac
     ;;
   "containerapp job execution")
     if [[ "$4" == list ]]; then
@@ -31,6 +33,10 @@ case "$1 $2 $3" in
       if [[ "$*" == *cutover* ]]; then
         list_var="${FAKE_AZ_ACTIVE_CUTOVER:--}"
         list_counter="${FAKE_AZ_LOG}.active-cutover"
+      fi
+      if [[ "$*" == *grant* ]]; then
+        list_var="${FAKE_AZ_ACTIVE_GRANT:--}"
+        list_counter="${FAKE_AZ_LOG}.active-grant"
       fi
       read -r -a answers <<< "$list_var"
       n=0
@@ -50,6 +56,10 @@ case "$1 $2 $3" in
     if [[ "$*" == *cutover* ]]; then
       statuses_var="${FAKE_AZ_CUTOVER_STATUSES:-Succeeded}"
       counter="${FAKE_AZ_LOG}.cutover-count"
+    fi
+    if [[ "$*" == *grant* ]]; then
+      statuses_var="${FAKE_AZ_GRANT_STATUSES:-Succeeded}"
+      counter="${FAKE_AZ_LOG}.grant-count"
     fi
     read -r -a statuses <<< "$statuses_var"
     n=0

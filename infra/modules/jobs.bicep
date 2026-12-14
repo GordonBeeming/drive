@@ -14,6 +14,17 @@ param sqlServerFqdn string
 param sqlDatabaseName string
 param blobEndpoint string
 
+@description('Resource id of the identity that administers the SQL server. Only the grant job runs as it.')
+param sqlAdminIdentityId string
+
+@description('Client id of the SQL admin identity; the grant job signs in to the database as it.')
+param sqlAdminIdentityClientId string
+
+param apiIdentityName string
+param apiIdentityClientId string
+param opsIdentityName string
+param opsIdentityClientId string
+
 @description('Cron expression (UTC) for the nightly sweep.')
 param sweepCron string
 
@@ -49,6 +60,57 @@ var secretEnv = [for s in secretSettings: {
 }]
 
 var envVars = concat(plainSettings, secretEnv)
+
+// The grant job needs no Key Vault secrets and no storage: it only creates the two database users.
+var grantEnvVars = [
+  { name: 'AZURE_CLIENT_ID', value: sqlAdminIdentityClientId }
+  {
+    name: 'ConnectionStrings__drivedb'
+    value: 'Server=tcp:${sqlServerFqdn},1433;Database=${sqlDatabaseName};Authentication=Active Directory Default;User Id=${sqlAdminIdentityClientId};Encrypt=True;TrustServerCertificate=False'
+  }
+  { name: 'Drive__Grant__ApiIdentityName', value: apiIdentityName }
+  { name: 'Drive__Grant__ApiIdentityClientId', value: apiIdentityClientId }
+  { name: 'Drive__Grant__OpsIdentityName', value: opsIdentityName }
+  { name: 'Drive__Grant__OpsIdentityClientId', value: opsIdentityClientId }
+]
+
+resource grant 'Microsoft.App/jobs@2025-01-01' = {
+  name: 'job-drive-grant-${environmentName}'
+  location: location
+  tags: tags
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${sqlAdminIdentityId}': {} }
+  }
+  properties: {
+    environmentId: containerAppsEnvironmentId
+    workloadProfileName: 'Consumption'
+    configuration: {
+      triggerType: 'Manual'
+      replicaTimeout: 900
+      // Every statement is a no-op when already done, but a person looks at why it failed before it runs again.
+      replicaRetryLimit: 0
+      manualTriggerConfig: {
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+    }
+    template: {
+      containers: [
+        {
+          name: 'grant'
+          image: image
+          args: ['grant']
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+          env: grantEnvVars
+        }
+      ]
+    }
+  }
+}
 
 resource migrate 'Microsoft.App/jobs@2025-01-01' = {
   name: 'job-drive-migrate-${environmentName}'
@@ -168,6 +230,7 @@ resource sweep 'Microsoft.App/jobs@2025-01-01' = {
   }
 }
 
+output grantName string = grant.name
 output migrateName string = migrate.name
 output cutoverName string = cutover.name
 output sweepName string = sweep.name

@@ -8,6 +8,7 @@
 #
 #   rg-drive-<env>                  infra/main.bicep
 #   ca-drive-api-<env>              infra/modules/api-app.bicep
+#   job-drive-grant-<env>           infra/modules/jobs.bicep
 #   job-drive-migrate-<env>         infra/modules/jobs.bicep
 #   job-drive-cutover-<env>         infra/modules/jobs.bicep
 #   job-drive-sweep-<env>           infra/modules/jobs.bicep
@@ -28,6 +29,7 @@ fi
 
 echo "RESOURCE_GROUP=rg-drive-${env_name}"
 echo "API_APP_NAME=ca-drive-api-${env_name}"
+echo "GRANT_JOB_NAME=job-drive-grant-${env_name}"
 echo "MIGRATE_JOB_NAME=job-drive-migrate-${env_name}"
 echo "CUTOVER_JOB_NAME=job-drive-cutover-${env_name}"
 echo "SWEEP_JOB_NAME=job-drive-sweep-${env_name}"
