@@ -314,7 +314,7 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
         while (true)
         {
-            var reply = await client.ChangesAsync(_anchor);
+            var reply = await client.ChangesAsync(_anchor, workingSet: true);
             foreach (var item in reply.Items ?? [])
             {
                 Apply(item);

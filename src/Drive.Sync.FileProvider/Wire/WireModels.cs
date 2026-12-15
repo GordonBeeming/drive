@@ -73,6 +73,9 @@ public sealed class WireRequest
 
     public string? Since { get; set; }
 
+    /// <summary>On changes: set by the working-set enumerator, whose reply is what the system ingests. Absent means it is not.</summary>
+    public bool? WorkingSet { get; set; }
+
     public string? BaseContentVersion { get; set; }
 
     public string? BaseMetaVersion { get; set; }

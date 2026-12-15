@@ -146,6 +146,7 @@ internal sealed partial class MountEngine
     private async Task FeedLoopAsync(CancellationToken ct)
     {
         var failures = 0;
+        string? deferredPath = null;
         while (!ct.IsCancellationRequested)
         {
             try
@@ -159,6 +160,17 @@ internal sealed partial class MountEngine
                 var page = await Api.GetChangesAsync(MountId, Cursor, DriveLimits.PageSize, ct).ConfigureAwait(false);
                 await ApplyPageAsync(page, ct).ConfigureAwait(false);
                 failures = 0;
+                if (deferredPath is not null)
+                {
+                    // The page went through, so the read that was refused has succeeded, unless the path came under an
+                    // ignore rule meanwhile and the page went through without reading it.
+                    if (!_rules.IsIgnored(deferredPath))
+                    {
+                        ReadableAgain(deferredPath);
+                    }
+
+                    deferredPath = null;
+                }
                 if (page.Changes.Count == 0 && !page.HasMore && Stopwatch.GetElapsedTime(started) < TimeSpan.FromMilliseconds(100))
                 {
                     // A server that answers an empty page at once would otherwise be polled in a tight loop.
@@ -173,6 +185,13 @@ internal sealed partial class MountEngine
             {
                 _log.LogInformation("The change feed cannot continue from the stored position; listing the tree again.");
                 await RelistWithBackoffAsync(ct).ConfigureAwait(false);
+            }
+            catch (LocalContentUnreadableException ex)
+            {
+                // A change could not be settled against the local copy because the platform refuses the read. Nothing was
+                // decided from it; the page is applied again after a wait.
+                deferredPath = ex.Path;
+                await Task.Delay(DeferUnreadable(ex.Path, ex), _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -462,7 +481,12 @@ internal sealed partial class MountEngine
             return;
         }
 
-        if (!ignored && (await _adapter.GetStateAsync(path, ct).ConfigureAwait(false)).Exists
+        // A file whose first version has not committed has no content to show yet, and a placeholder of size 0 would be
+        // opened as an empty file. It is recorded and shown when the version arrives.
+        var awaitingFirstVersion = server.Kind == NodeKind.File && version2 is null;
+        var hidden = ignored || awaitingFirstVersion;
+
+        if (!hidden && (await _adapter.GetStateAsync(path, ct).ConfigureAwait(false)).Exists
             && FindTwin(parent, server.Name, server.Id) is { } twin)
         {
             // What is at this path is a sibling whose name this file system cannot tell from this one. Showing both
@@ -472,7 +496,7 @@ internal sealed partial class MountEngine
             return;
         }
 
-        if (!ignored)
+        if (!hidden)
         {
             if (server.Kind == NodeKind.Folder)
             {
@@ -490,9 +514,9 @@ internal sealed partial class MountEngine
         }
 
         Store.UpsertNode(row);
-        if (ignored)
+        if (hidden)
         {
-            // Recorded but never put on disk: its empty path says nothing about the user, now or once it is not ignored.
+            // Recorded but not put on disk: its empty path says nothing about the user, now or once it is shown.
             Store.SetShown(MountId, row.NodeId, false);
         }
 
@@ -550,8 +574,21 @@ internal sealed partial class MountEngine
 
     private async Task ApplyVersionAsync(NodeRow row, VersionInfo version, bool fromThisDevice, CancellationToken ct)
     {
-        if (row.Kind != NodeKind.File || version.Number <= row.VersionNumber)
+        if (row.Kind != NodeKind.File)
         {
+            return;
+        }
+
+        if (version.Number <= row.VersionNumber)
+        {
+            // The version was recorded before the file could be shown (the show failed, and the feed brought the same
+            // change again): the show is done again, now that the record can no longer say it is new.
+            if (version.Number == row.VersionNumber && row.State == NodeState.Placeholder && !Store.IsShown(MountId, row.NodeId)
+                && PathOf(row) is var path && !_rules.IsIgnored(path))
+            {
+                await ShowFirstVersionAsync(row, path, version, ct).ConfigureAwait(false);
+            }
+
             return;
         }
 
@@ -567,6 +604,12 @@ internal sealed partial class MountEngine
             if (_rules.IsIgnored(path))
             {
                 Store.SetServerVersion(MountId, row.NodeId, version.Id, version.Number, version.Hash, version.Size);
+                return;
+            }
+
+            if (!Store.IsShown(MountId, row.NodeId))
+            {
+                await ShowFirstVersionAsync(row, path, version, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -618,6 +661,28 @@ internal sealed partial class MountEngine
         }
 
         await HandleLeaseLostAsync(row, version, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Puts a file on disk for the first time, now that it has content. The version is recorded first, so a stop before
+    /// the file is shown leaves a node that the next start shows; a placeholder is created, never updated, because
+    /// nothing was there to update.
+    /// </summary>
+    private async Task ShowFirstVersionAsync(NodeRow row, string path, VersionInfo version, CancellationToken ct)
+    {
+        Store.SetServerVersion(MountId, row.NodeId, version.Id, version.Number, version.Hash, version.Size);
+        if (row.ParentId is { } parent && FindTwin(parent, row.Name, row.NodeId) is { } twin
+            && (await _adapter.GetStateAsync(path, ct).ConfigureAwait(false)).Exists)
+        {
+            LogCollided(path, twin);
+            Store.SetState(MountId, row.NodeId, NodeState.Collided);
+            return;
+        }
+
+        if (Store.GetNode(MountId, row.NodeId) is { } current)
+        {
+            await ShowNodesAsync([current], ct).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -798,7 +863,12 @@ internal sealed partial class MountEngine
         }
         else
         {
-            if (!oldIgnored && !newIgnored)
+            if (!Store.IsShown(MountId, row.NodeId) && row.Kind == NodeKind.File && !oldIgnored)
+            {
+                // Waiting for its first version: nothing is on disk to move, and it appears at its new place.
+                Store.SetParentAndName(MountId, row.NodeId, newParentId, newName);
+            }
+            else if (!oldIgnored && !newIgnored)
             {
                 await _adapter.MoveAsync(oldPath, newPath, ct).ConfigureAwait(false);
                 Store.SetParentAndName(MountId, row.NodeId, newParentId, newName);
@@ -859,9 +929,11 @@ internal sealed partial class MountEngine
         var kept = new List<string>();
         foreach (var row in subtree)
         {
-            if (row.State == NodeState.Collided || !paths.TryGetValue(row.NodeId, out var path) || _rules.IsIgnored(path))
+            if (row.State == NodeState.Collided || !Store.IsShown(MountId, row.NodeId)
+                || !paths.TryGetValue(row.NodeId, out var path) || _rules.IsIgnored(path))
             {
-                // A collided node has nothing on disk: what is at its path belongs to its sibling.
+                // A collided node has nothing on disk: what is at its path belongs to its sibling. A node never shown
+                // has none either, and the same path may now hold another node's file.
                 continue;
             }
 

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using Drive.Contracts;
 using Drive.Contracts.Nodes;
@@ -228,6 +229,25 @@ internal sealed partial class MountEngine
         }
     }
 
+    // Paths the platform is refusing to let this engine read, with how many looks were deferred. Warned about once, when the
+    // refusal starts; a path that is read again starts over.
+    private readonly ConcurrentDictionary<string, int> _unreadable = new(StringComparer.Ordinal);
+
+    /// <summary>Notes that <paramref name="path"/> could not be read and returns how long to wait before looking again.</summary>
+    private TimeSpan DeferUnreadable(string path, LocalContentUnreadableException ex)
+    {
+        var attempts = _unreadable.AddOrUpdate(path, 1, (_, n) => n + 1);
+        if (attempts == 1)
+        {
+            _log.LogWarning(
+                ex, "{Path} cannot be read right now; nothing is changed for it and it is looked at again until it can be read.", path);
+        }
+
+        return Backoff.Delay(attempts - 1, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap);
+    }
+
+    private void ReadableAgain(string path) => _unreadable.TryRemove(path, out _);
+
     private async Task RunEventAsync(string path, Func<Task> work, CancellationToken ct)
     {
         try
@@ -239,6 +259,12 @@ internal sealed partial class MountEngine
             }
 
             await StepAsync("reconciled:" + path, ct).ConfigureAwait(false);
+        }
+        catch (LocalContentUnreadableException ex)
+        {
+            // The platform refused the read: nothing is known about the file, so it is neither an edit nor unchanged. It is
+            // looked at again later, as long as the refusal lasts, without using up the attempts a real failure gets.
+            QueuePath(path, DeferUnreadable(path, ex));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

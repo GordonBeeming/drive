@@ -445,8 +445,8 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     /// A folder's content version moves whenever the engine changes what is in it. The system's delete of a folder carries the
     /// version of the folder it last placed on disk; a child the engine added after that makes the delete a stale one, which is
     /// refused (and the system puts the folder back and lists it), instead of taking a child that the person deleting the folder
-    /// could not have seen. The change is not published in the change feed: moving the folder's place in it would put it after
-    /// children the system has not taken yet, and the system learns the new version the next time it reads the folder.
+    /// could not have seen. The catalog moves a folder the working set was already handed to a place after the child, so the
+    /// next working-set request reports its new version; a folder it was never handed keeps its place ahead of its children.
     /// </summary>
     private void TouchFolder(string folderId)
     {
@@ -455,7 +455,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             return;
         }
 
-        _catalog.Update(folderId, r => r with { ContentVersion = "c" + Guid.NewGuid().ToString("N")[..12] });
+        _catalog.TouchFolder(folderId, "c" + Guid.NewGuid().ToString("N")[..12]);
     }
 
     private static string ContentVersionOfHash(string hash) => "h" + hash[..16];
@@ -697,7 +697,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             return (served, counted);
         }
 
-        var hash = await ContentHash.OfFileAsync(source.FilePath, ct).ConfigureAwait(false);
+        var hash = await HashFileAsync(source.FilePath, ct).ConfigureAwait(false);
 
         // Tests use this to let the system start work on the file between the read and its recording.
         AfterObservedRead?.Invoke(row.Id);
@@ -996,7 +996,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         // content, so the bytes are compared once more, as close to the removal as this side can get.
         if (onDisk is { IsDirectory: false, IsDataless: false }
             && !string.Equals(
-                await ContentHash.OfFileAsync(LocalFile(domainPath, placeholder.Path), cancellationToken).ConfigureAwait(false),
+                await HashFileAsync(LocalFile(domainPath, placeholder.Path), cancellationToken).ConfigureAwait(false),
                 row.CleanHash, StringComparison.Ordinal))
         {
             throw new ConcurrentEditException(placeholder.Path);
@@ -1306,7 +1306,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         var diskHasIt = Folder is { } folderPath
             && _fs.Stat(LocalFile(folderPath, path)) is { IsDirectory: false, IsDataless: false } onDisk
             && string.Equals(
-                await ContentHash.OfFileAsync(LocalFile(folderPath, path), cancellationToken).ConfigureAwait(false), hash, StringComparison.Ordinal)
+                await HashFileAsync(LocalFile(folderPath, path), cancellationToken).ConfigureAwait(false), hash, StringComparison.Ordinal)
             && onDisk.Size == source.Size;
         string? discard = null;
         var applied = false;
@@ -1356,6 +1356,39 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         if (row.StagedPath is { } staged)
         {
             TryDelete(staged);
+        }
+    }
+
+    /// <summary>
+    /// Hashes a file in the domain folder. A refusal to read it is reported under the mount-relative path, the name the
+    /// engine knows the file by, not the absolute one; a read that succeeds is what ends a refusal noted for that path.
+    /// </summary>
+    private async Task<string> HashFileAsync(string fullPath, CancellationToken ct)
+    {
+        var root = _domainPath;
+        var relative = root is not null && fullPath.StartsWith(root, StringComparison.Ordinal)
+            ? Path.GetRelativePath(root, fullPath).Replace(Path.DirectorySeparatorChar, '/')
+            : fullPath;
+        try
+        {
+            var hash = await ContentHash.OfFileAsync(fullPath, ct).ConfigureAwait(false);
+            _unreadable.TryRemove(relative, out _);
+            return hash;
+        }
+        catch (LocalContentUnreadableException ex)
+        {
+            throw new LocalContentUnreadableException(relative, ex.InnerException ?? ex);
+        }
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _unreadable = new(StringComparer.Ordinal);
+
+    /// <summary>Warns that a path cannot be read, once for as long as it stays unreadable.</summary>
+    private void NoteUnreadable(string path, LocalContentUnreadableException ex)
+    {
+        if (_unreadable.TryAdd(path, 0))
+        {
+            _log.LogWarning(ex, "{Path} cannot be read right now; it is looked at again until it can be.", path);
         }
     }
 

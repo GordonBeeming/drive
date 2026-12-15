@@ -197,7 +197,7 @@ public sealed partial class FileProviderAdapter
             return Fail(request, WireErrorCodes.Invalid, "The anchor is not known.");
         }
 
-        var batch = _catalog.ChangesSince(since, _options.ChangesPageSize);
+        var batch = _catalog.ChangesSince(since, _options.ChangesPageSize, request.WorkingSet == true);
         return ExtensionReply.Of(new WireReply
         {
             Id = request.Id,
@@ -801,7 +801,7 @@ public sealed partial class FileProviderAdapter
             if (_domainPath is not null && contentMtime is { } delivered
                 && _fs.Stat(LocalFile(_domainPath, path)) is { IsDirectory: false, IsDataless: false } onDisk
                 && (onDisk.ModifiedTicks / (double)TimeSpan.TicksPerSecond) > delivered + 0.002
-                && !string.Equals(await ContentHash.OfFileAsync(LocalFile(_domainPath, path), ct).ConfigureAwait(false), hash, StringComparison.Ordinal))
+                && !string.Equals(await HashFileAsync(LocalFile(_domainPath, path), ct).ConfigureAwait(false), hash, StringComparison.Ordinal))
             {
                 _log.LogDebug("Ignoring a save of {Path} that the folder has since replaced with a newer one.", path);
                 TryDelete(temp);

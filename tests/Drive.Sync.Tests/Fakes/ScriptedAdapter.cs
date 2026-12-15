@@ -48,8 +48,11 @@ public sealed class ScriptedAdapter(IPlatformAdapter inner) : IPlatformAdapter
 
     public bool ReportsAccess => ReportsAccessOverride ?? inner.ReportsAccess;
 
-    public Task UpdatePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken) =>
-        inner.UpdatePlaceholderAsync(spec, cancellationToken);
+    public async Task UpdatePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken)
+    {
+        await BeforeAsync(nameof(UpdatePlaceholderAsync), spec.Path, cancellationToken);
+        await inner.UpdatePlaceholderAsync(spec, cancellationToken);
+    }
 
     public async Task MaterializePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken)
     {
@@ -86,6 +89,7 @@ public sealed class ScriptedAdapter(IPlatformAdapter inner) : IPlatformAdapter
 
     public async Task<Stream> OpenReadAsync(string path, CancellationToken cancellationToken)
     {
+        await BeforeAsync(nameof(OpenReadAsync), path, cancellationToken);
         var stream = await inner.OpenReadAsync(path, cancellationToken);
         return AfterRead is { } after ? new NotifyingStream(stream, () => after(path)) : stream;
     }

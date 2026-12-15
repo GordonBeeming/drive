@@ -533,10 +533,91 @@ internal sealed class ItemCatalog : IDisposable
     }
 
     /// <summary>The changes after <paramref name="since"/>, oldest first, at most <paramref name="limit"/> updated items.</summary>
-    public ChangeBatch ChangesSince(long since, int limit)
+    public ChangeBatch ChangesSince(long since, int limit, bool workingSet = false) =>
+        InTransaction(() => ChangesSinceCore(since, limit, workingSet));
+
+    private const string DeliveredPrefix = "delivered:";
+    private const string HandedPrefix = "handed:";
+
+    /// <summary>
+    /// Notes the folders a working-set reply carries, with the anchor the reply ends at. The reply may never arrive, so
+    /// this alone does not make a folder delivered: <see cref="SettleHanded"/> decides that from the next request.
+    /// </summary>
+    private void RecordHanded(IEnumerable<ItemRow> rows, long anchor)
+    {
+        foreach (var row in rows.Where(r => r.IsDirectory && r.Id != RootId))
+        {
+            SetMeta(HandedPrefix + row.Id, anchor.ToString(CultureInfo.InvariantCulture) + "|" + row.ContentVersion);
+        }
+    }
+
+    /// <summary>
+    /// Reads the working set's next request as its answer to the last reply. A request from that reply's anchor or later
+    /// says the reply arrived: its folders are delivered from here on (kept in the catalog, so a restarted daemon still
+    /// knows), and one touched while the reply was on its way is moved now, so this request reports its new version. A
+    /// request from before the anchor is a retry of a reply that was lost: those folders were never delivered and keep
+    /// their place ahead of their children.
+    /// </summary>
+    private void SettleHanded(long since)
+    {
+        var handed = new List<(string Id, long Anchor, string Version)>();
+        using (var cmd = _db.CreateCommand())
+        {
+            cmd.CommandText = "SELECT key, value FROM meta WHERE key LIKE $a";
+            cmd.Parameters.AddWithValue("$a", HandedPrefix + "%");
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var value = reader.GetString(1);
+                var cut = value.IndexOf('|', StringComparison.Ordinal);
+                if (cut > 0 && long.TryParse(value.AsSpan(0, cut), NumberStyles.None, CultureInfo.InvariantCulture, out var anchor))
+                {
+                    handed.Add((reader.GetString(0)[HandedPrefix.Length..], anchor, value[(cut + 1)..]));
+                }
+            }
+        }
+
+        Execute("DELETE FROM meta WHERE key LIKE $a", HandedPrefix + "%");
+        foreach (var (id, anchor, version) in handed)
+        {
+            if (since < anchor || Get(id) is not { IsDirectory: true } row)
+            {
+                continue;
+            }
+
+            SetMeta(DeliveredPrefix + id, version);
+            if (!string.Equals(row.ContentVersion, version, StringComparison.Ordinal))
+            {
+                Save(row with { ChangeSeq = NextSeq() });
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gives a folder a new content version. A folder the working set is known to hold also gets a new place in the
+    /// feed, after the change that touched it, so the next working-set request reports the new version. A folder it does
+    /// not hold yet keeps its place, ahead of its children: moving it behind them would deliver a child before its parent.
+    /// </summary>
+    public void TouchFolder(string id, string contentVersion) => InTransaction(() =>
+    {
+        if (Get(id) is not { IsDirectory: true } row)
+        {
+            return;
+        }
+
+        var delivered = GetMeta(DeliveredPrefix + id) is not null;
+        Save(row with { ContentVersion = contentVersion, ChangeSeq = delivered ? NextSeq() : row.ChangeSeq });
+    });
+
+    private ChangeBatch ChangesSinceCore(long since, int limit, bool workingSet)
     {
         lock (_gate)
         {
+            if (workingSet)
+            {
+                SettleHanded(since);
+            }
+
             var current = ScalarLong("SELECT value FROM meta WHERE key = 'seq'");
             using var cmd = _db.CreateCommand();
             cmd.CommandText = $"SELECT {Columns} FROM items WHERE change_seq > $since ORDER BY change_seq LIMIT $limit";
@@ -561,6 +642,11 @@ internal sealed class ItemCatalog : IDisposable
                 {
                     deleted.Add(reader.GetString(0));
                 }
+            }
+
+            if (workingSet)
+            {
+                RecordHanded(rows, upTo);
             }
 
             return new ChangeBatch(rows, deleted, upTo, more);
@@ -642,6 +728,8 @@ internal sealed class ItemCatalog : IDisposable
             foreach (var row in rows)
             {
                 Execute("DELETE FROM items WHERE id = $a", row.Id);
+                Execute("DELETE FROM meta WHERE key = $a", DeliveredPrefix + row.Id);
+                Execute("DELETE FROM meta WHERE key = $a", HandedPrefix + row.Id);
                 if (tombstone)
                 {
                     Execute("INSERT INTO tombstones (id, seq) VALUES ($a, $b)", row.Id, seq);

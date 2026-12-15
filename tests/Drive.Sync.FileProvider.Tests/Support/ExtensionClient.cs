@@ -49,8 +49,9 @@ internal sealed class ExtensionClient(string socketPath, string domain)
     public async Task<string> AnchorAsync() =>
         (await OkAsync(new WireRequest { Op = WireOps.Changes })).Anchor ?? throw new InvalidDataException("No anchor.");
 
-    public Task<WireReply> ChangesAsync(string since) =>
-        OkAsync(new WireRequest { Op = WireOps.Changes, Since = since });
+    /// <summary>Asks for changes; <paramref name="workingSet"/> is what the working-set enumerator sets and a container enumerator does not.</summary>
+    public Task<WireReply> ChangesAsync(string since, bool workingSet = false) =>
+        OkAsync(new WireRequest { Op = WireOps.Changes, Since = since, WorkingSet = workingSet ? true : null });
 
     public async Task<WireItem> CreateAsync(string parent, string name, byte[]? content, bool mayExist = false)
     {

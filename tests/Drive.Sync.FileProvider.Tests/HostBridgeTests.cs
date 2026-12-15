@@ -110,16 +110,16 @@ public sealed class HostBridgeTests : IAsyncLifetime
         await Wait.UntilAsync(() => File.Exists(supervised), "the helper socket");
         await socket.ConnectAsync(new UnixDomainSocketEndPoint(supervised));
         var stream = new NetworkStream(socket, ownsSocket: false);
-        await WireFraming.WriteHeaderAsync(stream, new HelperRequest { Id = 0, Op = HelperOps.Hello }, HelperJsonContext.Default.HelperRequest, CancellationToken.None);
-
         HelperReply? greeting = null;
         try
         {
+            await WireFraming.WriteHeaderAsync(stream, new HelperRequest { Id = 0, Op = HelperOps.Hello }, HelperJsonContext.Default.HelperRequest, CancellationToken.None);
             greeting = await WireFraming.ReadHeaderAsync(stream, HelperJsonContext.Default.HelperReply, CancellationToken.None);
         }
         catch (IOException)
         {
-            // The daemon closed the connection before saying anything, which is the refusal.
+            // The daemon closed the connection before saying anything, which is the refusal. It can close before the hello
+            // is even written, and the write then fails the same way the read would.
         }
 
         Assert.Null(greeting);

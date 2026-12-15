@@ -461,6 +461,77 @@ public sealed class FakeDriveServer
         }
     }
 
+    /// <summary>Creates a file node that has no committed version yet, as the server does when another client starts an upload.</summary>
+    public void SeedUncommittedFile(MountId mount, string path, DeviceId? device = null)
+    {
+        lock (_gate)
+        {
+            var m = _mounts[mount];
+            var actor = device ?? DeviceId.From(Guid.Empty);
+            var parent = m.Nodes[m.RootId];
+            var segments = path.Split('/');
+            for (var i = 0; i < segments.Length - 1; i++)
+            {
+                parent = m.EnsureFolder(parent, segments[i], actor);
+            }
+
+            var node = new FakeNode(NodeId.New(), parent.Id, segments[^1], NodeKind.File) { CreatedBy = actor };
+            m.Nodes[node.Id] = node;
+            m.Append(ChangeKind.NodeCreated, actor, node.Id, parent.Id, node.Name, NodeKind.File, null, null);
+        }
+    }
+
+    /// <summary>Renames or moves a node as another client would; the new folder is created when it is missing.</summary>
+    public void RenameNode(MountId mount, string path, string newPath)
+    {
+        lock (_gate)
+        {
+            var m = _mounts[mount];
+            var actor = DeviceId.From(Guid.Empty);
+            var node = FindNodeLocked(m, path) ?? throw new InvalidOperationException($"No node at {path}.");
+            var parent = m.Nodes[m.RootId];
+            var segments = newPath.Split('/');
+            for (var i = 0; i < segments.Length - 1; i++)
+            {
+                parent = m.EnsureFolder(parent, segments[i], actor);
+            }
+
+            node.ParentId = parent.Id;
+            node.Name = segments[^1];
+            m.Append(ChangeKind.NodeUpdated, actor, node.Id, parent.Id, node.Name, null, null, null);
+        }
+    }
+
+    /// <summary>Deletes a node as another client would.</summary>
+    public void DeleteNode(MountId mount, string path)
+    {
+        lock (_gate)
+        {
+            var m = _mounts[mount];
+            var node = FindNodeLocked(m, path) ?? throw new InvalidOperationException($"No node at {path}.");
+            m.Nodes.Remove(node.Id);
+            m.Leases.Remove(node.Id);
+            m.Append(ChangeKind.NodeDeleted, DeviceId.From(Guid.Empty), node.Id, null, null, null, null, null);
+        }
+    }
+
+    private static FakeNode? FindNodeLocked(FakeMount m, string path)
+    {
+        var current = m.Nodes[m.RootId];
+        foreach (var segment in path.Split('/'))
+        {
+            var found = m.Nodes.Values.FirstOrDefault(n => n.ParentId == current.Id && n.Name == segment);
+            if (found is null)
+            {
+                return null;
+            }
+
+            current = found;
+        }
+
+        return current;
+    }
+
     /// <summary>Creates or replaces a file as if another client had uploaded it.</summary>
     public async Task SeedFileAsync(MountId mount, string path, byte[] content, DeviceId? device = null)
     {

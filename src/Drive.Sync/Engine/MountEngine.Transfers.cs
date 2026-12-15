@@ -421,9 +421,10 @@ internal sealed partial class MountEngine
         }
 
         // Waiting is not failing: being offline, being throttled, being signed out and a file another device is
-        // uploading all end by themselves, so none of them uses up an attempt.
+        // uploading all end by themselves, so none of them uses up an attempt. Nor does a file the platform will not let
+        // be read yet: nothing is known about it, so the upload has not failed.
         var retryable = Failure.IsOffline(ex) || ex is PendingUploadException || unauthorized || Failure.IsRateLimited(ex)
-            || ex is DriveApiException { Code: ErrorCodes.PendingUpload };
+            || ex is DriveApiException { Code: ErrorCodes.PendingUpload } || ex is LocalContentUnreadableException;
         var giveUp = Failure.IsPermanent(ex) || (!retryable && transfer.Attempts + 1 >= _ctx.Options.MaxAttempts);
 
         if (giveUp)
@@ -439,7 +440,16 @@ internal sealed partial class MountEngine
                 delay = asked;
             }
 
-            _log.LogWarning(ex, "Transfer {Kind} for node {Node} failed; retrying in {Delay}.", transfer.Kind, transfer.NodeId, delay);
+            if (ex is LocalContentUnreadableException unreadable)
+            {
+                // Warned about once per path, and waits longer the longer the refusal lasts.
+                delay = DeferUnreadable(Store.GetPath(MountId, transfer.NodeId) ?? unreadable.Path, unreadable);
+            }
+            else
+            {
+                _log.LogWarning(ex, "Transfer {Kind} for node {Node} failed; retrying in {Delay}.", transfer.Kind, transfer.NodeId, delay);
+            }
+
             Store.Retry(transfer, _ctx.NowMs + (long)delay.TotalMilliseconds, countAttempt: !retryable, reason);
         }
 

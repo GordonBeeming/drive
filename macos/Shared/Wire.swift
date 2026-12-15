@@ -60,6 +60,9 @@ public struct WireRequest: Codable, Sendable {
     public var cursor: String?
     public var limit: Int?
     public var since: String?
+    /// On changes: true from the working-set enumerator, whose reply the system ingests. Container enumerators filter the
+    /// same feed down to their folder, so what they receive says nothing about what the system holds.
+    public var workingSet: Bool?
     public var baseContentVersion: String?
     public var baseMetaVersion: String?
     public var mtime: Double?

@@ -182,6 +182,9 @@ enum Helper {
             let taken = try await NSFileProviderManager.domains().contains { $0.displayName == wanted }
             let shown = taken ? "\(wanted) (\(identifier.prefix(8)))" : wanted
             let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(identifier), displayName: shown)
+            // The extension has no trash to enumerate, so the system must not be told it can sync one. The setting is read
+            // when the domain is registered; a domain registered without it keeps the old one until it is added again.
+            domain.supportsSyncingTrash = false
             try await NSFileProviderManager.add(domain)
         }
         let manager = try await manager(for: identifier)

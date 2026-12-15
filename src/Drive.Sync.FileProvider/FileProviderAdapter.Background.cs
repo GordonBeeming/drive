@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Drive.Contracts;
 using Drive.Sync.FileProvider.Catalog;
 using Drive.Sync.FileProvider.Host;
@@ -308,6 +309,14 @@ public sealed partial class FileProviderAdapter
         {
             await OnWatchedPathAsync(path, ct).ConfigureAwait(false);
         }
+        catch (LocalContentUnreadableException ex)
+        {
+            // The system is refusing this folder for now. Nothing is known about the file, so it is not reported as edited;
+            // it is looked at again on the next polls for as long as the refusal lasts.
+            NoteUnreadable(path, ex);
+            _tracked.TryRemove(path, out _);
+            TrackSoon(path);
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _log.LogWarning(ex, "Could not look at {Path} after a change.", path);
@@ -368,7 +377,16 @@ public sealed partial class FileProviderAdapter
                     continue;
                 }
 
-                await RegisterFoundAsync(domainPath, folder, entry, childPath, found, sink, ct).ConfigureAwait(false);
+                try
+                {
+                    await RegisterFoundAsync(domainPath, folder, entry, childPath, found, sink, ct).ConfigureAwait(false);
+                }
+                catch (LocalContentUnreadableException ex)
+                {
+                    // Not registered: a file that cannot be read cannot be told from a new one. The folder is read again.
+                    NoteUnreadable(childPath, ex);
+                    settled = false;
+                }
             }
 
             if (settled)
@@ -449,7 +467,7 @@ public sealed partial class FileProviderAdapter
 
         if (!info.IsDirectory)
         {
-            var hash = await ContentHash.OfFileAsync(LocalFile(domainPath, path), ct).ConfigureAwait(false);
+            var hash = await HashFileAsync(LocalFile(domainPath, path), ct).ConfigureAwait(false);
             row = row with
             {
                 ContentVersion = ContentVersionOfHash(hash),
@@ -530,7 +548,7 @@ public sealed partial class FileProviderAdapter
     private async Task CheckAgainstPendingAsync(ItemRow row, string full, DomainFileInfo info, string path, CancellationToken ct)
     {
         var epoch = SystemEpochOf(row.Id);
-        var diskHash = await ContentHash.OfFileAsync(full, ct).ConfigureAwait(false);
+        var diskHash = await HashFileAsync(full, ct).ConfigureAwait(false);
         if (!StillAsSeen(new Source(full, info.Size, info.ModifiedTicks)))
         {
             // Read while the file was changing under the read: not a save, and the next pass looks at it again.
