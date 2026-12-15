@@ -204,4 +204,62 @@ public sealed class StateStoreTests : IDisposable
 
         Assert.NotNull(reopened.FindByNameKey(mount, parent, "OLD.TXT", "other.txt", NodeId.New()));
     }
+
+    private const string ComposedName = "caf\u00E9.txt";
+    private const string DecomposedName = "cafe\u0301.txt";
+
+    private static (MountId Mount, NodeId Root) SeedRoot(StateStore store)
+    {
+        var mount = MountId.New();
+        var root = NodeId.New();
+        store.UpsertNode(new NodeRow(mount, root, null, string.Empty, NodeKind.Folder, null, 0, default, 0, NodeState.Hot, true, 0, 0, null));
+        return (mount, root);
+    }
+
+    [Fact]
+    public void A_child_stored_decomposed_is_found_by_its_composed_name_and_by_path()
+    {
+        using var store = StateStore.Open(DbPath);
+        var (mount, root) = SeedRoot(store);
+        var id = NodeId.New();
+        store.UpsertNode(new NodeRow(mount, id, root, DecomposedName, NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null));
+
+        Assert.Equal(id, store.FindChild(mount, root, ComposedName)?.NodeId);
+        Assert.Equal(id, store.FindByPath(mount, root, ComposedName)?.NodeId);
+    }
+
+    [Fact]
+    public void A_child_stored_composed_is_found_by_its_decomposed_name()
+    {
+        using var store = StateStore.Open(DbPath);
+        var (mount, root) = SeedRoot(store);
+        var id = NodeId.New();
+        store.UpsertNode(new NodeRow(mount, id, root, ComposedName, NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null));
+
+        Assert.Equal(id, store.FindChild(mount, root, DecomposedName)?.NodeId);
+    }
+
+    [Fact]
+    public void A_name_that_differs_only_in_case_is_still_another_name()
+    {
+        using var store = StateStore.Open(DbPath);
+        var (mount, root) = SeedRoot(store);
+        store.UpsertNode(new NodeRow(mount, NodeId.New(), root, ComposedName, NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null));
+
+        Assert.Null(store.FindChild(mount, root, "CAF\u00C9.txt"));
+    }
+
+    [Fact]
+    public void When_both_spellings_are_stored_each_is_found_as_itself()
+    {
+        using var store = StateStore.Open(DbPath);
+        var (mount, root) = SeedRoot(store);
+        var composed = NodeId.New();
+        var decomposed = NodeId.New();
+        store.UpsertNode(new NodeRow(mount, composed, root, ComposedName, NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null));
+        store.UpsertNode(new NodeRow(mount, decomposed, root, DecomposedName, NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null));
+
+        Assert.Equal(composed, store.FindChild(mount, root, ComposedName)?.NodeId);
+        Assert.Equal(decomposed, store.FindChild(mount, root, DecomposedName)?.NodeId);
+    }
 }

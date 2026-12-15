@@ -1,4 +1,5 @@
 using System.Globalization;
+using Drive.Contracts;
 using Microsoft.Data.Sqlite;
 
 namespace Drive.Sync.FileProvider.Catalog;
@@ -313,8 +314,17 @@ internal sealed class ItemCatalog : IDisposable
 
     public ItemRow? Get(string id) => QueryOne($"SELECT {Columns} FROM items WHERE id = $a", id);
 
+    /// <summary>
+    /// The child with this name in either Unicode spelling: the system hands names out decomposed while a folder on
+    /// disk and a typed path are composed, and both are one file. When two rows hold the two spellings, the one the
+    /// engine owns (it has an engine id) is returned, then the exact spelling, so the row that owns the node is never
+    /// the one that is passed over.
+    /// </summary>
     public ItemRow? FindChild(string parentId, string name) =>
-        QueryOne($"SELECT {Columns} FROM items WHERE parent = $a AND name = $b AND id <> 'root'", parentId, name);
+        QueryOne(
+            $"SELECT {Columns} FROM items WHERE parent = $a AND name IN ($b, $c, $d) AND id <> 'root' "
+            + "ORDER BY (engine_id IS NOT NULL) DESC, (name = $b) DESC, id LIMIT 1",
+            parentId, name, NameForms.Composed(name), NameForms.Decomposed(name));
 
     public ItemRow? FindByEngineId(string engineId) => QueryOne($"SELECT {Columns} FROM items WHERE engine_id = $a", engineId);
 

@@ -118,4 +118,28 @@ public sealed class CatalogTests : IDisposable
 
         Assert.False(again.WasCreated);
     }
+
+    [Fact]
+    public void A_child_is_found_under_either_spelling_of_its_name()
+    {
+        _catalog.Save(Row("a", "caf\u00E9.txt"));
+        _catalog.Save(Row("b", "nai\u0308ve.txt"));
+
+        Assert.Equal("a", _catalog.FindChild(ItemCatalog.RootId, "cafe\u0301.txt")?.Id);
+        Assert.Equal("b", _catalog.FindChild(ItemCatalog.RootId, "na\u00EFve.txt")?.Id);
+        Assert.Equal("a", _catalog.FindByPath("cafe\u0301.txt")?.Id);
+        Assert.Null(_catalog.FindChild(ItemCatalog.RootId, "CAF\u00C9.txt"));
+    }
+
+    [Fact]
+    public void When_both_spellings_are_stored_the_row_the_engine_owns_is_the_one_found()
+    {
+        // The unconfirmed row is saved first and has the exact spelling asked for, so the preference for the engine's row is what decides.
+        _catalog.Save(Row("owner", "cafe\u0301.txt") with { EngineId = "node-1" });
+        _catalog.Save(Row("stray", "caf\u00E9.txt"));
+
+        Assert.Equal("owner", _catalog.FindChild(ItemCatalog.RootId, "caf\u00E9.txt")?.Id);
+        Assert.Equal("owner", _catalog.FindChild(ItemCatalog.RootId, "cafe\u0301.txt")?.Id);
+        Assert.NotNull(_catalog.Get("stray"));
+    }
 }

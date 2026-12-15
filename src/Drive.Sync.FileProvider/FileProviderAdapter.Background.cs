@@ -1,3 +1,4 @@
+using Drive.Contracts;
 using Drive.Sync.FileProvider.Catalog;
 using Drive.Sync.FileProvider.Host;
 using Drive.Sync.FileProvider.Native;
@@ -345,8 +346,11 @@ public sealed partial class FileProviderAdapter
             }
 
             var settled = true;
-            foreach (var entry in EnumerateNames(full))
+            foreach (var listed in EnumerateNames(full))
             {
+                // The folder lists a name in whatever form it was made in; the catalog and the engine know it composed, and
+                // the file system resolves either spelling to the same file.
+                var entry = NameForms.Composed(listed);
                 if (_catalog.FindChild(folder.Id, entry) is not null)
                 {
                     continue;

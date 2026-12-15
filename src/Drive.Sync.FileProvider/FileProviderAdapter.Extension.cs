@@ -1,4 +1,5 @@
 using System.Net.Sockets;
+using Drive.Contracts;
 using Drive.Sync.FileProvider.Catalog;
 using Drive.Sync.FileProvider.Wire;
 using Drive.Sync.Platform;
@@ -64,6 +65,14 @@ public sealed partial class FileProviderAdapter
     private async Task<ExtensionReply> HandleCoreAsync(WireRequest request, Stream payload, CancellationToken ct)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
+
+        // The system hands names out decomposed; every name is folded to the composed form here, where it enters, so the
+        // catalog, the engine and the server see one spelling (create, rename, recreate-from-edit all read this field).
+        if (request.Name is { } incoming)
+        {
+            request.Name = NameForms.Composed(incoming);
+        }
+
         try
         {
             return request.Op switch

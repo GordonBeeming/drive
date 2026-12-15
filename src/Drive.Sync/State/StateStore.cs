@@ -287,9 +287,12 @@ internal sealed class StateStore : IDisposable
     {
         lock (_gate)
         {
+            // A name stored decomposed (macOS) must be found by its composed spelling and the reverse; the exact spelling wins
+            // when both are stored, so a row that was never folded is not shadowed by a later one.
             using var cmd = Command(
-                $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND parent_id = @p AND name = @name",
-                ("m", mountId), ("p", parentId), ("name", name));
+                $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND parent_id = @p AND name IN (@name, @nfc, @nfd) "
+                + "ORDER BY (name = @name) DESC, node_id LIMIT 1",
+                ("m", mountId), ("p", parentId), ("name", name), ("nfc", NameForms.Composed(name)), ("nfd", NameForms.Decomposed(name)));
             using var reader = cmd.ExecuteReader();
             return reader.Read() ? ReadNode(reader) : null;
         }

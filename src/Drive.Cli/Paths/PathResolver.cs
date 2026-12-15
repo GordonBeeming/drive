@@ -79,7 +79,7 @@ internal sealed class PathResolver(IDriveApi api)
             var page = await api.ListChildrenAsync(folder, cursor, DriveLimits.PageSize, cancellationToken).ConfigureAwait(false);
             foreach (var item in page.Items)
             {
-                if (string.Equals(item.Name, name, StringComparison.Ordinal))
+                if (NameForms.SameName(item.Name, name))
                 {
                     return item;
                 }
