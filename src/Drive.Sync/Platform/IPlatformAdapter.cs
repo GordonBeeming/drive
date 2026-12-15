@@ -350,6 +350,33 @@ public sealed class ConcurrentEditException : IOException
 }
 
 /// <summary>
+/// Thrown when the platform refuses to let a local file be read (the system can refuse the daemon a domain's folder for
+/// minutes at a time). It says nothing about the content: the file is neither edited nor unchanged, so the caller must
+/// not decide anything from it, only look again later.
+/// </summary>
+public sealed class LocalContentUnreadableException : IOException
+{
+    /// <summary>Creates the exception for <paramref name="path"/>.</summary>
+    public LocalContentUnreadableException(string path, Exception inner)
+        : base($"'{path}' cannot be read right now: {inner.Message}", inner)
+    {
+        Path = path;
+    }
+
+    /// <summary>The path as the caller named it.</summary>
+    public string Path { get; }
+
+    /// <summary>
+    /// Whether <paramref name="ex"/> is the platform refusing access, as opposed to a file that is missing or busy. On Unix
+    /// the refusal arrives as <see cref="UnauthorizedAccessException"/>, or as an <see cref="IOException"/> carrying
+    /// EPERM (1) or EACCES (13).
+    /// </summary>
+    public static bool IsRefusal(Exception ex) =>
+        ex is UnauthorizedAccessException
+        || (ex is IOException and not (FileNotFoundException or DirectoryNotFoundException or ConcurrentEditException) && ex.HResult is 1 or 13);
+}
+
+/// <summary>
 /// Thrown when a cold file is opened while another device has declared an upload for it. The placeholder stays
 /// cold; the adapter should fail the open with a clear message and the user can retry once the upload commits.
 /// </summary>

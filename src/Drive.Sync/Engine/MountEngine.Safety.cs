@@ -548,7 +548,8 @@ internal sealed partial class MountEngine
     {
         foreach (var row in subtree)
         {
-            if (row.State == NodeState.Collided || Store.GetPath(MountId, row.NodeId) is not { } path || _rules.IsIgnored(path))
+            if (row.State == NodeState.Collided || !Store.IsShown(MountId, row.NodeId)
+                || Store.GetPath(MountId, row.NodeId) is not { } path || _rules.IsIgnored(path))
             {
                 continue;
             }
@@ -588,6 +589,12 @@ internal sealed partial class MountEngine
             if (Store.GetNode(MountId, listed.NodeId) is not { } row || Store.IsShown(MountId, row.NodeId)
                 || row.State == NodeState.Collided || Store.GetPath(MountId, row.NodeId) is not { } path || _rules.IsIgnored(path))
             {
+                continue;
+            }
+
+            if (row.Kind == NodeKind.File && row.VersionNumber == 0)
+            {
+                // No committed version yet: there is no content to show, and the first version shows it.
                 continue;
             }
 

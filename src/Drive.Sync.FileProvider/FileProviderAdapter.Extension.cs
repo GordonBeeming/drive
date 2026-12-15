@@ -197,6 +197,7 @@ public sealed partial class FileProviderAdapter
             return Fail(request, WireErrorCodes.Invalid, "The anchor is not known.");
         }
 
+        NoteSystemAnchor(since);
         var batch = _catalog.ChangesSince(since, _options.ChangesPageSize);
         return ExtensionReply.Of(new WireReply
         {

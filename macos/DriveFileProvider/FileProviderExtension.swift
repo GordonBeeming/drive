@@ -72,6 +72,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
               request: NSFileProviderRequest,
               completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
+        if identifier == .trashContainer {
+            // The trash is not synced, so the daemon has no such item to look up.
+            completionHandler(nil, CocoaError(.featureUnsupported))
+            progress.completedUnitCount = 1
+            return progress
+        }
         run("item", item: identifier.rawValue, progress, fail: { completionHandler(nil, $0) }) {
             var wire = DaemonClient.makeRequest(.stat)
             wire.item = DriveItem.wireID(for: identifier)
@@ -85,7 +91,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
                     request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
         if containerItemIdentifier == .trashContainer {
-            throw NSFileProviderError(.noSuchItem)
+            throw CocoaError(.featureUnsupported)
         }
         return DriveEnumerator(container: containerItemIdentifier, domain: domain.identifier.rawValue)
     }

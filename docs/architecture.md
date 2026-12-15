@@ -35,7 +35,10 @@ normalisation the way macOS and the API do, which invariant mode silently turns 
 macOS; the `libicu` package on Linux), and the daemon refuses to start where normalisation does not work.
 
 All sync logic lives in the .NET daemon so Windows and Linux adapters are later additions, not
-rewrites. The Swift extension only translates File Provider callbacks into requests on a Unix socket.
+rewrites. The Swift extension only translates File Provider callbacks into requests on a Unix socket. The domain does
+not advertise Trash syncing (`supportsSyncingTrash = false`), and the extension answers the trash container with
+"feature unsupported" without asking the daemon; a domain registered before that setting keeps the old one until it is
+removed and added again.
 
 ## Vocabulary
 
@@ -75,6 +78,12 @@ is `400 limit_exceeded`.
   still serving during a deploy, with no feed entry or upload session left to name it) goes to the first device that
   declares an upload for it while nobody holds a live lease: it brings the content, so nothing empty is handed out. The
   cutover step records makers again on every deploy, after the older revision has stopped.
+- A file appears on another device when its first version commits, never before. Until then the node is recorded but
+  not put on disk (it is stored as not shown, which survives a restart), so nothing opens it as an empty file; a rename,
+  move or delete of the node in that time is applied to the record alone. A committed empty file is shown like any other.
+  Folders appear at once. A refusal by the platform to let a local file be read (a new File Provider domain can refuse the
+  daemon its folder for minutes) is not an edit and not a deletion: the file is looked at again with backoff, nothing is
+  evicted or kept as a conflict copy because of it, and it is warned about once per path while it lasts.
 - A device that edited without the lease keeps its copy beside the file as `<name> (conflict <device> <date>)` and uploads it as a new file. The only copy of an edit is never destroyed.
 - A lease is never trusted from local state: a write always asks the server first. A declare whose answer shows that
   the lease passed through another device since this device's last grant (the answer names the previous holder, or

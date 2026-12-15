@@ -442,11 +442,27 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private static string ContentVersionOf(long serverVersion) => "s" + serverVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
     /// <summary>
+    /// The newest change sequence the system has said it holds: the anchor of its latest request for changes. A row at or
+    /// below it is known to the system; one above it may not be yet.
+    /// </summary>
+    private long _systemAnchorSeq;
+
+    private void NoteSystemAnchor(long seq)
+    {
+        long seen;
+        while ((seen = Interlocked.Read(ref _systemAnchorSeq)) < seq && Interlocked.CompareExchange(ref _systemAnchorSeq, seq, seen) != seen)
+        {
+        }
+    }
+
+    /// <summary>
     /// A folder's content version moves whenever the engine changes what is in it. The system's delete of a folder carries the
     /// version of the folder it last placed on disk; a child the engine added after that makes the delete a stale one, which is
     /// refused (and the system puts the folder back and lists it), instead of taking a child that the person deleting the folder
-    /// could not have seen. The change is not published in the change feed: moving the folder's place in it would put it after
-    /// children the system has not taken yet, and the system learns the new version the next time it reads the folder.
+    /// could not have seen. A folder the system already holds gets a new place in the change feed, after the child that touched
+    /// it, so the system learns the new version with the child. A folder the system has not taken yet keeps its place: the system
+    /// reads it with its current version when it gets to it, and moving it behind its children would deliver them before their
+    /// parent.
     /// </summary>
     private void TouchFolder(string folderId)
     {
@@ -455,7 +471,12 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             return;
         }
 
-        _catalog.Update(folderId, r => r with { ContentVersion = "c" + Guid.NewGuid().ToString("N")[..12] });
+        var known = Interlocked.Read(ref _systemAnchorSeq);
+        _catalog.Update(folderId, r => r with
+        {
+            ContentVersion = "c" + Guid.NewGuid().ToString("N")[..12],
+            ChangeSeq = r.ChangeSeq != 0 && r.ChangeSeq <= known ? _catalog.NextSeq() : r.ChangeSeq,
+        });
     }
 
     private static string ContentVersionOfHash(string hash) => "h" + hash[..16];
@@ -1356,6 +1377,17 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         if (row.StagedPath is { } staged)
         {
             TryDelete(staged);
+        }
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _unreadable = new(StringComparer.Ordinal);
+
+    /// <summary>Warns that a path cannot be read, once for as long as it stays unreadable.</summary>
+    private void NoteUnreadable(string path, LocalContentUnreadableException ex)
+    {
+        if (_unreadable.TryAdd(path, 0))
+        {
+            _log.LogWarning(ex, "{Path} cannot be read right now; it is looked at again until it can be.", path);
         }
     }
 

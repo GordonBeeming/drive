@@ -115,8 +115,20 @@ public sealed class TwoDeviceTests : IAsyncLifetime
         Assert.Equal(edited, _b.Read("doc.bin"));
     }
 
+    /// <summary>
+    /// What a device upgraded from an earlier revision holds: that revision put an empty placeholder on disk for a node
+    /// whose first version had not committed, and recorded it as shown.
+    /// </summary>
+    private async Task GiveLegacyEmptyPlaceholderAsync(TestDevice device, string path, Drive.Contracts.NodeId id)
+    {
+        await TestDevice.EventuallyAsync(() => device.StateOf(path) == "placeholder", $"{device.Name} to know {path}");
+        await (device.Adapters?.Latest ?? throw new InvalidOperationException("No adapter."))
+            .MaterializePlaceholderAsync(new PlaceholderSpec(path, Drive.Contracts.Nodes.NodeKind.File, 0, 0, id), CancellationToken.None);
+        device.Daemon.EngineFor(_mount.Id.ToString()).Store.SetShown(_mount.Id, id, true);
+    }
+
     [Fact]
-    public async Task A_new_file_shown_before_its_first_version_is_never_opened_as_an_empty_file()
+    public async Task A_new_file_that_is_not_committed_yet_is_not_shown_and_never_opened_as_an_empty_file()
     {
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var blocked = 0;
@@ -133,18 +145,19 @@ public sealed class TwoDeviceTests : IAsyncLifetime
         _a.Write("fresh.txt", content);
         await TestDevice.EventuallyAsync(() => Volatile.Read(ref blocked) > 0, "a to declare and start committing");
 
-        // b knows the node from its creation and has no version for it yet.
-        await TestDevice.EventuallyAsync(() => StateOf(_b, "fresh.txt") == "placeholder", "the placeholder on b");
+        // b knows the node from its creation and has no version for it yet: it is recorded, not put on disk.
+        await TestDevice.EventuallyAsync(() => StateOf(_b, "fresh.txt") == "placeholder", "the node on b");
         var shown = _b.Daemon.GetStatus(null, _b.PathOf("fresh.txt")).Path;
         Assert.Equal(0, shown?.Version);
         Assert.Equal(0, shown?.Size);
+        Assert.False(_b.Exists("fresh.txt"));
 
         // The node was made together with a's declared lease, so an open on b is told to wait, not handed an empty file.
         var refused = await Assert.ThrowsAsync<PendingUploadException>(
             () => _b.Daemon.PullAsync(null, _b.PathOf("fresh.txt"), true, CancellationToken.None));
         Assert.Equal("fresh.txt", refused.Path);
         Assert.Equal("placeholder", StateOf(_b, "fresh.txt"));
-        Assert.Equal(0, _b.LengthOf("fresh.txt"));
+        Assert.False(_b.Exists("fresh.txt"));
         Assert.Equal(_a.Id, _server.LeaseHolder(_mount.Id, "fresh.txt"));
 
         gate.SetResult();
@@ -163,13 +176,13 @@ public sealed class TwoDeviceTests : IAsyncLifetime
         var node = await maker.CreateNodeAsync(
             _mount.Id, new Drive.Contracts.Nodes.CreateNodeRequest(Drive.Contracts.NodeId.New(), _mount.RootNodeId, "unsent.txt", Drive.Contracts.Nodes.NodeKind.File),
             CancellationToken.None);
-        await TestDevice.EventuallyAsync(() => StateOf(_b, "unsent.txt") == "placeholder", "the placeholder on b");
+        await TestDevice.EventuallyAsync(() => StateOf(_b, "unsent.txt") == "placeholder", "the node on b");
 
         var refused = await Assert.ThrowsAsync<PendingUploadException>(
             () => _b.Daemon.PullAsync(null, _b.PathOf("unsent.txt"), true, CancellationToken.None));
         Assert.Equal("unsent.txt", refused.Path);
         Assert.Equal("placeholder", StateOf(_b, "unsent.txt"));
-        Assert.Equal(0, _b.LengthOf("unsent.txt"));
+        Assert.False(_b.Exists("unsent.txt"));
         Assert.Null(_server.LeaseHolder(_mount.Id, "unsent.txt"));
 
         // Its maker is still granted it, to upload what it holds.
@@ -184,7 +197,7 @@ public sealed class TwoDeviceTests : IAsyncLifetime
         var node = await maker.CreateNodeAsync(
             _mount.Id, new Drive.Contracts.Nodes.CreateNodeRequest(Drive.Contracts.NodeId.New(), _mount.RootNodeId, "held.txt", Drive.Contracts.Nodes.NodeKind.File),
             CancellationToken.None);
-        await TestDevice.EventuallyAsync(() => StateOf(_b, "held.txt") == "placeholder", "the placeholder on b");
+        await GiveLegacyEmptyPlaceholderAsync(_b, "held.txt", node.Id);
 
         // Under the old rules b was given the lease and an empty copy; the upgrade then recorded the maker.
         _server.WithNode(node.Id, (_, n) => n.CreatedBy = _b.Id);
@@ -219,7 +232,7 @@ public sealed class TwoDeviceTests : IAsyncLifetime
         var node = await maker.CreateNodeAsync(
             _mount.Id, new Drive.Contracts.Nodes.CreateNodeRequest(Drive.Contracts.NodeId.New(), _mount.RootNodeId, "inflight.txt", Drive.Contracts.Nodes.NodeKind.File),
             CancellationToken.None);
-        await TestDevice.EventuallyAsync(() => StateOf(_b, "inflight.txt") == "placeholder", "the placeholder on b");
+        await GiveLegacyEmptyPlaceholderAsync(_b, "inflight.txt", node.Id);
         _server.WithNode(node.Id, (_, n) => n.CreatedBy = _b.Id);
         await _b.Daemon.PullAsync(null, _b.PathOf("inflight.txt"), true, CancellationToken.None);
         _server.WithNode(node.Id, (_, n) => n.CreatedBy = makerId);
@@ -258,7 +271,7 @@ public sealed class TwoDeviceTests : IAsyncLifetime
         var node = await maker.CreateNodeAsync(
             _mount.Id, new Drive.Contracts.Nodes.CreateNodeRequest(Drive.Contracts.NodeId.New(), _mount.RootNodeId, "reset.txt", Drive.Contracts.Nodes.NodeKind.File),
             CancellationToken.None);
-        await TestDevice.EventuallyAsync(() => StateOf(_b, "reset.txt") == "placeholder", "the placeholder on b");
+        await GiveLegacyEmptyPlaceholderAsync(_b, "reset.txt", node.Id);
         _server.WithNode(node.Id, (_, n) => n.CreatedBy = _b.Id);
         await _b.Daemon.PullAsync(null, _b.PathOf("reset.txt"), true, CancellationToken.None);
         _server.WithNode(node.Id, (_, n) => n.CreatedBy = makerId);
@@ -303,13 +316,13 @@ public sealed class TwoDeviceTests : IAsyncLifetime
         await maker.CreateNodeAsync(
             _mount.Id, new Drive.Contracts.Nodes.CreateNodeRequest(Drive.Contracts.NodeId.New(), _mount.RootNodeId, "unsent.txt", Drive.Contracts.Nodes.NodeKind.File),
             CancellationToken.None);
-        await TestDevice.EventuallyAsync(() => reader.StateOf("unsent.txt") == "placeholder", "the placeholder on the reader");
+        await TestDevice.EventuallyAsync(() => reader.StateOf("unsent.txt") == "placeholder", "the node on the reader");
 
         var refused = await Assert.ThrowsAsync<PendingUploadException>(
             () => reader.Daemon.PullAsync(null, reader.PathOf("unsent.txt"), true, CancellationToken.None));
         Assert.Equal("unsent.txt", refused.Path);
         Assert.Equal("placeholder", reader.StateOf("unsent.txt"));
-        Assert.Equal(0, reader.LengthOf("unsent.txt"));
+        Assert.False(reader.Exists("unsent.txt"));
     }
 
     [Fact]

@@ -618,8 +618,9 @@ internal sealed partial class MountEngine
                             folders.Push((child, childPath));
                         }
                     }
-                    else if (child.NodeId == exclude)
+                    else if (child.NodeId == exclude || !Store.IsShown(MountId, child.NodeId))
                     {
+                        // A file still waiting for its first version is not on disk, and has nothing to download.
                         continue;
                     }
                     else if (child.State == NodeState.Placeholder)
@@ -729,6 +730,13 @@ internal sealed partial class MountEngine
                 try
                 {
                     await _adapter.EvictAsync(SpecFor(path, row), ct).ConfigureAwait(false);
+                }
+                catch (LocalContentUnreadableException ex)
+                {
+                    // Cannot be compared with what the server has while the platform refuses the read: not an edit, so
+                    // nothing is evicted and no conflict copy is made. It is looked at again later.
+                    QueuePath(path, DeferUnreadable(path, ex));
+                    return false;
                 }
                 catch (IOException ex)
                 {
