@@ -7,6 +7,9 @@ namespace Drive.Sync.State;
 /// </summary>
 internal static class Schema
 {
+    /// <summary>The index in <see cref="Migrations"/> of the migration that adds the composed name column, which needs its rows filled in.</summary>
+    public const int NameFormMigration = 7;
+
     public static IReadOnlyList<string> Migrations { get; } =
     [
         // 1: initial schema.
@@ -113,6 +116,13 @@ internal static class Schema
         // an ignored folder) is not missing when its path is empty, and is shown once it is no longer ignored.
         """
         ALTER TABLE nodes ADD COLUMN shown INTEGER NOT NULL DEFAULT 1;
+        """,
+
+        // 8: each name in its composed spelling beside the stored one, so a name is found by either spelling, and by any
+        // mix of the two, with an index lookup. Existing rows are filled in as the migration is applied (see StateStore.Migrate).
+        """
+        ALTER TABLE nodes ADD COLUMN name_form TEXT NOT NULL DEFAULT '';
+        CREATE INDEX ix_nodes_name_form ON nodes (mount_id, parent_id, name_form);
         """,
     ];
 }

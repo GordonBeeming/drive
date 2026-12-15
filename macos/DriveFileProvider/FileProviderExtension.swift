@@ -15,28 +15,34 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         self.domain = domain
         self.manager = NSFileProviderManager(for: domain)
         super.init()
-        Self.log.info("init domain=\(domain.identifier.rawValue, privacy: .public)")
+        Self.log.notice("init domain=\(domain.identifier.rawValue, privacy: .public)")
     }
 
     func invalidate() {
-        Self.log.info("invalidate")
+        Self.log.notice("invalidate domain=\(self.domain.identifier.rawValue, privacy: .public)")
     }
 
     // MARK: Helpers
 
     /// Runs blocking daemon work off the callback thread and funnels any failure through the
     /// error mapper, so no callback can leave its completion handler uncalled.
-    private func run(_ name: String, _ progress: Progress, fail: @escaping (Error) -> Void,
+    ///
+    /// Every callback logs one line when it starts and one when it ends, at a level that survives in the unified log, so
+    /// a callback that never completes shows as a start with no end. `item` is an item identifier, never a path or content.
+    private func run(_ name: String, item: String, _ progress: Progress, fail: @escaping (Error) -> Void,
                      _ work: @escaping () throws -> Void) {
+        Self.log.notice("\(name, privacy: .public) begin item=\(item, privacy: .public)")
         Self.queue.async {
             if progress.isCancelled {
+                Self.log.notice("\(name, privacy: .public) cancelled item=\(item, privacy: .public)")
                 fail(NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError))
                 return
             }
             do {
                 try work()
+                Self.log.notice("\(name, privacy: .public) done item=\(item, privacy: .public)")
             } catch {
-                Self.log.error("\(name, privacy: .public) failed: \(String(describing: error), privacy: .public)")
+                Self.log.error("\(name, privacy: .public) failed item=\(item, privacy: .public): \(String(describing: error), privacy: .public)")
                 fail(fileProviderError(from: error))
             }
             progress.completedUnitCount = progress.totalUnitCount
@@ -66,7 +72,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
               request: NSFileProviderRequest,
               completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        run("item", progress, fail: { completionHandler(nil, $0) }) {
+        run("item", item: identifier.rawValue, progress, fail: { completionHandler(nil, $0) }) {
             var wire = DaemonClient.makeRequest(.stat)
             wire.item = DriveItem.wireID(for: identifier)
             let reply = try self.client().send(wire)
@@ -91,7 +97,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                        request: NSFileProviderRequest,
                        completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        run("fetchContents", progress, fail: { completionHandler(nil, nil, $0) }) {
+        run("fetchContents", item: itemIdentifier.rawValue, progress, fail: { completionHandler(nil, nil, $0) }) {
             let destination = try self.scratchURL()
             var wire = DaemonClient.makeRequest(.fetch)
             wire.item = DriveItem.wireID(for: itemIdentifier)
@@ -119,7 +125,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        run("createItem", progress, fail: { completionHandler(nil, [], false, $0) }) {
+        run("createItem", item: "parent:" + itemTemplate.parentItemIdentifier.rawValue, progress, fail: { completionHandler(nil, [], false, $0) }) {
             var wire = DaemonClient.makeRequest(.create)
             wire.parent = DriveItem.wireID(for: itemTemplate.parentItemIdentifier)
             wire.name = itemTemplate.filename
@@ -160,7 +166,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        run("modifyItem", progress, fail: { completionHandler(nil, [], false, $0) }) {
+        run("modifyItem", item: item.itemIdentifier.rawValue, progress, fail: { completionHandler(nil, [], false, $0) }) {
             var wire = DaemonClient.makeRequest(.modify)
             wire.item = DriveItem.wireID(for: item.itemIdentifier)
             wire.baseContentVersion = Self.string(version.contentVersion)
@@ -202,7 +208,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     request: NSFileProviderRequest,
                     completionHandler: @escaping (Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        run("deleteItem", progress, fail: { completionHandler($0) }) {
+        run("deleteItem", item: identifier.rawValue, progress, fail: { completionHandler($0) }) {
             var wire = DaemonClient.makeRequest(.delete)
             wire.item = DriveItem.wireID(for: identifier)
             wire.baseContentVersion = Self.string(version.contentVersion)

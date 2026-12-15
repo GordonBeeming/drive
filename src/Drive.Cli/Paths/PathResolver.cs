@@ -71,8 +71,14 @@ internal sealed class PathResolver(IDriveApi api)
         return current;
     }
 
+    /// <summary>
+    /// The child called <paramref name="name"/>. A spelling that matches exactly wins wherever it is in the listing; only
+    /// when none does is a canonically equivalent one (composed against decomposed) taken, and two of those are
+    /// ambiguous rather than a pick, because the file written to would be a guess.
+    /// </summary>
     private async Task<NodeInfo?> FindChildAsync(NodeId folder, string name, CancellationToken cancellationToken)
     {
+        var equivalent = new List<NodeInfo>();
         string? cursor = null;
         do
         {
@@ -83,12 +89,23 @@ internal sealed class PathResolver(IDriveApi api)
                 {
                     return item;
                 }
+
+                if (NameForms.SameName(item.Name, name))
+                {
+                    equivalent.Add(item);
+                }
             }
 
             cursor = page.NextCursor;
         }
         while (cursor is not null);
 
-        return null;
+        return equivalent.Count switch
+        {
+            0 => null,
+            1 => equivalent[0],
+            _ => throw new CommandFailedException(
+                $"The name '{name}' is ambiguous: {string.Join(", ", equivalent.Select(e => $"'{e.Name}' ({e.Id})"))} are all the same name apart from Unicode composition."),
+        };
     }
 }

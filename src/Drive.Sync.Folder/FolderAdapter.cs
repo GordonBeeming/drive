@@ -248,6 +248,9 @@ public sealed class FolderAdapter : IPlatformAdapter
         return foldCase ? key.ToUpperInvariant() : key;
     }
 
+    /// <inheritdoc />
+    public bool FoldsNormalization => (_folding ??= ProbeFolding()).Normalization;
+
     /// <summary>Asks the file system under the root whether it treats case and normalisation variants as one name.</summary>
     private (bool Case, bool Normalization) ProbeFolding()
     {

@@ -19,7 +19,9 @@ final class DriveEnumerator: NSObject, NSFileProviderEnumerator {
         self.domain = domain
     }
 
-    func invalidate() {}
+    func invalidate() {
+        Self.log.notice("enumerator invalidate container=\(self.container.rawValue, privacy: .public)")
+    }
 
     private var isWorkingSet: Bool { container == .workingSet }
 
@@ -28,6 +30,7 @@ final class DriveEnumerator: NSObject, NSFileProviderEnumerator {
         let workingSet = isWorkingSet
         let pageSize = pageSize
         let domain = domain
+        Self.log.notice("enumerateItems begin container=\(container.rawValue, privacy: .public)")
         Self.queue.async {
             do {
                 var request = DaemonClient.makeRequest(.list)
@@ -47,8 +50,9 @@ final class DriveEnumerator: NSObject, NSFileProviderEnumerator {
                 } else {
                     observer.finishEnumerating(upTo: nil)
                 }
+                Self.log.notice("enumerateItems done container=\(container.rawValue, privacy: .public) items=\((reply.items ?? []).count) more=\(reply.cursor != nil)")
             } catch {
-                Self.log.error("enumerateItems failed: \(String(describing: error), privacy: .public)")
+                Self.log.error("enumerateItems failed container=\(container.rawValue, privacy: .public): \(String(describing: error), privacy: .public)")
                 observer.finishEnumeratingWithError(fileProviderError(from: error))
             }
         }
@@ -58,6 +62,7 @@ final class DriveEnumerator: NSObject, NSFileProviderEnumerator {
         let container = container
         let domain = domain
         let workingSet = isWorkingSet
+        Self.log.notice("enumerateChanges begin container=\(container.rawValue, privacy: .public)")
         Self.queue.async {
             do {
                 var request = DaemonClient.makeRequest(.changes)
@@ -71,15 +76,18 @@ final class DriveEnumerator: NSObject, NSFileProviderEnumerator {
                 }
                 if !updated.isEmpty { observer.didUpdate(updated.map(DriveItem.init)) }
                 guard let next = reply.anchor else {
+                    Self.log.error("enumerateChanges failed container=\(container.rawValue, privacy: .public): the daemon returned no anchor")
                     observer.finishEnumeratingWithError(NSFileProviderError(.cannotSynchronize))
                     return
                 }
                 observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(Data(next.utf8)), moreComing: reply.more ?? false)
+                Self.log.notice("enumerateChanges done container=\(container.rawValue, privacy: .public) updated=\(updated.count) deleted=\(deleted.count) more=\(reply.more ?? false)")
             } catch DaemonClientError.remote(let remote) where remote.code == .invalid {
+                Self.log.notice("enumerateChanges anchor expired container=\(container.rawValue, privacy: .public)")
                 // The daemon no longer knows this anchor (restart, pruned history): ask for a re-list.
                 observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
             } catch {
-                Self.log.error("enumerateChanges failed: \(String(describing: error), privacy: .public)")
+                Self.log.error("enumerateChanges failed container=\(container.rawValue, privacy: .public): \(String(describing: error), privacy: .public)")
                 observer.finishEnumeratingWithError(fileProviderError(from: error))
             }
         }
@@ -87,14 +95,17 @@ final class DriveEnumerator: NSObject, NSFileProviderEnumerator {
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
         let domain = domain
+        Self.log.notice("currentSyncAnchor begin")
         Self.queue.async {
             do {
                 let reply = try DaemonClient.fromAppGroup(domain: domain).send(DaemonClient.makeRequest(.changes))
                 guard let anchor = reply.anchor else {
+                    Self.log.notice("currentSyncAnchor done: no anchor yet")
                     completionHandler(nil)
                     return
                 }
                 completionHandler(NSFileProviderSyncAnchor(Data(anchor.utf8)))
+                Self.log.notice("currentSyncAnchor done")
             } catch {
                 // nil means "no anchor yet"; the system will ask again after the next signal.
                 Self.log.error("currentSyncAnchor failed: \(String(describing: error), privacy: .public)")

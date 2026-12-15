@@ -122,9 +122,33 @@ internal sealed class StateStore : IDisposable
                 InTransaction(() =>
                 {
                     Execute(Schema.Migrations[next]);
+                    if (next == Schema.NameFormMigration)
+                    {
+                        BackfillNameForms();
+                    }
+
                     Execute($"PRAGMA user_version = {next + 1}");
                 });
             }
+        }
+    }
+
+    /// <summary>Gives every row of a database that predates the column the composed spelling of its name. No row is renamed or dropped.</summary>
+    private void BackfillNameForms()
+    {
+        var rows = new List<(string Mount, string Node, string Name)>();
+        using (var select = Command("SELECT mount_id, node_id, name FROM nodes WHERE name <> ''"))
+        using (var reader = select.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                rows.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2)));
+            }
+        }
+
+        foreach (var (mount, node, name) in rows)
+        {
+            Execute("UPDATE nodes SET name_form = @f WHERE mount_id = @m AND node_id = @n", ("f", NameForms.Composed(name)), ("m", mount), ("n", node));
         }
     }
 
@@ -287,9 +311,17 @@ internal sealed class StateStore : IDisposable
     {
         lock (_gate)
         {
-            using var cmd = Command(
-                $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND parent_id = @p AND name = @name",
-                ("m", mountId), ("p", parentId), ("name", name));
+            // Where the file system folds Unicode normalisation (macOS) a name stored decomposed is found by its composed
+            // spelling and the reverse, in any mix; the exact spelling wins when several rows are the same name, so a row
+            // that was never folded is not shadowed by a later one. Where it does not fold, two spellings are two files.
+            using var cmd = FoldsNormalization(mountId)
+                ? Command(
+                    $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND parent_id = @p AND name_form = @form "
+                    + "ORDER BY (name = @name) DESC, node_id LIMIT 1",
+                    ("m", mountId), ("p", parentId), ("name", name), ("form", NameForms.Composed(name)))
+                : Command(
+                    $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND parent_id = @p AND name = @name",
+                    ("m", mountId), ("p", parentId), ("name", name));
             using var reader = cmd.ExecuteReader();
             return reader.Read() ? ReadNode(reader) : null;
         }
@@ -377,6 +409,23 @@ internal sealed class StateStore : IDisposable
         }
     }
 
+    private readonly Dictionary<MountId, Func<bool>> _foldsNormalization = [];
+
+    /// <summary>
+    /// Says whether the file system under <paramref name="mountId"/> treats a composed and a decomposed spelling as one
+    /// file. Asked at every lookup because an adapter learns it from the folder it serves. A mount that was never told
+    /// folds, as macOS does.
+    /// </summary>
+    public void UseNormalizationFolding(MountId mountId, Func<bool> folds)
+    {
+        lock (_gate)
+        {
+            _foldsNormalization[mountId] = folds;
+        }
+    }
+
+    private bool FoldsNormalization(MountId mountId) => !_foldsNormalization.TryGetValue(mountId, out var folds) || folds();
+
     private string KeyOf(MountId mountId, string name) => _nameKeys.TryGetValue(mountId, out var key) ? key(name) : name;
 
     /// <summary>Gives every row of the mount that has no name key one. Cheap once done; run at start.</summary>
@@ -451,16 +500,16 @@ internal sealed class StateStore : IDisposable
             Execute(
                 """
                 INSERT INTO nodes (mount_id, node_id, parent_id, name, kind, version_id, version_number, hash, size, state,
-                                   remote_created, last_access, epoch, aux, name_key)
-                VALUES (@m, @n, @p, @name, @k, @vi, @vn, @h, @s, @st, @rc, @la, @e, @aux, @nk)
+                                   remote_created, last_access, epoch, aux, name_key, name_form)
+                VALUES (@m, @n, @p, @name, @k, @vi, @vn, @h, @s, @st, @rc, @la, @e, @aux, @nk, @nf)
                 ON CONFLICT(mount_id, node_id) DO UPDATE SET parent_id = @p, name = @name, kind = @k, version_id = @vi,
                     version_number = @vn, hash = @h, size = @s, state = @st, remote_created = @rc, last_access = @la,
-                    epoch = @e, aux = @aux, name_key = @nk
+                    epoch = @e, aux = @aux, name_key = @nk, name_form = @nf
                 """,
                 ("m", row.MountId), ("n", row.NodeId), ("p", row.ParentId), ("name", row.Name), ("k", (long)row.Kind),
                 ("vi", row.VersionId), ("vn", row.VersionNumber), ("h", row.Hash), ("s", row.Size), ("st", (long)row.State),
                 ("rc", row.RemoteCreated), ("la", row.LastAccessMs), ("e", row.Epoch), ("aux", row.Aux),
-                ("nk", row.Name.Length == 0 ? string.Empty : KeyOf(row.MountId, row.Name)));
+                ("nk", row.Name.Length == 0 ? string.Empty : KeyOf(row.MountId, row.Name)), ("nf", NameForms.Composed(row.Name)));
         }
     }
 
@@ -664,8 +713,8 @@ internal sealed class StateStore : IDisposable
         lock (_gate)
         {
             Execute(
-                "UPDATE nodes SET parent_id = @p, name = @name, name_key = @nk WHERE mount_id = @m AND node_id = @n",
-                ("p", parentId), ("name", name), ("nk", KeyOf(mountId, name)), ("m", mountId), ("n", nodeId));
+                "UPDATE nodes SET parent_id = @p, name = @name, name_key = @nk, name_form = @nf WHERE mount_id = @m AND node_id = @n",
+                ("p", parentId), ("name", name), ("nk", KeyOf(mountId, name)), ("nf", NameForms.Composed(name)), ("m", mountId), ("n", nodeId));
         }
     }
 

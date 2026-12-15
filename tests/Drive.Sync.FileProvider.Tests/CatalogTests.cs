@@ -118,4 +118,93 @@ public sealed class CatalogTests : IDisposable
 
         Assert.False(again.WasCreated);
     }
+
+    [Fact]
+    public void A_child_is_found_under_either_spelling_of_its_name()
+    {
+        _catalog.Save(Row("a", "caf\u00E9.txt"));
+        _catalog.Save(Row("b", "nai\u0308ve.txt"));
+
+        Assert.Equal("a", _catalog.FindChild(ItemCatalog.RootId, "cafe\u0301.txt")?.Id);
+        Assert.Equal("b", _catalog.FindChild(ItemCatalog.RootId, "na\u00EFve.txt")?.Id);
+        Assert.Equal("a", _catalog.FindByPath("cafe\u0301.txt")?.Id);
+        Assert.Null(_catalog.FindChild(ItemCatalog.RootId, "CAF\u00C9.txt"));
+    }
+
+    [Fact]
+    public void When_both_spellings_are_stored_the_row_the_engine_owns_is_the_one_found()
+    {
+        // The unconfirmed row is saved first and has the exact spelling asked for, so the preference for the engine's row is what decides.
+        _catalog.Save(Row("owner", "cafe\u0301.txt") with { EngineId = "node-1" });
+        _catalog.Save(Row("stray", "caf\u00E9.txt"));
+
+        Assert.Equal("owner", _catalog.FindChild(ItemCatalog.RootId, "caf\u00E9.txt")?.Id);
+        Assert.Equal("owner", _catalog.FindChild(ItemCatalog.RootId, "cafe\u0301.txt")?.Id);
+        Assert.NotNull(_catalog.Get("stray"));
+    }
+
+    [Fact]
+    public void A_name_stored_with_a_mix_of_both_spellings_is_found_by_either_whole_spelling()
+    {
+        _catalog.Save(Row("mixed", "caf\u00E9 nai\u0308ve.txt"));
+
+        Assert.Equal("mixed", _catalog.FindChild(ItemCatalog.RootId, "caf\u00E9 na\u00EFve.txt")?.Id);
+        Assert.Equal("mixed", _catalog.FindChild(ItemCatalog.RootId, "cafe\u0301 nai\u0308ve.txt")?.Id);
+        Assert.Equal("mixed", _catalog.FindChild(ItemCatalog.RootId, "caf\u00E9 nai\u0308ve.txt")?.Id);
+    }
+
+    [Fact]
+    public void A_renamed_row_is_found_under_its_new_spelling()
+    {
+        _catalog.Save(Row("r", "plain.txt"));
+        _catalog.Save(Row("r", "cafe\u0301.txt"));
+
+        Assert.Equal("r", _catalog.FindChild(ItemCatalog.RootId, "caf\u00E9.txt")?.Id);
+        Assert.Null(_catalog.FindChild(ItemCatalog.RootId, "plain.txt"));
+    }
+
+    private string MakeLegacyCatalog(Action<ItemCatalog> seed)
+    {
+        var path = Path.Combine(_dir, "legacy.db");
+        using (var legacy = ItemCatalog.Open(path))
+        {
+            seed(legacy);
+        }
+
+        // A catalog written before the composed name column existed.
+        using var raw = new SqliteConnection($"Data Source={path};Pooling=False");
+        raw.Open();
+        using var cmd = raw.CreateCommand();
+        cmd.CommandText = "DROP INDEX ix_items_parent_form; ALTER TABLE items DROP COLUMN name_form; PRAGMA user_version = 2;";
+        cmd.ExecuteNonQuery();
+        return path;
+    }
+
+    [Fact]
+    public void The_migration_fills_in_the_composed_name_of_rows_that_were_stored_before_it()
+    {
+        var path = MakeLegacyCatalog(c => c.Save(Row("mixed", "caf\u00E9 nai\u0308ve.txt")));
+
+        using var migrated = ItemCatalog.Open(path);
+
+        Assert.False(migrated.WasCreated);
+        Assert.Equal("mixed", migrated.FindChild(ItemCatalog.RootId, "caf\u00E9 na\u00EFve.txt")?.Id);
+        Assert.Equal("mixed", migrated.FindChild(ItemCatalog.RootId, "cafe\u0301 nai\u0308ve.txt")?.Id);
+    }
+
+    [Fact]
+    public void The_migration_keeps_both_rows_when_both_spellings_were_stored_and_the_engines_row_is_found()
+    {
+        var path = MakeLegacyCatalog(c =>
+        {
+            c.Save(Row("owner", "cafe\u0301.txt") with { EngineId = "node-1" });
+            c.Save(Row("stray", "caf\u00E9.txt"));
+        });
+
+        using var migrated = ItemCatalog.Open(path);
+
+        Assert.NotNull(migrated.Get("owner"));
+        Assert.NotNull(migrated.Get("stray"));
+        Assert.Equal("owner", migrated.FindChild(ItemCatalog.RootId, "caf\u00E9.txt")?.Id);
+    }
 }

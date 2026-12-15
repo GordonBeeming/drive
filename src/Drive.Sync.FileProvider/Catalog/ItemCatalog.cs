@@ -1,4 +1,5 @@
 using System.Globalization;
+using Drive.Contracts;
 using Microsoft.Data.Sqlite;
 
 namespace Drive.Sync.FileProvider.Catalog;
@@ -83,7 +84,7 @@ internal sealed class ItemCatalog : IDisposable
         "id, parent, name, is_dir, size, version, content_ver, meta_ver, mtime, clean_hash, cur_hash, hash_size, hash_ticks, "
         + "staged_path, staged_kind, staged_until, change_seq, engine_id";
 
-    private const int SchemaVersion = 2;
+    private const int SchemaVersion = 3;
     private const int MaxTombstones = 50_000;
 
     private readonly SqliteConnection _db;
@@ -199,7 +200,51 @@ internal sealed class ItemCatalog : IDisposable
                 }
             }
 
+            if (version is 1 or 2)
+            {
+                // Version 3 keeps each name in its composed spelling beside the stored one, so a name is found by either
+                // spelling with an index lookup, whatever mix of composed and decomposed characters it was stored with.
+                Execute("BEGIN IMMEDIATE");
+                try
+                {
+                    if (ScalarLong("SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'name_form'") == 0)
+                    {
+                        Execute("ALTER TABLE items ADD COLUMN name_form TEXT NOT NULL DEFAULT ''");
+                    }
+
+                    BackfillNameForms();
+                    Execute("CREATE INDEX IF NOT EXISTS ix_items_parent_form ON items (parent, name_form)");
+                    Execute("PRAGMA user_version = 3");
+                    Execute("COMMIT");
+                }
+                catch
+                {
+                    Execute("ROLLBACK");
+                    throw;
+                }
+            }
+
             Epoch = GetMeta("epoch") ?? throw new InvalidOperationException("The item catalog has no epoch.");
+        }
+    }
+
+    /// <summary>Gives every row the composed spelling of its name; rows are never renamed or dropped, however many spellings of one name there are.</summary>
+    private void BackfillNameForms()
+    {
+        var rows = new List<(string Id, string Name)>();
+        using (var select = _db.CreateCommand())
+        {
+            select.CommandText = "SELECT id, name FROM items WHERE name <> ''";
+            using var reader = select.ExecuteReader();
+            while (reader.Read())
+            {
+                rows.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        foreach (var (id, name) in rows)
+        {
+            Execute("UPDATE items SET name_form = $a WHERE id = $b", NameForms.Composed(name), id);
         }
     }
 
@@ -226,9 +271,11 @@ internal sealed class ItemCatalog : IDisposable
                 staged_kind INTEGER NOT NULL DEFAULT 0,
                 staged_until INTEGER NOT NULL DEFAULT 0,
                 change_seq  INTEGER NOT NULL DEFAULT 0,
-                engine_id   TEXT NULL
+                engine_id   TEXT NULL,
+                name_form   TEXT NOT NULL DEFAULT ''
             );
             CREATE UNIQUE INDEX ux_items_parent_name ON items (parent, name);
+            CREATE INDEX ix_items_parent_form ON items (parent, name_form);
             CREATE INDEX ix_items_change ON items (change_seq);
             CREATE INDEX ix_items_engine ON items (engine_id);
             CREATE TABLE tombstones (id TEXT NOT NULL, seq INTEGER NOT NULL);
@@ -313,8 +360,29 @@ internal sealed class ItemCatalog : IDisposable
 
     public ItemRow? Get(string id) => QueryOne($"SELECT {Columns} FROM items WHERE id = $a", id);
 
+    /// <summary>
+    /// The child with this name in either Unicode spelling: the system hands names out decomposed while a folder on
+    /// disk and a typed path are composed, and both are one file (so is any mix of the two). When two rows hold the two spellings, the one the
+    /// engine owns (it has an engine id) is returned, then the exact spelling, so the row that owns the node is never
+    /// the one that is passed over.
+    /// </summary>
     public ItemRow? FindChild(string parentId, string name) =>
-        QueryOne($"SELECT {Columns} FROM items WHERE parent = $a AND name = $b AND id <> 'root'", parentId, name);
+        QueryOne(
+            $"SELECT {Columns} FROM items WHERE parent = $a AND name_form = $b AND id <> 'root' "
+            + "ORDER BY (engine_id IS NOT NULL) DESC, (name = $c) DESC, id LIMIT 1",
+            parentId, NameForms.Composed(name), name);
+
+    /// <summary>Every child of a folder that is this name in any spelling, for a caller that has to deal with each row a name is stored under.</summary>
+    public IReadOnlyList<ItemRow> FindSpellings(string parentId, string name)
+    {
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = $"SELECT {Columns} FROM items WHERE parent = $a AND name_form = $b AND id <> 'root' ORDER BY id";
+            Bind(cmd, [parentId, NameForms.Composed(name)]);
+            return ReadRows(cmd);
+        }
+    }
 
     public ItemRow? FindByEngineId(string engineId) => QueryOne($"SELECT {Columns} FROM items WHERE engine_id = $a", engineId);
 
@@ -529,15 +597,16 @@ internal sealed class ItemCatalog : IDisposable
         {
             using var cmd = _db.CreateCommand();
             cmd.CommandText =
-                $"INSERT INTO items ({Columns}) VALUES ($id,$parent,$name,$dir,$size,$version,$cv,$mv,$mtime,$clean,$cur,$hs,$ht,$sp,$sk,$su,$cs,$eid) "
+                $"INSERT INTO items ({Columns}, name_form) VALUES ($id,$parent,$name,$dir,$size,$version,$cv,$mv,$mtime,$clean,$cur,$hs,$ht,$sp,$sk,$su,$cs,$eid,$nf) "
                 + "ON CONFLICT(id) DO UPDATE SET parent = excluded.parent, name = excluded.name, is_dir = excluded.is_dir, size = excluded.size, "
                 + "version = excluded.version, content_ver = excluded.content_ver, meta_ver = excluded.meta_ver, mtime = excluded.mtime, "
                 + "clean_hash = excluded.clean_hash, cur_hash = excluded.cur_hash, hash_size = excluded.hash_size, hash_ticks = excluded.hash_ticks, "
                 + "staged_path = excluded.staged_path, staged_kind = excluded.staged_kind, staged_until = excluded.staged_until, "
-                + "change_seq = excluded.change_seq, engine_id = excluded.engine_id";
+                + "change_seq = excluded.change_seq, engine_id = excluded.engine_id, name_form = excluded.name_form";
             cmd.Parameters.AddWithValue("$id", row.Id);
             cmd.Parameters.AddWithValue("$parent", row.Parent);
             cmd.Parameters.AddWithValue("$name", row.Name);
+            cmd.Parameters.AddWithValue("$nf", NameForms.Composed(row.Name));
             cmd.Parameters.AddWithValue("$dir", row.IsDirectory ? 1 : 0);
             cmd.Parameters.AddWithValue("$size", row.Size);
             cmd.Parameters.AddWithValue("$version", row.Version);

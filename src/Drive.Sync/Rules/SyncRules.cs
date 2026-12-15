@@ -1,3 +1,5 @@
+using Drive.Contracts;
+
 namespace Drive.Sync.Rules;
 
 /// <summary>
@@ -65,7 +67,7 @@ public sealed class RuleMatcher
         var segments = new List<string>();
         var anchored = new List<string>();
         var suffixes = new List<string>();
-        foreach (var raw in rules.IgnoreGlobs ?? [])
+        foreach (var raw in (rules.IgnoreGlobs ?? []).Select(NameForms.Composed))
         {
             var glob = raw.TrimEnd('/');
             if (glob.StartsWith("**/", StringComparison.Ordinal))
@@ -93,7 +95,7 @@ public sealed class RuleMatcher
         _segmentIgnores = [.. segments];
         _pathIgnores = [.. anchored];
         _suffixIgnores = [.. suffixes];
-        _markers = (rules.RootMarkers ?? []).ToArray();
+        _markers = [.. (rules.RootMarkers ?? []).Select(NameForms.Composed)];
         ColdAfter = TimeSpan.FromDays(Math.Clamp(rules.ColdAfterDays ?? RuleSet.Defaults.ColdAfterDays!.Value, 0, RuleSet.MaxColdAfterDays));
     }
 
@@ -107,6 +109,9 @@ public sealed class RuleMatcher
         {
             return false;
         }
+
+        // Patterns are held composed, so a path is compared composed: the system names files decomposed while a rule is typed either way.
+        path = NameForms.Composed(path);
 
         if (_segmentIgnores.Length > 0)
         {
@@ -172,6 +177,7 @@ public sealed class RuleMatcher
     /// <summary>Whether a folder entry with this name makes its parent a project root.</summary>
     public bool IsRootMarker(string name)
     {
+        name = NameForms.Composed(name);
         foreach (var marker in _markers)
         {
             if (GlobMatches(marker, name))
