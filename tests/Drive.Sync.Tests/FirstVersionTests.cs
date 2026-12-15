@@ -198,4 +198,56 @@ public sealed class FirstVersionTests : IAsyncLifetime
         Assert.Equal(0, Calls("MaterializePlaceholderAsync", "mine.bin"));
         Assert.Equal(0, Calls("UpdatePlaceholderAsync", "mine.bin"));
     }
+
+    [Fact]
+    public async Task A_first_show_that_fails_is_done_again_when_the_feed_brings_the_same_change()
+    {
+        var failed = 0;
+        _d.BeforeAdapterCall = (method, path, _) =>
+        {
+            _calls.Enqueue((method, path));
+            return method == "MaterializePlaceholderAsync" && path == "flaky.bin" && Interlocked.Exchange(ref failed, 1) == 0
+                ? throw new IOException("The folder is busy.")
+                : Task.CompletedTask;
+        };
+        _server.SeedUncommittedFile(_mount.Id, "flaky.bin");
+        await AfterFeedCaughtUpAsync();
+
+        var content = TestDevice.Random(9_000);
+        await _server.SeedFileAsync(_mount.Id, "flaky.bin", content);
+
+        await TestDevice.EventuallyAsync(() => _d.Exists("flaky.bin"), "the file after the retry");
+        await _d.EventuallyStateAsync("flaky.bin", "placeholder");
+        Assert.Equal(1, failed);
+        Assert.Equal(2, Calls("MaterializePlaceholderAsync", "flaky.bin"));
+        Assert.Equal(content.Length, _d.Daemon.GetStatus(null, _d.PathOf("flaky.bin")).Path?.Size);
+        Assert.Single(Directory.GetFiles(_d.Root, "flaky.bin"));
+    }
+
+    [Fact]
+    public async Task A_file_held_back_by_a_name_clash_at_its_first_commit_follows_a_remote_rename_and_delete_once_it_is_shown()
+    {
+        await _server.SeedFileAsync(_mount.Id, "Twin.md", TestDevice.Random(500, 1));
+        await TestDevice.EventuallyAsync(() => _d.Exists("Twin.md"), "the first of the twins");
+        if (!File.Exists(_d.PathOf("tWIN.md")))
+        {
+            // A file system that tells the names apart never holds one back.
+            return;
+        }
+
+        _server.SeedUncommittedFile(_mount.Id, "TWIN.md");
+        await AfterFeedCaughtUpAsync();
+        await _server.SeedFileAsync(_mount.Id, "TWIN.md", TestDevice.Random(700, 2));
+        await _d.EventuallyStateAsync("TWIN.md", "collided");
+
+        _server.DeleteNode(_mount.Id, "Twin.md");
+        await _d.EventuallyStateAsync("TWIN.md", "placeholder");
+        await TestDevice.EventuallyAsync(() => Directory.GetFiles(_d.Root, "*.md").Length == 1, "the held-back file on disk");
+
+        _server.RenameNode(_mount.Id, "TWIN.md", "moved.md");
+        await TestDevice.EventuallyAsync(() => File.Exists(_d.PathOf("moved.md")) && !File.Exists(_d.PathOf("TWIN.md")), "the shown file to follow the rename");
+
+        _server.DeleteNode(_mount.Id, "moved.md");
+        await TestDevice.EventuallyAsync(() => !File.Exists(_d.PathOf("moved.md")), "the shown file to follow the delete");
+    }
 }

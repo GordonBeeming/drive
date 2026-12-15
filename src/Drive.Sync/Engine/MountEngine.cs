@@ -397,7 +397,10 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
         try
         {
             await using var stream = await _adapter.OpenReadAsync(path, ct).ConfigureAwait(false);
-            return await _chunker.ChunkAsync(stream, ct).ConfigureAwait(false);
+            var chunks = await _chunker.ChunkAsync(stream, ct).ConfigureAwait(false);
+            // Only a read of the content ends a refusal; other looks at the path succeed while it is still refused.
+            ReadableAgain(path);
+            return chunks;
         }
         catch (Exception ex) when (ex is not LocalContentUnreadableException && LocalContentUnreadableException.IsRefusal(ex))
         {

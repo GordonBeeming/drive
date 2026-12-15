@@ -568,8 +568,21 @@ internal sealed partial class MountEngine
 
     private async Task ApplyVersionAsync(NodeRow row, VersionInfo version, bool fromThisDevice, CancellationToken ct)
     {
-        if (row.Kind != NodeKind.File || version.Number <= row.VersionNumber)
+        if (row.Kind != NodeKind.File)
         {
+            return;
+        }
+
+        if (version.Number <= row.VersionNumber)
+        {
+            // The version was recorded before the file could be shown (the show failed, and the feed brought the same
+            // change again): the show is done again, now that the record can no longer say it is new.
+            if (version.Number == row.VersionNumber && row.State == NodeState.Placeholder && !Store.IsShown(MountId, row.NodeId)
+                && PathOf(row) is var path && !_rules.IsIgnored(path))
+            {
+                await ShowFirstVersionAsync(row, path, version, ct).ConfigureAwait(false);
+            }
+
             return;
         }
 

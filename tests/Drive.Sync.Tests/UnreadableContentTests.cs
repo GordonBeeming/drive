@@ -90,4 +90,42 @@ public sealed class UnreadableContentTests : IAsyncLifetime
         Assert.Empty(ConflictCopies(_a));
         Assert.Equal(content, _server.ReadFile(_mount.Id, "shared.bin"));
     }
+
+    [Fact]
+    public async Task A_refusal_is_warned_about_once_per_path_and_again_after_the_path_has_read_successfully()
+    {
+        var log = new CapturingLoggerFactory();
+        _a.LoggerFactory = log;
+        _a.Write("noisy.bin", TestDevice.Random(20_000, 4));
+        await TestDevice.EventuallyAsync(() => VersionOf("noisy.bin") == 1, "the first upload");
+        await _a.EventuallyStateAsync("noisy.bin", "hot");
+
+        // An adapter names the file by its absolute path; the engine keeps one key for it all the same.
+        var absolute = _a.PathOf("noisy.bin");
+        _a.BeforeAdapterCall = (method, path, _) =>
+            _denied && method == nameof(IPlatformAdapter.OpenReadAsync) && path == "noisy.bin"
+                ? throw new LocalContentUnreadableException(absolute, new UnauthorizedAccessException("Operation not permitted"))
+                : Task.CompletedTask;
+        await _a.RestartAsync();
+
+        int Warnings() => log.Entries.Count(e => e.Level == Microsoft.Extensions.Logging.LogLevel.Warning && e.Message.Contains("cannot be read right now", StringComparison.Ordinal)
+            && e.Message.Contains("noisy.bin", StringComparison.Ordinal));
+
+        _denied = true;
+        _a.Write("noisy.bin", TestDevice.Random(21_000, 5));
+        await TestDevice.EventuallyAsync(() => Warnings() >= 1, "the first warning");
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        Assert.Equal(1, Warnings());
+
+        _denied = false;
+        await TestDevice.EventuallyAsync(() => VersionOf("noisy.bin") == 2, "the edit once the file can be read");
+
+        _denied = true;
+        _a.Write("noisy.bin", TestDevice.Random(22_000, 6));
+        await TestDevice.EventuallyAsync(() => Warnings() >= 2, "a new warning for the new refusal");
+        await Task.Delay(TimeSpan.FromSeconds(2));
+        Assert.Equal(2, Warnings());
+        _denied = false;
+        await TestDevice.EventuallyAsync(() => VersionOf("noisy.bin") == 3, "the last edit");
+    }
 }

@@ -665,8 +665,17 @@ internal sealed partial class MountEngine
 
     private async Task ShowSubtreeAsync(NodeRow row, string path, CancellationToken ct)
     {
+        if (row.Kind == NodeKind.File && row.VersionNumber == 0)
+        {
+            // Nothing to show until its first version commits, which shows it.
+            Store.SetState(MountId, row.NodeId, NodeState.Placeholder);
+            Store.SetShown(MountId, row.NodeId, false);
+            return;
+        }
+
         await _adapter.MaterializePlaceholderAsync(SpecFor(path, row), ct).ConfigureAwait(false);
         Store.SetState(MountId, row.NodeId, row.Kind == NodeKind.Folder ? NodeState.Hot : NodeState.Placeholder);
+        Store.SetShown(MountId, row.NodeId, true);
         if (row.Kind == NodeKind.Folder)
         {
             foreach (var child in Store.ListChildren(MountId, row.NodeId))

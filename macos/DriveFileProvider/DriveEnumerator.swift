@@ -67,6 +67,7 @@ final class DriveEnumerator: NSObject, NSFileProviderEnumerator {
             do {
                 var request = DaemonClient.makeRequest(.changes)
                 request.since = String(data: anchor.rawValue, encoding: .utf8)
+                request.workingSet = workingSet
                 let reply = try DaemonClient.fromAppGroup(domain: domain).send(request)
                 let updated = (reply.items ?? []).filter { workingSet || DriveItem.identifier(forWire: $0.parent) == container }
                 // Deletes first: an id that was removed and made again in the same page must end up present.

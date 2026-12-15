@@ -533,7 +533,42 @@ internal sealed class ItemCatalog : IDisposable
     }
 
     /// <summary>The changes after <paramref name="since"/>, oldest first, at most <paramref name="limit"/> updated items.</summary>
-    public ChangeBatch ChangesSince(long since, int limit)
+    public ChangeBatch ChangesSince(long since, int limit, bool workingSet = false) =>
+        InTransaction(() => ChangesSinceCore(since, limit, workingSet));
+
+    private const string DeliveredPrefix = "delivered:";
+
+    /// <summary>
+    /// Records that the working set was handed these folders at these content versions. It is written in the same
+    /// transaction that builds the reply, and <see cref="TouchFolder"/> reads it in one too, so a folder is either
+    /// touched before the reply (and delivered with the new version) or after it (and moved to be delivered again).
+    /// Kept in the catalog so a restarted daemon still knows which folders the system has been given.
+    /// </summary>
+    private void RecordDelivered(IEnumerable<ItemRow> rows)
+    {
+        foreach (var row in rows.Where(r => r.IsDirectory && r.Id != RootId))
+        {
+            SetMeta(DeliveredPrefix + row.Id, row.ContentVersion);
+        }
+    }
+
+    /// <summary>
+    /// Gives a folder a new content version. A folder the working set was handed before also gets a new place in the
+    /// feed, after the change that touched it, so the next working-set request reports the new version. A folder it was
+    /// never handed keeps its place, ahead of its children: moving it behind them would deliver a child before its parent.
+    /// </summary>
+    public void TouchFolder(string id, string contentVersion) => InTransaction(() =>
+    {
+        if (Get(id) is not { IsDirectory: true } row)
+        {
+            return;
+        }
+
+        var delivered = GetMeta(DeliveredPrefix + id) is not null;
+        Save(row with { ContentVersion = contentVersion, ChangeSeq = delivered ? NextSeq() : row.ChangeSeq });
+    });
+
+    private ChangeBatch ChangesSinceCore(long since, int limit, bool workingSet)
     {
         lock (_gate)
         {
@@ -561,6 +596,11 @@ internal sealed class ItemCatalog : IDisposable
                 {
                     deleted.Add(reader.GetString(0));
                 }
+            }
+
+            if (workingSet)
+            {
+                RecordDelivered(rows);
             }
 
             return new ChangeBatch(rows, deleted, upTo, more);
@@ -642,6 +682,7 @@ internal sealed class ItemCatalog : IDisposable
             foreach (var row in rows)
             {
                 Execute("DELETE FROM items WHERE id = $a", row.Id);
+                Execute("DELETE FROM meta WHERE key = $a", DeliveredPrefix + row.Id);
                 if (tombstone)
                 {
                     Execute("INSERT INTO tombstones (id, seq) VALUES ($a, $b)", row.Id, seq);

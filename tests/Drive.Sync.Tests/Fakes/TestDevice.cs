@@ -54,6 +54,9 @@ public sealed class TestDevice : IAsyncDisposable
     /// <summary>Lets a test run something before chosen adapter calls; takes effect at the next daemon start.</summary>
     public Func<string, string, CancellationToken, Task>? BeforeAdapterCall { get; set; }
 
+    /// <summary>Where the daemon logs; takes effect at the next daemon start.</summary>
+    public Microsoft.Extensions.Logging.ILoggerFactory? LoggerFactory { get; set; }
+
     /// <summary>The adapter factory of the running daemon.</summary>
     public ScriptedAdapterFactory? Adapters { get; private set; }
 
@@ -112,7 +115,7 @@ public sealed class TestDevice : IAsyncDisposable
             Api,
             Adapters,
             options,
-            FileLoggerFactory.FromEnvironment());
+            LoggerFactory ?? FileLoggerFactory.FromEnvironment());
         await Daemon.StartAsync(CancellationToken.None);
     }
 

@@ -469,7 +469,7 @@ public sealed partial class FileProviderAdapter
 
         if (!info.IsDirectory)
         {
-            var hash = await ContentHash.OfFileAsync(LocalFile(domainPath, path), ct).ConfigureAwait(false);
+            var hash = await HashFileAsync(LocalFile(domainPath, path), ct).ConfigureAwait(false);
             row = row with
             {
                 ContentVersion = ContentVersionOfHash(hash),
@@ -550,7 +550,7 @@ public sealed partial class FileProviderAdapter
     private async Task CheckAgainstPendingAsync(ItemRow row, string full, DomainFileInfo info, string path, CancellationToken ct)
     {
         var epoch = SystemEpochOf(row.Id);
-        var diskHash = await ContentHash.OfFileAsync(full, ct).ConfigureAwait(false);
+        var diskHash = await HashFileAsync(full, ct).ConfigureAwait(false);
         if (!StillAsSeen(new Source(full, info.Size, info.ModifiedTicks)))
         {
             // Read while the file was changing under the read: not a save, and the next pass looks at it again.

@@ -443,7 +443,7 @@ internal sealed partial class MountEngine
             if (ex is LocalContentUnreadableException unreadable)
             {
                 // Warned about once per path, and waits longer the longer the refusal lasts.
-                delay = DeferUnreadable(unreadable.Path, unreadable);
+                delay = DeferUnreadable(Store.GetPath(MountId, transfer.NodeId) ?? unreadable.Path, unreadable);
             }
             else
             {

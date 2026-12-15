@@ -144,6 +144,12 @@ Without `since`: reply `anchor`, the current position (backs `currentSyncAnchor`
 or updated), `deleted` (ids removed), `anchor` (the position the reply reaches) and `more` (true when the page was cut at
 1000 items and another request with the new `anchor` continues; the extension passes it as `moreComing`).
 
+`workingSet` (bool, optional) is true when the working-set enumerator is asking. The daemon records the folders (and their
+content versions) that such a reply carries, and a folder it has delivered is moved after any child added to it later so the
+next working-set request reports its new version; a folder never delivered keeps its place ahead of its children. Container
+enumerators filter this same feed to their folder, so they leave `workingSet` out, and an extension that never sends it is
+treated as never delivering folders.
+
 An anchor is `<catalog epoch>.<sequence>`. An anchor from another epoch (the catalog was recreated), from the future, or
 older than the pruned history is refused with `invalid`, which becomes `.syncAnchorExpired` and makes the system
 re-enumerate. The feed is driven by what the engine does: placeholders it materialises, versions it downloads, files it

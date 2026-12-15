@@ -258,7 +258,6 @@ internal sealed partial class MountEngine
                 _eventRetries.Remove(path);
             }
 
-            ReadableAgain(path);
             await StepAsync("reconciled:" + path, ct).ConfigureAwait(false);
         }
         catch (LocalContentUnreadableException ex)

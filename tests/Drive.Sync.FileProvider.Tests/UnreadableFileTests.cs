@@ -23,6 +23,12 @@ public sealed class UnreadableFileTests : IDisposable
     [Fact]
     public async Task A_file_the_platform_refuses_to_read_is_reported_as_unreadable_not_as_changed_and_hashes_once_it_can_be_read()
     {
+        if (Environment.UserName == "root")
+        {
+            // Root reads every file whatever its mode; the file cannot be made unreadable to test it.
+            return;
+        }
+
         var path = Path.Combine(_dir, "refused.bin");
         await File.WriteAllBytesAsync(path, [1, 2, 3]);
         var expected = await ContentHash.OfFileAsync(path, CancellationToken.None);

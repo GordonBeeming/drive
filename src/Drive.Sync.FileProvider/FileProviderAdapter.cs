@@ -442,27 +442,11 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private static string ContentVersionOf(long serverVersion) => "s" + serverVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
     /// <summary>
-    /// The newest change sequence the system has said it holds: the anchor of its latest request for changes. A row at or
-    /// below it is known to the system; one above it may not be yet.
-    /// </summary>
-    private long _systemAnchorSeq;
-
-    private void NoteSystemAnchor(long seq)
-    {
-        long seen;
-        while ((seen = Interlocked.Read(ref _systemAnchorSeq)) < seq && Interlocked.CompareExchange(ref _systemAnchorSeq, seq, seen) != seen)
-        {
-        }
-    }
-
-    /// <summary>
     /// A folder's content version moves whenever the engine changes what is in it. The system's delete of a folder carries the
     /// version of the folder it last placed on disk; a child the engine added after that makes the delete a stale one, which is
     /// refused (and the system puts the folder back and lists it), instead of taking a child that the person deleting the folder
-    /// could not have seen. A folder the system already holds gets a new place in the change feed, after the child that touched
-    /// it, so the system learns the new version with the child. A folder the system has not taken yet keeps its place: the system
-    /// reads it with its current version when it gets to it, and moving it behind its children would deliver them before their
-    /// parent.
+    /// could not have seen. The catalog moves a folder the working set was already handed to a place after the child, so the
+    /// next working-set request reports its new version; a folder it was never handed keeps its place ahead of its children.
     /// </summary>
     private void TouchFolder(string folderId)
     {
@@ -471,12 +455,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             return;
         }
 
-        var known = Interlocked.Read(ref _systemAnchorSeq);
-        _catalog.Update(folderId, r => r with
-        {
-            ContentVersion = "c" + Guid.NewGuid().ToString("N")[..12],
-            ChangeSeq = r.ChangeSeq != 0 && r.ChangeSeq <= known ? _catalog.NextSeq() : r.ChangeSeq,
-        });
+        _catalog.TouchFolder(folderId, "c" + Guid.NewGuid().ToString("N")[..12]);
     }
 
     private static string ContentVersionOfHash(string hash) => "h" + hash[..16];
@@ -718,7 +697,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             return (served, counted);
         }
 
-        var hash = await ContentHash.OfFileAsync(source.FilePath, ct).ConfigureAwait(false);
+        var hash = await HashFileAsync(source.FilePath, ct).ConfigureAwait(false);
 
         // Tests use this to let the system start work on the file between the read and its recording.
         AfterObservedRead?.Invoke(row.Id);
@@ -1017,7 +996,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         // content, so the bytes are compared once more, as close to the removal as this side can get.
         if (onDisk is { IsDirectory: false, IsDataless: false }
             && !string.Equals(
-                await ContentHash.OfFileAsync(LocalFile(domainPath, placeholder.Path), cancellationToken).ConfigureAwait(false),
+                await HashFileAsync(LocalFile(domainPath, placeholder.Path), cancellationToken).ConfigureAwait(false),
                 row.CleanHash, StringComparison.Ordinal))
         {
             throw new ConcurrentEditException(placeholder.Path);
@@ -1327,7 +1306,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         var diskHasIt = Folder is { } folderPath
             && _fs.Stat(LocalFile(folderPath, path)) is { IsDirectory: false, IsDataless: false } onDisk
             && string.Equals(
-                await ContentHash.OfFileAsync(LocalFile(folderPath, path), cancellationToken).ConfigureAwait(false), hash, StringComparison.Ordinal)
+                await HashFileAsync(LocalFile(folderPath, path), cancellationToken).ConfigureAwait(false), hash, StringComparison.Ordinal)
             && onDisk.Size == source.Size;
         string? discard = null;
         var applied = false;
@@ -1377,6 +1356,26 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         if (row.StagedPath is { } staged)
         {
             TryDelete(staged);
+        }
+    }
+
+    /// <summary>
+    /// Hashes a file in the domain folder. A refusal to read it is reported under the mount-relative path, the name the
+    /// engine knows the file by, not the absolute one.
+    /// </summary>
+    private async Task<string> HashFileAsync(string fullPath, CancellationToken ct)
+    {
+        try
+        {
+            return await ContentHash.OfFileAsync(fullPath, ct).ConfigureAwait(false);
+        }
+        catch (LocalContentUnreadableException ex)
+        {
+            var root = _domainPath;
+            var relative = root is not null && fullPath.StartsWith(root, StringComparison.Ordinal)
+                ? Path.GetRelativePath(root, fullPath).Replace(Path.DirectorySeparatorChar, '/')
+                : fullPath;
+            throw new LocalContentUnreadableException(relative, ex.InnerException ?? ex);
         }
     }
 

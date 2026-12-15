@@ -320,7 +320,6 @@ internal sealed partial class MountEngine
         }
 
         var chunks = await HashLocalAsync(path, ct).ConfigureAwait(false);
-        ReadableAgain(path);
         var after = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
 
         // The hash is of the content the adapter named before and after it was read only if the names agree: a save that
