@@ -308,7 +308,6 @@ public sealed partial class FileProviderAdapter
         try
         {
             await OnWatchedPathAsync(path, ct).ConfigureAwait(false);
-            _unreadable.TryRemove(path, out _);
         }
         catch (LocalContentUnreadableException ex)
         {
@@ -381,7 +380,6 @@ public sealed partial class FileProviderAdapter
                 try
                 {
                     await RegisterFoundAsync(domainPath, folder, entry, childPath, found, sink, ct).ConfigureAwait(false);
-                    _unreadable.TryRemove(childPath, out _);
                 }
                 catch (LocalContentUnreadableException ex)
                 {

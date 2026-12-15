@@ -96,7 +96,32 @@ public sealed class TouchedFolderTests(MountFixture mount) : IClassFixture<Mount
 
         var (items, _) = await ChangesAsync(start, workingSet: true);
         var names = items.Select(i => i.Name).ToList();
+        Assert.Contains("undelivered", names);
+        Assert.Contains("first.txt", names);
+        Assert.Contains("second.txt", names);
         Assert.True(names.IndexOf("undelivered") < names.IndexOf("first.txt") && names.IndexOf("undelivered") < names.IndexOf("second.txt"), string.Join(",", names));
+    }
+
+    [Fact]
+    public async Task A_folder_in_a_working_set_reply_that_never_arrived_still_comes_before_a_child_added_since()
+    {
+        var start = await mount.Extension.AnchorAsync();
+        await mount.SeedAsync("lost/first.txt", 300, 45);
+        var folder = await RootFolderAsync("lost");
+        await WaitForChildAsync(folder.Id, "first.txt");
+
+        // The reply to this request is the one that is lost: the system never moves on to the anchor it ends at.
+        await ChangesAsync(start, workingSet: true);
+        await mount.SeedAsync("lost/second.txt", 300, 46);
+        await WaitForChildAsync(folder.Id, "second.txt");
+
+        var (items, _) = await ChangesAsync(start, workingSet: true);
+        var names = items.Select(i => i.Name).ToList();
+        Assert.Contains("lost", names);
+        Assert.Contains("first.txt", names);
+        Assert.Contains("second.txt", names);
+        Assert.True(names.IndexOf("lost") < names.IndexOf("first.txt") && names.IndexOf("lost") < names.IndexOf("second.txt"), string.Join(",", names));
+        Assert.Equal((await mount.Extension.StatAsync(folder.Id)).Item?.ContentVersion, items.Single(i => i.Id == folder.Id).ContentVersion);
     }
 
     [Fact]
@@ -114,6 +139,9 @@ public sealed class TouchedFolderTests(MountFixture mount) : IClassFixture<Mount
 
         var (items, _) = await ChangesAsync(start, workingSet: true);
         var names = items.Select(i => i.Name).ToList();
-        Assert.True(names.IndexOf("legacy") < names.IndexOf("a.txt"), string.Join(",", names));
+        Assert.Contains("legacy", names);
+        Assert.Contains("a.txt", names);
+        Assert.Contains("b.txt", names);
+        Assert.True(names.IndexOf("legacy") < names.IndexOf("a.txt") && names.IndexOf("legacy") < names.IndexOf("b.txt"), string.Join(",", names));
     }
 }

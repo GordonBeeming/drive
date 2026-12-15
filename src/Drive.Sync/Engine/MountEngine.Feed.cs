@@ -162,7 +162,13 @@ internal sealed partial class MountEngine
                 failures = 0;
                 if (deferredPath is not null)
                 {
-                    ReadableAgain(deferredPath);
+                    // The page went through, so the read that was refused has succeeded, unless the path came under an
+                    // ignore rule meanwhile and the page went through without reading it.
+                    if (!_rules.IsIgnored(deferredPath))
+                    {
+                        ReadableAgain(deferredPath);
+                    }
+
                     deferredPath = null;
                 }
                 if (page.Changes.Count == 0 && !page.HasMore && Stopwatch.GetElapsedTime(started) < TimeSpan.FromMilliseconds(100))

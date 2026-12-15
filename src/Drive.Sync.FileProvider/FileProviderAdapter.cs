@@ -1361,20 +1361,22 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
 
     /// <summary>
     /// Hashes a file in the domain folder. A refusal to read it is reported under the mount-relative path, the name the
-    /// engine knows the file by, not the absolute one.
+    /// engine knows the file by, not the absolute one; a read that succeeds is what ends a refusal noted for that path.
     /// </summary>
     private async Task<string> HashFileAsync(string fullPath, CancellationToken ct)
     {
+        var root = _domainPath;
+        var relative = root is not null && fullPath.StartsWith(root, StringComparison.Ordinal)
+            ? Path.GetRelativePath(root, fullPath).Replace(Path.DirectorySeparatorChar, '/')
+            : fullPath;
         try
         {
-            return await ContentHash.OfFileAsync(fullPath, ct).ConfigureAwait(false);
+            var hash = await ContentHash.OfFileAsync(fullPath, ct).ConfigureAwait(false);
+            _unreadable.TryRemove(relative, out _);
+            return hash;
         }
         catch (LocalContentUnreadableException ex)
         {
-            var root = _domainPath;
-            var relative = root is not null && fullPath.StartsWith(root, StringComparison.Ordinal)
-                ? Path.GetRelativePath(root, fullPath).Replace(Path.DirectorySeparatorChar, '/')
-                : fullPath;
             throw new LocalContentUnreadableException(relative, ex.InnerException ?? ex);
         }
     }
