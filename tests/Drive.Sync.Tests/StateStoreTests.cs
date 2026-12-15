@@ -262,4 +262,113 @@ public sealed class StateStoreTests : IDisposable
         Assert.Equal(composed, store.FindChild(mount, root, ComposedName)?.NodeId);
         Assert.Equal(decomposed, store.FindChild(mount, root, DecomposedName)?.NodeId);
     }
+
+    private const string MixedName = "caf\u00E9 nai\u0308ve.txt";
+
+    [Fact]
+    public void A_name_stored_with_a_mix_of_both_spellings_is_found_by_either_whole_spelling()
+    {
+        using var store = StateStore.Open(DbPath);
+        var (mount, root) = SeedRoot(store);
+        var id = NodeId.New();
+        store.UpsertNode(new NodeRow(mount, id, root, MixedName, NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null));
+
+        Assert.Equal(id, store.FindChild(mount, root, "caf\u00E9 na\u00EFve.txt")?.NodeId);
+        Assert.Equal(id, store.FindChild(mount, root, "cafe\u0301 nai\u0308ve.txt")?.NodeId);
+        Assert.Equal(id, store.FindChild(mount, root, MixedName)?.NodeId);
+    }
+
+    [Fact]
+    public void A_renamed_node_is_found_under_its_new_spelling()
+    {
+        using var store = StateStore.Open(DbPath);
+        var (mount, root) = SeedRoot(store);
+        var id = NodeId.New();
+        store.UpsertNode(new NodeRow(mount, id, root, "plain.txt", NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null));
+
+        store.SetParentAndName(mount, id, root, MixedName);
+
+        Assert.Equal(id, store.FindChild(mount, root, "caf\u00E9 na\u00EFve.txt")?.NodeId);
+        Assert.Null(store.FindChild(mount, root, "plain.txt"));
+    }
+
+    [Fact]
+    public void On_a_file_system_that_keeps_the_spellings_apart_they_are_two_nodes()
+    {
+        using var store = StateStore.Open(DbPath);
+        var (mount, root) = SeedRoot(store);
+        store.UseNormalizationFolding(mount, () => false);
+        var composed = NodeId.New();
+        store.UpsertNode(new NodeRow(mount, composed, root, ComposedName, NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null));
+
+        Assert.Equal(composed, store.FindChild(mount, root, ComposedName)?.NodeId);
+        Assert.Null(store.FindChild(mount, root, DecomposedName));
+        Assert.Null(store.FindByPath(mount, root, DecomposedName));
+
+        var decomposed = NodeId.New();
+        store.UpsertNode(new NodeRow(mount, decomposed, root, DecomposedName, NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null));
+        Assert.Equal(decomposed, store.FindChild(mount, root, DecomposedName)?.NodeId);
+        Assert.Equal(composed, store.FindChild(mount, root, ComposedName)?.NodeId);
+    }
+
+    [Fact]
+    public void On_a_file_system_that_folds_the_spellings_they_are_one_node()
+    {
+        using var store = StateStore.Open(DbPath);
+        var (mount, root) = SeedRoot(store);
+        store.UseNormalizationFolding(mount, () => true);
+        var id = NodeId.New();
+        store.UpsertNode(new NodeRow(mount, id, root, ComposedName, NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null));
+
+        Assert.Equal(id, store.FindChild(mount, root, DecomposedName)?.NodeId);
+    }
+
+    private void MakeLegacyDatabase(Action<StateStore, MountId, NodeId> seed, out MountId mount, out NodeId root)
+    {
+        using (var store = StateStore.Open(DbPath))
+        {
+            (mount, root) = SeedRoot(store);
+            seed(store, mount, root);
+        }
+
+        // A database written before the composed name column existed.
+        using var raw = new SqliteConnection($"Data Source={DbPath};Pooling=False");
+        raw.Open();
+        using var cmd = raw.CreateCommand();
+        cmd.CommandText = "DROP INDEX ix_nodes_name_form; ALTER TABLE nodes DROP COLUMN name_form; PRAGMA user_version = 7;";
+        cmd.ExecuteNonQuery();
+    }
+
+    [Fact]
+    public void The_migration_fills_in_the_composed_name_of_rows_that_were_stored_before_it()
+    {
+        var id = NodeId.New();
+        MakeLegacyDatabase((store, mount, root) =>
+            store.UpsertNode(new NodeRow(mount, id, root, MixedName, NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null)),
+            out var mount, out var root);
+
+        using var migrated = StateStore.Open(DbPath);
+
+        Assert.Equal(StateStore.CurrentSchemaVersion, migrated.SchemaVersion);
+        Assert.Equal(id, migrated.FindChild(mount, root, "caf\u00E9 na\u00EFve.txt")?.NodeId);
+        Assert.Equal(id, migrated.FindChild(mount, root, "cafe\u0301 nai\u0308ve.txt")?.NodeId);
+    }
+
+    [Fact]
+    public void The_migration_keeps_both_rows_when_both_spellings_were_stored_and_each_is_found_as_itself()
+    {
+        var composed = NodeId.New();
+        var decomposed = NodeId.New();
+        MakeLegacyDatabase((store, mount, root) =>
+        {
+            store.UpsertNode(new NodeRow(mount, composed, root, ComposedName, NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null));
+            store.UpsertNode(new NodeRow(mount, decomposed, root, DecomposedName, NodeKind.File, null, 1, default, 1, NodeState.Placeholder, true, 0, 0, null));
+        }, out var mount, out var root);
+
+        using var migrated = StateStore.Open(DbPath);
+
+        Assert.Equal(2, migrated.ListChildren(mount, root).Count);
+        Assert.Equal(composed, migrated.FindChild(mount, root, ComposedName)?.NodeId);
+        Assert.Equal(decomposed, migrated.FindChild(mount, root, DecomposedName)?.NodeId);
+    }
 }

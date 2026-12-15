@@ -668,24 +668,29 @@ public sealed partial class FileProviderAdapter
             return row;
         }
 
-        if (_catalog.FindChild(parent.Id, newName) is { } occupant && occupant.Id != row.Id)
+        // Every row the destination name is stored under, in any spelling, apart from the renamed item itself. Looking
+        // the name up as one row would return the item itself when it owns one spelling and a stray row holds another,
+        // and the stray row would then still be there when the item takes its spelling.
+        var occupants = _catalog.FindSpellings(parent.Id, newName).Where(o => o.Id != row.Id).ToList();
+        if (occupants.Any(o => !IsUnconfirmed(o)))
         {
-            if (!IsUnconfirmed(occupant))
-            {
-                failure = (WireErrorCodes.Exists, "An item with that name already exists.");
-                return row;
-            }
+            failure = (WireErrorCodes.Exists, "An item with that name already exists.");
+            return row;
+        }
 
-            // The daemon found the file at its new name in the folder before the system reported the rename, and took
-            // it for a new file. The system's rename is the truth: that item is the renamed one, and the system never
-            // heard of the daemon's.
+        // The daemon found the file at its new name in the folder before the system reported the rename, and took
+        // it for a new file. The system's rename is the truth: that item is the renamed one, and the system never
+        // heard of the daemon's.
+        foreach (var occupant in occupants)
+        {
             foreach (var removed in _catalog.RemoveSubtree(occupant.Id, tombstone: false))
             {
                 DeleteStaged(removed);
             }
         }
 
-        if (row.Parent == parent.Id && row.Name == newName)
+        // A name that is the same up to composition is not a rename: the stored spelling stays as it was.
+        if (row.Parent == parent.Id && NameForms.SameName(row.Name, newName))
         {
             return row;
         }

@@ -149,3 +149,73 @@ public sealed class NormalisationTests : IAsyncLifetime
         Assert.Equal(WireErrorCodes.Exists, reply.Error?.Code);
     }
 }
+
+/// <summary>A catalog written before names were folded can hold the owner of a file in one spelling and a stray row in the other.</summary>
+public sealed class LegacyDuplicateTests : IAsyncLifetime
+{
+    private const string Composed = "legacy \u00E9.txt";
+    private const string Decomposed = "legacy e\u0301.txt";
+
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "fl" + Guid.NewGuid().ToString("N")[..8]);
+    private FakeSystem _system = null!;
+    private FileProviderAdapterFactory _factory = null!;
+    private FileProviderAdapter _adapter = null!;
+    private ExtensionClient _client = null!;
+
+    public async Task InitializeAsync()
+    {
+        var state = Path.Combine(_root, "state");
+        Directory.CreateDirectory(state);
+        using (var seed = Drive.Sync.FileProvider.Catalog.ItemCatalog.Open(Path.Combine(state, "fileprovider-catalog.db")))
+        {
+            var seq = seed.NextSeq();
+            seed.Save(new Drive.Sync.FileProvider.Catalog.ItemRow
+            {
+                Id = "owner", Parent = Drive.Sync.FileProvider.Catalog.ItemCatalog.RootId, Name = Decomposed, IsDirectory = false,
+                EngineId = "node-1", MetaVersion = seq, ChangeSeq = seq,
+            });
+            seed.Save(new Drive.Sync.FileProvider.Catalog.ItemRow
+            {
+                Id = FileProviderAdapter.WatcherIdPrefix + "stray", Parent = Drive.Sync.FileProvider.Catalog.ItemCatalog.RootId,
+                Name = Composed, IsDirectory = false, ChangeSeq = 0,
+            });
+        }
+
+        _system = new FakeSystem(_root) { AutoDownload = false };
+        _factory = FileProviderAdapterFactory.ForTesting(
+            new FileProviderOptions { GroupContainer = _system.SocketDirectory, WatchDomainFolder = false, PollInterval = TimeSpan.FromHours(1) },
+            _system, _system, null, new SkewedTimeProvider());
+        var context = new PlatformAdapterContext(MountId.New(), "m", Path.Combine(_root, "link"), state);
+        _adapter = (FileProviderAdapter)_factory.Create(context);
+        _client = new ExtensionClient(_system.SocketPath, _adapter.Domain);
+        await _adapter.StartAsync(new NullSink(), CancellationToken.None);
+    }
+
+    public async Task DisposeAsync()
+    {
+        await _adapter.DisposeAsync();
+        await _factory.DisposeAsync();
+        Directory.Delete(_root, recursive: true);
+    }
+
+    private sealed class NullSink : ILocalEventSink
+    {
+        public bool IsIgnored(string path) => false;
+
+        public Task ReportAsync(LocalEvent localEvent, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task A_rename_that_carries_the_owners_name_removes_the_stray_row_and_keeps_the_owner()
+    {
+        var (reply, _) = await _client.SendAsync(new WireRequest
+        {
+            Op = WireOps.Modify, Item = "owner", Parent = WireIds.Root, Name = Decomposed, Fields = [WireFields.Name],
+        });
+
+        Assert.True(reply.Ok, reply.Error?.Message);
+        var children = await _client.ListAsync(WireIds.Root);
+        Assert.Equal(["owner"], children.Select(c => c.Id));
+    }
+}
+

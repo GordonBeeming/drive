@@ -196,6 +196,13 @@ public interface IPlatformAdapter : IAsyncDisposable
     string NameKey(string name) => name.Normalize(NormalizationForm.FormC).ToUpperInvariant();
 
     /// <summary>
+    /// Whether the file system treats a composed and a decomposed spelling of a name as one file, so the engine finds a
+    /// node by either. An adapter on a file system that keeps them apart (two files) returns false, and the engine then
+    /// matches names exactly. The default is macOS's behaviour.
+    /// </summary>
+    bool FoldsNormalization => true;
+
+    /// <summary>
     /// Whether this adapter fills <see cref="LocalState.AccessedAt"/> for materialised files with when they were last
     /// used. The engine evicts files that have not been used within the cold-after age only for an adapter that says so;
     /// one that cannot tell (the default) keeps its files until the user evicts them, because a timestamp only the engine

@@ -68,6 +68,7 @@ public sealed class FolderAdapterTests : IDisposable
 
         Assert.True(Drive.Sync.Platform.UnicodeNames.NormalizationWorks);
         Assert.Equal(folds, _adapter.NameKey("n\u00E9.txt") == _adapter.NameKey("ne\u0301.txt"));
+        Assert.Equal(folds, _adapter.FoldsNormalization);
     }
 
     [Fact]

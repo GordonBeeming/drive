@@ -85,6 +85,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
         _slots = new SemaphoreSlim(ctx.Options.TransferConcurrency);
         _downloader = new ChunkDownloader(ctx.Api, ctx.Options.DownloadParallelism);
         ctx.Store.UseNameKeys(MountId, adapter.NameKey);
+        ctx.Store.UseNormalizationFolding(MountId, () => adapter.FoldsNormalization);
     }
 
     public MountId MountId { get; }

@@ -120,4 +120,26 @@ public sealed class RulesTests
     {
         Assert.Equal(TimeSpan.FromDays(36_500), Matcher(new RuleSet(ColdAfterDays: int.MaxValue)).ColdAfter);
     }
+
+    [Fact]
+    public void A_decomposed_ignore_pattern_ignores_a_composed_path_and_the_reverse()
+    {
+        var decomposedRule = Matcher(new RuleSet { IgnoreGlobs = ["cafe\u0301*"] });
+        var composedRule = Matcher(new RuleSet { IgnoreGlobs = ["docs/caf\u00E9.txt"] });
+
+        Assert.True(decomposedRule.IsIgnored("caf\u00E9 notes.txt"));
+        Assert.True(decomposedRule.IsIgnored("cafe\u0301 notes.txt"));
+        Assert.True(composedRule.IsIgnored("docs/cafe\u0301.txt"));
+        Assert.True(composedRule.IsIgnored("docs/caf\u00E9.txt"));
+        Assert.False(composedRule.IsIgnored("docs/CAF\u00C9.txt"));
+    }
+
+    [Fact]
+    public void A_root_marker_matches_by_either_spelling()
+    {
+        var matcher = Matcher(new RuleSet { RootMarkers = ["cafe\u0301.proj"] });
+
+        Assert.True(matcher.IsRootMarker("caf\u00E9.proj"));
+        Assert.True(matcher.IsRootMarker("cafe\u0301.proj"));
+    }
 }

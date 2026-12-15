@@ -191,4 +191,33 @@ public sealed class PathTests
         await Assert.ThrowsAsync<CommandFailedException>(
             () => resolver.ResolveAsync(mount, MountPath.Parse("work:/CAF\u00C9.txt", true), CancellationToken.None));
     }
+
+    [Fact]
+    public async Task An_exact_match_on_a_later_page_beats_an_equivalent_one_on_an_earlier_page()
+    {
+        var api = new FakeDriveApi { PageSize = 1 };
+        var mount = api.AddMount("work");
+        api.AddFile(mount, api.Root(mount), "cafe\u0301.txt");
+        var exact = api.AddFile(mount, api.Root(mount), "caf\u00E9.txt");
+        var resolver = new PathResolver(api);
+
+        var found = await resolver.ResolveAsync(mount, MountPath.Parse("work:/caf\u00E9.txt", true), CancellationToken.None);
+
+        Assert.Equal(exact.Id, found.Id);
+    }
+
+    [Fact]
+    public async Task Two_equivalent_names_and_no_exact_one_is_an_ambiguous_name()
+    {
+        var api = new FakeDriveApi { PageSize = 1 };
+        var mount = api.AddMount("work");
+        api.AddFile(mount, api.Root(mount), "caf\u00E9 na\u00EFve.txt");
+        api.AddFile(mount, api.Root(mount), "cafe\u0301 nai\u0308ve.txt");
+        var resolver = new PathResolver(api);
+
+        var error = await Assert.ThrowsAsync<CommandFailedException>(
+            () => resolver.ResolveAsync(mount, MountPath.Parse("work:/caf\u00E9 nai\u0308ve.txt", true), CancellationToken.None));
+
+        Assert.Contains("ambiguous", error.Message, StringComparison.OrdinalIgnoreCase);
+    }
 }
