@@ -22,7 +22,7 @@ internal static class NodeCommands
 
     private static Command CreateLs(CliContext context)
     {
-        var target = new Argument<string>("path") { Description = "<mount> or <mount>:/path." };
+        var target = new Argument<string>("path") { Description = "<mount> or <mount>/path. <mount>:/path means the same." };
         var limit = new Option<int?>("--limit") { Description = "Stop after this many entries. Without it, every entry is listed." };
         var json = CommandHelpers.JsonOption();
         var ls = new Command("ls", "List a folder, or describe a file.") { target, limit, json };
@@ -32,7 +32,7 @@ internal static class NodeCommands
 
     private static Command CreateRm(CliContext context)
     {
-        var target = new Argument<string>("path") { Description = "<mount>:/path of the file or folder to delete." };
+        var target = new Argument<string>("path") { Description = "<mount>/path of the file or folder to delete." };
         var rm = new Command("rm", "Delete a file or folder.") { target };
         rm.SetHandler(context, (parse, ct) => RemoveAsync(context, parse.GetRequiredValue(target), ct));
         return rm;
@@ -40,7 +40,7 @@ internal static class NodeCommands
 
     private static Command CreateMkdir(CliContext context)
     {
-        var target = new Argument<string>("path") { Description = "<mount>:/path of the folder to create. Its parent must exist." };
+        var target = new Argument<string>("path") { Description = "<mount>/path of the folder to create. Its parent must exist." };
         var mkdir = new Command("mkdir", "Create a folder.") { target };
         mkdir.SetHandler(context, (parse, ct) => MakeDirectoryAsync(context, parse.GetRequiredValue(target), ct));
         return mkdir;
@@ -48,8 +48,8 @@ internal static class NodeCommands
 
     private static Command CreateMv(CliContext context)
     {
-        var source = new Argument<string>("source") { Description = "<mount>:/path to move or rename." };
-        var destination = new Argument<string>("destination") { Description = "<mount>:/path to move it to. An existing folder receives it." };
+        var source = new Argument<string>("source") { Description = "<mount>/path to move or rename." };
+        var destination = new Argument<string>("destination") { Description = "<mount>/path to move it to. An existing folder receives it." };
         var mv = new Command("mv", "Move or rename a file or folder within a mount.") { source, destination };
         mv.SetHandler(context, (parse, ct) => MoveAsync(context, parse.GetRequiredValue(source), parse.GetRequiredValue(destination), ct));
         return mv;
@@ -57,7 +57,7 @@ internal static class NodeCommands
 
     private static Command CreateUnlock(CliContext context)
     {
-        var target = new Argument<string>("path") { Description = "<mount>:/path of the file to unlock." };
+        var target = new Argument<string>("path") { Description = "<mount>/path of the file to unlock." };
         var unlock = new Command("unlock", "Clear the lease and any pending upload on a file, so another machine can take it. Owners only.") { target };
         unlock.SetHandler(context, (parse, ct) => UnlockAsync(context, parse.GetRequiredValue(target), ct));
         return unlock;

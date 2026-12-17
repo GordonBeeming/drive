@@ -22,7 +22,7 @@ internal static class DaemonCommands
 
     private static Command CreateStatus(CliContext context)
     {
-        var path = new Argument<string?>("path") { Description = "A file or folder, as a local path or <mount>:/path.", Arity = ArgumentArity.ZeroOrOne };
+        var path = new Argument<string?>("path") { Description = "A file or folder: <mount>, <mount>/path or a local path. A mount is looked for first; ./name means a local folder, :name always a mount.", Arity = ArgumentArity.ZeroOrOne };
         var json = CommandHelpers.JsonOption();
         var status = new Command("status", "Show whether you are signed in, what the sync service is doing and how each mount is doing.") { path, json };
         status.SetHandler(context, (parse, ct) => StatusAsync(context, parse.GetValue(path), parse.GetValue(json), ct));
@@ -31,7 +31,7 @@ internal static class DaemonCommands
 
     private static Command CreatePull(CliContext context)
     {
-        var path = PathArgument("The file or folder to bring local, as a local path or <mount>:/path. The project around it comes too.");
+        var path = PathArgument("The file or folder to bring local: <mount>/path or a local path (a mount is looked for first; ./name means a local folder). The project around it comes too.");
         var pull = new Command("pull", "Download a file, or a folder, and the project it belongs to.") { path };
         pull.SetHandler(context, (parse, ct) => PullAsync(context, parse.GetRequiredValue(path), ct));
         return pull;
@@ -39,7 +39,7 @@ internal static class DaemonCommands
 
     private static Command CreateEvict(CliContext context)
     {
-        var path = PathArgument("The file or folder to send back to placeholders, as a local path or <mount>:/path.");
+        var path = PathArgument("The file or folder to send back to placeholders: <mount>/path or a local path (a mount is looked for first; ./name means a local folder).");
         var evict = new Command("evict", "Free the disk space of files that are already uploaded. Files with unsaved changes are kept.") { path };
         evict.SetHandler(context, (parse, ct) => EvictAsync(context, parse.GetRequiredValue(path), ct));
         return evict;
@@ -78,13 +78,15 @@ internal static class DaemonCommands
         var marker = new Option<string[]>("--marker") { Description = "A file or folder name that marks a project root, such as .git. Repeat for several; replaces the current list." };
         var ignore = new Option<string[]>("--ignore") { Description = "A pattern for paths that are never synced, such as node_modules. Repeat for several; replaces the current list." };
         var cold = new Option<int?>("--cold-after") { Description = "Days without use before an uploaded file goes back to a placeholder." };
-        var set = new Command("set", "Change a mount's rules. Anything you leave out stays as it is.") { setMount, marker, ignore, cold };
+        var noPull = new Option<string[]>("--no-pull-marker") { Description = "A file or folder name that marks a folder as never a project root, such as .drive-no-pull: opening a file in it brings down that file alone, and folders below it never pull it. Repeat for several; replaces the current list." };
+        var set = new Command("set", "Change a mount's rules. Anything you leave out stays as it is.") { setMount, marker, ignore, cold, noPull };
         set.SetHandler(context, (parse, ct) => RuleSetAsync(
             context,
             parse.GetRequiredValue(setMount),
             parse.GetValue(marker),
             parse.GetValue(ignore),
             parse.GetValue(cold),
+            parse.GetValue(noPull),
             ct));
 
         rule.Subcommands.Add(list);
@@ -92,16 +94,31 @@ internal static class DaemonCommands
         return rule;
     }
 
+    /// <summary>
+    /// Reads a path argument. A text that names a mount, or might, costs a question to the service about which mounts are
+    /// attached; a path that says it is local is read as it stands.
+    /// </summary>
+    private static async Task<DaemonPath> ParseTargetAsync(CliContext context, IDaemonClient daemon, string pathText, CancellationToken cancellationToken)
+    {
+        IReadOnlyCollection<DaemonPath.Attached> attached = [];
+        if (DaemonPath.NeedsAttachedMounts(pathText))
+        {
+            var known = await daemon.StatusAsync(null, null, cancellationToken).ConfigureAwait(false);
+            attached = [.. known.Mounts.Select(m => new DaemonPath.Attached(m.Name, m.MountId.ToString()))];
+        }
+
+        return DaemonPath.Parse(pathText, Environment.CurrentDirectory, HomeDirectory(context), attached);
+    }
+
     internal static async Task<int> StatusAsync(CliContext context, string? pathText, bool json, CancellationToken cancellationToken)
     {
         var session = ReadSession(context);
-        var target = pathText is null ? null : DaemonPath.Parse(pathText, Environment.CurrentDirectory, HomeDirectory(context));
-
         DaemonStatus? status = null;
         DaemonNotRunningException? notRunning = null;
         try
         {
             await using var daemon = await ConnectWithRetryAsync(context, cancellationToken).ConfigureAwait(false);
+            var target = pathText is null ? null : await ParseTargetAsync(context, daemon, pathText, cancellationToken).ConfigureAwait(false);
             status = await daemon.StatusAsync(target?.Path, target?.Mount, cancellationToken).ConfigureAwait(false);
         }
         catch (DaemonNotRunningException ex)
@@ -219,8 +236,8 @@ internal static class DaemonCommands
 
     internal static async Task<int> PullAsync(CliContext context, string pathText, CancellationToken cancellationToken)
     {
-        var target = DaemonPath.Parse(pathText, Environment.CurrentDirectory, HomeDirectory(context));
         await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+        var target = await ParseTargetAsync(context, daemon, pathText, cancellationToken).ConfigureAwait(false);
         var result = await daemon.PullAsync(target.Path, target.Mount, wait: true, cancellationToken).ConfigureAwait(false);
 
         context.Console.Out.WriteLine(result.Hydrated
@@ -231,8 +248,8 @@ internal static class DaemonCommands
 
     internal static async Task<int> EvictAsync(CliContext context, string pathText, CancellationToken cancellationToken)
     {
-        var target = DaemonPath.Parse(pathText, Environment.CurrentDirectory, HomeDirectory(context));
         await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+        var target = await ParseTargetAsync(context, daemon, pathText, cancellationToken).ConfigureAwait(false);
         var result = await daemon.EvictAsync(target.Path, target.Mount, cancellationToken).ConfigureAwait(false);
 
         context.Console.Out.WriteLine($"Evicted {result.Evicted} file(s).");
@@ -288,11 +305,12 @@ internal static class DaemonCommands
         string[]? markers,
         string[]? ignores,
         int? coldAfterDays,
+        string[]? noPullMarkers,
         CancellationToken cancellationToken)
     {
-        if (markers is not { Length: > 0 } && ignores is not { Length: > 0 } && coldAfterDays is null)
+        if (markers is not { Length: > 0 } && ignores is not { Length: > 0 } && coldAfterDays is null && noPullMarkers is not { Length: > 0 })
         {
-            throw new UsageException("Nothing to change. Pass --marker, --ignore or --cold-after.");
+            throw new UsageException("Nothing to change. Pass --marker, --ignore, --cold-after or --no-pull-marker.");
         }
 
         // Large enough to mean "never", small enough that the service can turn it into a time span.
@@ -301,7 +319,7 @@ internal static class DaemonCommands
             throw new UsageException($"--cold-after must be between 0 and {MaxColdAfterDays} days.");
         }
 
-        if ((markers ?? []).Concat(ignores ?? []).Any(string.IsNullOrWhiteSpace))
+        if ((markers ?? []).Concat(ignores ?? []).Concat(noPullMarkers ?? []).Any(string.IsNullOrWhiteSpace))
         {
             throw new UsageException("Markers and ignore patterns cannot be empty.");
         }
@@ -309,7 +327,8 @@ internal static class DaemonCommands
         var update = new RuleSet(
             markers is { Length: > 0 } ? markers : null,
             ignores is { Length: > 0 } ? ignores : null,
-            coldAfterDays);
+            coldAfterDays,
+            noPullMarkers is { Length: > 0 } ? noPullMarkers : null);
 
         await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
         var now = await daemon.SetRulesAsync(mount, update, cancellationToken).ConfigureAwait(false);
@@ -320,7 +339,8 @@ internal static class DaemonCommands
     internal static string RenderRules(RuleSet rules) =>
         $"markers:    {string.Join(", ", rules.RootMarkers ?? [])}\n"
         + $"ignore:     {string.Join(", ", rules.IgnoreGlobs ?? [])}\n"
-        + $"cold after: {rules.ColdAfterDays?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "never"} days\n";
+        + $"cold after: {rules.ColdAfterDays?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "never"} days\n"
+        + $"no pull:    {(rules.NoPullMarkers is { Count: > 0 } none ? string.Join(", ", none) : "-")}\n";
 
     /// <summary>The named mount, or every attached mount when none is named.</summary>
     internal static async Task<IReadOnlyList<string>> MountNamesAsync(IDaemonClient daemon, string? mount, CancellationToken cancellationToken)

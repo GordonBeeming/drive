@@ -446,7 +446,12 @@ internal sealed partial class MountEngine
                 hydrated = node.State is NodeState.Dirty or NodeState.Uploading;
             }
 
-            (scope, recursive) = FindProjectRoot(path);
+            if (FindProjectRoot(path) is not { } project)
+            {
+                return new PullResult(path, hydrated, 0, 0);
+            }
+
+            (scope, recursive) = project;
         }
         else
         {
@@ -563,18 +568,28 @@ internal sealed partial class MountEngine
     /// <summary>
     /// What to pull along with a file. The nearest folder up the tree that holds a root marker, with everything under
     /// it. A file with no project around it (for instance one at the top of a mount that holds many) pulls only the
-    /// files beside it, never the folders below.
+    /// files beside it, never the folders below. A folder that holds a no-pull marker is never a project, whatever
+    /// else it holds: a file opened in it pulls nothing along (null), and the search from further down stops there,
+    /// so it cannot reach a larger project above.
     /// </summary>
-    private (string Scope, bool Recursive) FindProjectRoot(string filePath)
+    private (string Scope, bool Recursive)? FindProjectRoot(string filePath)
     {
         var fallback = RelPath.Parent(filePath);
         var folder = fallback;
         while (true)
         {
-            if (FindByPath(folder) is { Kind: NodeKind.Folder } row
-                && Store.ListChildren(MountId, row.NodeId).Any(c => _rules.IsRootMarker(c.Name)))
+            if (FindByPath(folder) is { Kind: NodeKind.Folder } row)
             {
-                return (folder, true);
+                var names = Store.ListChildren(MountId, row.NodeId).Select(c => c.Name).ToList();
+                if (names.Any(_rules.IsNoPullMarker))
+                {
+                    return folder == fallback ? null : (fallback, false);
+                }
+
+                if (names.Any(_rules.IsRootMarker))
+                {
+                    return (folder, true);
+                }
             }
 
             if (folder.Length == 0)

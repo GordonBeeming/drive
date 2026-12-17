@@ -100,7 +100,7 @@ public sealed class DaemonCommandTests
 
         await cli.RunAsync("status", "work:/src");
 
-        Assert.Equal(["status:work:src"], cli.Daemon.Calls);
+        Assert.Equal(["status::", "status:work:src"], cli.Daemon.Calls);
     }
 
     [Fact]
@@ -110,7 +110,7 @@ public sealed class DaemonCommandTests
 
         Assert.Equal(0, await cli.RunAsync("pull", "work:/proj/main.cs"));
 
-        Assert.Equal(["pull:work:proj/main.cs:True"], cli.Daemon.Calls);
+        Assert.Equal(["status::", "pull:work:proj/main.cs:True"], cli.Daemon.Calls);
         Assert.Contains("3 more file(s)", cli.Console.StdOut);
         Assert.True(cli.Daemon.Disposed);
     }
@@ -216,6 +216,22 @@ public sealed class DaemonCommandTests
         cli.Daemon.Calls.Clear();
         Assert.Equal(0, await cli.RunAsync("rule", "set", "work", "--ignore", "target"));
         Assert.Equal(["rules.set:work::target:"], cli.Daemon.Calls);
+    }
+
+    [Fact]
+    public async Task Rule_set_takes_no_pull_markers_and_rule_list_shows_them()
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(0, await cli.RunAsync("rule", "list", "work"));
+        Assert.Contains("no pull:    -", cli.Console.StdOut);
+
+        cli.Daemon.Calls.Clear();
+        Assert.Equal(0, await cli.RunAsync("rule", "set", "work", "--no-pull-marker", ".drive-no-pull", "--no-pull-marker", "*.big"));
+
+        Assert.Equal(["rules.set:work::::.drive-no-pull|*.big"], cli.Daemon.Calls);
+        Assert.Contains("no pull:    .drive-no-pull, *.big", cli.Console.StdOut);
+        Assert.Contains("markers:    .git, *.sln, *.slnx, package.json", cli.Console.StdOut);
     }
 
     [Theory]
@@ -370,5 +386,153 @@ public sealed class DaemonCommandTests
         using var doc = System.Text.Json.JsonDocument.Parse(cli.Console.StdOut);
         Assert.Equal("work", doc.RootElement.GetProperty("mount").GetString());
         Assert.Equal("/Users/someone/Kept Changes", doc.RootElement.GetProperty("preservedPath").GetString());
+    }
+
+    private static readonly DaemonPath.Attached[] Attached =
+        [new("work", "id-work"), new("docs", "id-docs"), new("team", "id-team"), new("team/work", "id-team-work")];
+
+    [Theory]
+    [InlineData("work", "id-work", "")]
+    [InlineData("work/src/a.cs", "id-work", "src/a.cs")]
+    [InlineData("WORK/src", "id-work", "src")]
+    [InlineData("team/src", "id-team", "src")]
+    [InlineData("team/work", "id-team-work", "")]
+    [InlineData("team/work/src", "id-team-work", "src")]
+    [InlineData("team/workshop", "id-team", "workshop")]
+    public void A_path_names_an_attached_mount_before_a_local_folder_and_says_which_by_its_id(string text, string mount, string path)
+    {
+        var parsed = DaemonPath.Parse(text, "/WORKDIR", "/home/u", Attached);
+
+        Assert.Equal(mount, parsed.Mount);
+        Assert.Equal(path, parsed.Path);
+    }
+
+    [Theory]
+    [InlineData(":work", "id-work", "")]
+    [InlineData(":work/src", "id-work", "src")]
+    [InlineData(":WORK/src", "id-work", "src")]
+    [InlineData("work:/src", "id-work", "src")]
+    [InlineData("team/work:/reports", "id-team-work", "reports")]
+    [InlineData("team/work:", "id-team-work", "")]
+    [InlineData(":team/work:/reports", "id-team-work", "reports")]
+    [InlineData(":other/src", "other", "src")]
+    [InlineData("other:/src", "other", "src")]
+    public void A_colon_names_a_mount_by_its_id_when_attached_and_as_typed_when_not(string text, string mount, string path)
+    {
+        var parsed = DaemonPath.Parse(text, "/WORKDIR", "/home/u", Attached);
+
+        Assert.Equal(mount, parsed.Mount);
+        Assert.Equal(path, parsed.Path);
+    }
+
+    [Theory]
+    [InlineData("other", "/WORKDIR/other")]
+    [InlineData("other/src", "/WORKDIR/other/src")]
+    [InlineData("workshop/src", "/WORKDIR/workshop/src")]
+    [InlineData("./work", "/WORKDIR/work")]
+    [InlineData("./work/src", "/WORKDIR/work/src")]
+    [InlineData("../work", "/work")]
+    [InlineData(".", "/WORKDIR")]
+    [InlineData("/abs/work", "/abs/work")]
+    [InlineData("~/work", "/home/u/work")]
+    public void A_path_that_names_no_attached_mount_or_says_it_is_local_is_a_local_path(string text, string expected)
+    {
+        var parsed = DaemonPath.Parse(text, "/WORKDIR", "/home/u", Attached);
+
+        Assert.Null(parsed.Mount);
+        Assert.Equal(expected, parsed.Path);
+    }
+
+    [Fact]
+    public void An_exact_mount_name_wins_and_a_choice_that_stays_open_is_refused()
+    {
+        DaemonPath.Attached[] twoCases = [new("work", "id-lower"), new("Work", "id-upper")];
+        Assert.Equal("id-upper", DaemonPath.Parse("Work/a", "/WORKDIR", "/home/u", twoCases).Mount);
+
+        var byCase = Assert.Throws<UsageException>(() => DaemonPath.Parse("WORK/a", "/WORKDIR", "/home/u", twoCases));
+        Assert.Contains("Work (id-upper), work (id-lower)", byCase.Message);
+
+        DaemonPath.Attached[] sameName = [new("work", "id-1"), new("work", "id-2")];
+        var byName = Assert.Throws<UsageException>(() => DaemonPath.Parse("work/a", "/WORKDIR", "/home/u", sameName));
+        Assert.Contains("work (id-1), work (id-2)", byName.Message);
+
+        // The same rules hold when the mount is named outright.
+        Assert.Equal("id-upper", DaemonPath.Parse(":Work/a", "/WORKDIR", "/home/u", twoCases).Mount);
+        Assert.Equal("id-lower", DaemonPath.Parse("work:/a", "/WORKDIR", "/home/u", twoCases).Mount);
+        Assert.Throws<UsageException>(() => DaemonPath.Parse(":WORK/a", "/WORKDIR", "/home/u", twoCases));
+        Assert.Throws<UsageException>(() => DaemonPath.Parse("work:/a", "/WORKDIR", "/home/u", sameName));
+    }
+
+    [Fact]
+    public void The_longest_mount_name_wins_before_the_spelling_of_a_shorter_one_is_weighed()
+    {
+        DaemonPath.Attached[] mounts = [new("team", "id-team"), new("TEAM/work", "id-team-work")];
+
+        Assert.Equal("id-team-work", DaemonPath.Parse("team/work/file", "/WORKDIR", "/home/u", mounts).Mount);
+        Assert.Equal("file", DaemonPath.Parse("team/work/file", "/WORKDIR", "/home/u", mounts).Path);
+        Assert.Equal("id-team", DaemonPath.Parse("team/other", "/WORKDIR", "/home/u", mounts).Mount);
+    }
+
+    [Fact]
+    public void Where_a_mount_is_attached_is_always_read_as_a_local_path()
+    {
+        var parsed = DaemonPath.Parse("work", "/WORKDIR", "/home/u");
+
+        Assert.Null(parsed.Mount);
+        Assert.Equal("/WORKDIR/work", parsed.Path);
+    }
+
+    [Theory]
+    [InlineData("work", "")]
+    [InlineData("work/src", "src")]
+    public async Task Status_takes_a_mount_name_without_a_colon_and_sends_the_mounts_id(string text, string path)
+    {
+        using var cli = new CliHarness();
+        var work = Mount("work");
+        cli.Daemon.Status = new DaemonStatus("test-mac", DeviceId.New(), [work, Mount("Work")], null);
+
+        await cli.RunAsync("status", text);
+
+        Assert.Equal($"status:{work.MountId}:{path}", cli.Daemon.Calls[^1]);
+    }
+
+    [Fact]
+    public async Task Status_with_a_leading_colon_sends_the_exact_mounts_id_too()
+    {
+        using var cli = new CliHarness();
+        var work = Mount("work");
+        cli.Daemon.Status = new DaemonStatus("test-mac", DeviceId.New(), [work, Mount("Work")], null);
+
+        await cli.RunAsync("status", ":work/src");
+
+        Assert.Equal(["status::", $"status:{work.MountId}:src"], cli.Daemon.Calls);
+    }
+
+    [Fact]
+    public async Task Pull_and_evict_take_a_mount_name_without_a_colon()
+    {
+        using var cli = new CliHarness();
+        var work = Mount("work");
+        cli.Daemon.Status = new DaemonStatus("test-mac", DeviceId.New(), [work], null);
+
+        Assert.Equal(0, await cli.RunAsync("pull", "work/proj/main.cs"));
+        Assert.Equal(0, await cli.RunAsync("evict", "work/proj"));
+
+        Assert.Equal(["status::", $"pull:{work.MountId}:proj/main.cs:True", "status::", $"evict:{work.MountId}:proj"], cli.Daemon.Calls);
+    }
+
+    [Theory]
+    [InlineData("/sync/work/src")]
+    [InlineData("~/work/src")]
+    [InlineData("./src")]
+    [InlineData("../src")]
+    public async Task A_path_that_says_it_is_local_asks_the_service_nothing_first(string text)
+    {
+        using var cli = new CliHarness();
+        cli.Daemon.Status = new DaemonStatus("test-mac", DeviceId.New(), [Mount("work")], null);
+
+        await cli.RunAsync("status", text);
+
+        Assert.Single(cli.Daemon.Calls);
     }
 }

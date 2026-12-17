@@ -15,19 +15,14 @@ internal sealed record MountPath(string Mount, IReadOnlyList<string> Segments)
     {
         ArgumentNullException.ThrowIfNull(text);
 
-        var colon = text.IndexOf(':', StringComparison.Ordinal);
-        if (colon < 0)
+        var (mount, path) = Split(text);
+        if (path is null)
         {
-            if (requirePath)
-            {
-                throw new UsageException($"'{text}' needs a path inside the mount, like {text}:/folder/file.");
-            }
-
-            return Named(text);
+            return requirePath
+                ? throw new UsageException($"'{text}' needs a path inside the mount, like {mount}:/folder/file.")
+                : Named(mount);
         }
 
-        var mount = text[..colon];
-        var path = text[(colon + 1)..];
         if (path.Length == 0)
         {
             return requirePath
@@ -65,6 +60,55 @@ internal sealed record MountPath(string Mount, IReadOnlyList<string> Segments)
         }
 
         return Named(mount, segments);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="text"/> is written in the colon form (<c>mount:/a</c>, <c>mount:</c>) or starts with the
+    /// colon that says "a mount" (<c>:mount/a</c>), and so names a mount whatever else it could be read as.
+    /// </summary>
+    public static bool UsesColon(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var colon = text.IndexOf(':', StringComparison.Ordinal);
+        var slash = text.IndexOf('/', StringComparison.Ordinal);
+        return colon == 0
+            || (colon > 0 && (slash < 0 || colon < slash))
+            || text.Contains(":/", StringComparison.Ordinal)
+            || text.EndsWith(':');
+    }
+
+    /// <summary>
+    /// The mount and what follows it; the rest is null when only a mount was named. Three spellings mean the same:
+    /// <c>mount:/a/b</c>, <c>mount/a/b</c> and <c>:mount/a/b</c>. The colon form is looked for first, wherever its
+    /// <c>:/</c> (or closing colon) falls, because it is the only way to name a mount whose own name holds a slash.
+    /// </summary>
+    private static (string Mount, string? Path) Split(string text)
+    {
+        var colon = text.IndexOf(':', StringComparison.Ordinal);
+        if (colon == 0)
+        {
+            // A leading colon only says "this is a mount", for where a local path could be meant instead.
+            return Split(text[1..]);
+        }
+
+        var slash = text.IndexOf('/', StringComparison.Ordinal);
+        if (colon > 0 && (slash < 0 || colon < slash))
+        {
+            return (text[..colon], text[(colon + 1)..]);
+        }
+
+        var marked = text.IndexOf(":/", StringComparison.Ordinal);
+        if (marked < 0 && text.EndsWith(':'))
+        {
+            marked = text.Length - 1;
+        }
+
+        if (marked > 0)
+        {
+            return (text[..marked], text[(marked + 1)..]);
+        }
+
+        return slash < 0 ? (text, null) : (text[..slash], text[slash..]);
     }
 
     /// <summary>The path as typed back to the user: <c>mount:/a/b</c>.</summary>

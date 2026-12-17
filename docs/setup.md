@@ -42,6 +42,27 @@ Drive does not appear in Finder's sidebar until a mount is attached. With no mou
 
 On macOS the files of an attached mount live in `~/Library/CloudStorage/Drive-<mount>`, and the `--at` path is a link to that folder. Use either path.
 
+## Naming a file or folder
+
+Commands that take a file or folder look for a mount first:
+
+```sh
+drive status artifacts
+drive status artifacts/reports
+drive ls artifacts/reports
+```
+
+| Typed | Read as |
+| --- | --- |
+| `artifacts`, `artifacts/reports` | The mount `artifacts`, when it is attached here. Otherwise a local path. |
+| `:artifacts`, `:artifacts/reports` | Always the mount |
+| `artifacts:/reports` | Always the mount; the same thing spelled with a colon |
+| `./artifacts`, `~/x`, `/x` | Always a local path |
+
+`status`, `pull` and `evict` take a mount path or a local path, so they fall back to a local path when no attached mount has that name. `ls`, `rm`, `mkdir`, `mv`, `unlock`, `cat` and the target of `put` only take a mount path.
+
+A mount whose own name contains `/` is found by `status`, `pull` and `evict` like any other. The other commands need the colon form for it, as in `team/work:/reports`.
+
 ## Bringing in a folder you already have
 
 The default adapter on macOS cannot take over a folder that already exists. If anything is at the `--at` path, the attach is refused and nothing changes. Move the folder aside, attach, then copy the files in:
@@ -63,6 +84,29 @@ drive mount attach artifacts --at ~/Documents/artifacts --adapter folder
 ```
 
 It uploads what the folder already holds and keeps the files in an ordinary folder. The mount does not appear in Finder's sidebar, because Finder only lists File Provider mounts.
+
+## What comes down when you open a file
+
+Each attached mount has rules. See and change them with:
+
+```sh
+drive rule list artifacts
+drive rule set artifacts --marker "*.html" --no-pull-marker .drive-no-pull
+```
+
+Opening a file that is not on this Mac brings it down, plus its project: the nearest folder at or above it that holds a marker, with everything under that folder. A new mount's markers are `.git`, `*.sln`, `*.slnx` and `package.json`. When no folder above the file holds a marker, only the files beside it come down.
+
+A no-pull marker is for a large folder you never want brought down whole. Put a file with that name in the folder, and:
+
+| You open | What comes down |
+| --- | --- |
+| A file directly in the marked folder | That file alone |
+| A file further down, in a folder with a marker of its own | That folder and everything under it |
+| A file further down, with no marker between it and the marked folder | The files beside it |
+
+`--marker`, `--ignore` and `--no-pull-marker` each replace the current list, so name every entry you want to keep.
+
+`--cold-after <days>` sets how long an uploaded file may go unused before it goes back to a placeholder. It has no effect on a File Provider mount, where macOS cannot say when a program last read a file; free space there with `drive evict <path>`.
 
 ## Stop syncing a mount here
 
