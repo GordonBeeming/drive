@@ -32,7 +32,9 @@ public sealed class PathTests
     [InlineData(":work/a/b", "work", "a/b")]
     [InlineData(":work:/a/b", "work", "a/b")]
     [InlineData("work/a:b/c", "work", "a:b/c")]
-    [InlineData("a/b:/c", "a", "b:/c")]
+    [InlineData("team/work:/file", "team/work", "file")]
+    [InlineData("team/work:", "team/work", "")]
+    [InlineData(":team/work:/a/b", "team/work", "a/b")]
     public void A_slash_or_a_leading_colon_names_the_mount_like_the_colon_form(string text, string mount, string path)
     {
         var parsed = MountPath.Parse(text, requirePath: false);

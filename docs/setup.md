@@ -61,7 +61,7 @@ drive ls artifacts/reports
 
 `status`, `pull` and `evict` take a mount path or a local path, so they fall back to a local path when no attached mount has that name. `ls`, `rm`, `mkdir`, `mv`, `unlock`, `cat` and the target of `put` only take a mount path.
 
-A mount whose own name contains `/` needs the colon form.
+A mount whose own name contains `/` is found by `status`, `pull` and `evict` like any other. The other commands need the colon form for it, as in `team/work:/reports`.
 
 ## Bringing in a folder you already have
 

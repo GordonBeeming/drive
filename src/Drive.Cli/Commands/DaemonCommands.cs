@@ -98,11 +98,11 @@ internal static class DaemonCommands
     /// </summary>
     private static async Task<DaemonPath> ParseTargetAsync(CliContext context, IDaemonClient daemon, string pathText, CancellationToken cancellationToken)
     {
-        IReadOnlyCollection<string> attached = [];
+        IReadOnlyCollection<DaemonPath.Attached> attached = [];
         if (DaemonPath.CouldNameAMount(pathText))
         {
             var known = await daemon.StatusAsync(null, null, cancellationToken).ConfigureAwait(false);
-            attached = [.. known.Mounts.Select(m => m.Name)];
+            attached = [.. known.Mounts.Select(m => new DaemonPath.Attached(m.Name, m.MountId.ToString()))];
         }
 
         return DaemonPath.Parse(pathText, Environment.CurrentDirectory, HomeDirectory(context), attached);

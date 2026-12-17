@@ -64,22 +64,33 @@ internal sealed record MountPath(string Mount, IReadOnlyList<string> Segments)
 
     /// <summary>
     /// The mount and what follows it; the rest is null when only a mount was named. Three spellings mean the same:
-    /// <c>mount:/a/b</c>, <c>mount/a/b</c> and <c>:mount/a/b</c>. A colon before any slash decides the first, so a mount
-    /// whose own name holds a slash can still be named with the colon form.
+    /// <c>mount:/a/b</c>, <c>mount/a/b</c> and <c>:mount/a/b</c>. The colon form is looked for first, wherever its
+    /// <c>:/</c> (or closing colon) falls, because it is the only way to name a mount whose own name holds a slash.
     /// </summary>
     private static (string Mount, string? Path) Split(string text)
     {
         var colon = text.IndexOf(':', StringComparison.Ordinal);
+        if (colon == 0)
+        {
+            // A leading colon only says "this is a mount", for where a local path could be meant instead.
+            return Split(text[1..]);
+        }
+
         var slash = text.IndexOf('/', StringComparison.Ordinal);
         if (colon > 0 && (slash < 0 || colon < slash))
         {
             return (text[..colon], text[(colon + 1)..]);
         }
 
-        if (colon == 0)
+        var marked = text.IndexOf(":/", StringComparison.Ordinal);
+        if (marked < 0 && text.EndsWith(':'))
         {
-            // A leading colon only says "this is a mount", for where a local path could be meant instead.
-            return Split(text[1..]);
+            marked = text.Length - 1;
+        }
+
+        if (marked > 0)
+        {
+            return (text[..marked], text[(marked + 1)..]);
         }
 
         return slash < 0 ? (text, null) : (text[..slash], text[slash..]);
