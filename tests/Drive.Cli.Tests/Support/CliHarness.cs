@@ -262,7 +262,7 @@ internal sealed class FakeDaemonClient : IDaemonClient
     public Task<RuleSet> SetRulesAsync(string mount, RuleSet rules, CancellationToken cancellationToken)
     {
         Rules = Rules.Merge(rules);
-        return Answer($"rules.set:{mount}:{string.Join('|', rules.RootMarkers ?? [])}:{string.Join('|', rules.IgnoreGlobs ?? [])}:{rules.ColdAfterDays}", Rules);
+        return Answer($"rules.set:{mount}:{string.Join('|', rules.RootMarkers ?? [])}:{string.Join('|', rules.IgnoreGlobs ?? [])}:{rules.ColdAfterDays}{(rules.NoPullMarkers is null ? string.Empty : ":" + string.Join('|', rules.NoPullMarkers))}", Rules);
     }
 
     public Task ResetAsync(string mount, CancellationToken cancellationToken) => Answer($"reset:{mount}", 0);

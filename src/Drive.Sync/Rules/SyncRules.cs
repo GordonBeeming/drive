@@ -9,16 +9,22 @@ namespace Drive.Sync.Rules;
 /// <param name="RootMarkers">File or folder name patterns that mark a project root.</param>
 /// <param name="IgnoreGlobs">Patterns for paths that are never uploaded, pulled or touched.</param>
 /// <param name="ColdAfterDays">Clean files not accessed for this many days go back to placeholders.</param>
+/// <param name="NoPullMarkers">
+/// File or folder name patterns that mark a folder as never a project root: opening a file in it pulls that file alone,
+/// and the search for a root from further down stops there.
+/// </param>
 public sealed record RuleSet(
     IReadOnlyList<string>? RootMarkers = null,
     IReadOnlyList<string>? IgnoreGlobs = null,
-    int? ColdAfterDays = null)
+    int? ColdAfterDays = null,
+    IReadOnlyList<string>? NoPullMarkers = null)
 {
     /// <summary>The defaults a new attachment starts with.</summary>
     public static RuleSet Defaults { get; } = new(
         [".git", "*.sln", "*.slnx", "package.json"],
         ["node_modules", "bin", "obj", ".DS_Store"],
-        30);
+        30,
+        []);
 
     /// <summary>The longest cold-after age accepted, about a hundred years.</summary>
     public const int MaxColdAfterDays = 36_500;
@@ -39,7 +45,8 @@ public sealed record RuleSet(
         return new RuleSet(
             update.RootMarkers ?? RootMarkers,
             update.IgnoreGlobs ?? IgnoreGlobs,
-            update.ColdAfterDays ?? ColdAfterDays);
+            update.ColdAfterDays ?? ColdAfterDays,
+            update.NoPullMarkers ?? NoPullMarkers);
     }
 
     /// <summary>Fills every member that is null from <see cref="Defaults"/>.</summary>
@@ -57,6 +64,7 @@ public sealed class RuleMatcher
     private readonly string[] _pathIgnores;
     private readonly string[] _suffixIgnores;
     private readonly string[] _markers;
+    private readonly string[] _noPullMarkers;
 
     /// <summary>Builds a matcher for a fully populated rule set.</summary>
     public RuleMatcher(RuleSet rules)
@@ -96,6 +104,7 @@ public sealed class RuleMatcher
         _pathIgnores = [.. anchored];
         _suffixIgnores = [.. suffixes];
         _markers = [.. (rules.RootMarkers ?? []).Select(NameForms.Composed)];
+        _noPullMarkers = [.. (rules.NoPullMarkers ?? []).Select(NameForms.Composed)];
         ColdAfter = TimeSpan.FromDays(Math.Clamp(rules.ColdAfterDays ?? RuleSet.Defaults.ColdAfterDays!.Value, 0, RuleSet.MaxColdAfterDays));
     }
 
@@ -175,10 +184,15 @@ public sealed class RuleMatcher
     }
 
     /// <summary>Whether a folder entry with this name makes its parent a project root.</summary>
-    public bool IsRootMarker(string name)
+    public bool IsRootMarker(string name) => MatchesAny(_markers, name);
+
+    /// <summary>Whether a folder entry with this name says its parent is never pulled as a project.</summary>
+    public bool IsNoPullMarker(string name) => MatchesAny(_noPullMarkers, name);
+
+    private static bool MatchesAny(string[] markers, string name)
     {
         name = NameForms.Composed(name);
-        foreach (var marker in _markers)
+        foreach (var marker in markers)
         {
             if (GlobMatches(marker, name))
             {

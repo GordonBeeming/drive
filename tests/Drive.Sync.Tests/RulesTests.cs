@@ -142,4 +142,28 @@ public sealed class RulesTests
         Assert.True(matcher.IsRootMarker("caf\u00E9.proj"));
         Assert.True(matcher.IsRootMarker("cafe\u0301.proj"));
     }
+
+    [Fact]
+    public void A_no_pull_marker_is_matched_like_a_root_marker_and_there_is_none_by_default()
+    {
+        Assert.False(Matcher(RuleSet.Defaults).IsNoPullMarker(".drive-no-pull"));
+        Assert.False(Matcher(new RuleSet()).IsNoPullMarker(".drive-no-pull"));
+
+        var matcher = Matcher(new RuleSet { NoPullMarkers = [".drive-no-pull", "*.big"] });
+        Assert.True(matcher.IsNoPullMarker(".drive-no-pull"));
+        Assert.True(matcher.IsNoPullMarker("archive.big"));
+        Assert.False(matcher.IsNoPullMarker("index.html"));
+        Assert.False(matcher.IsRootMarker(".drive-no-pull"));
+    }
+
+    [Fact]
+    public void Merge_keeps_the_no_pull_markers_unless_new_ones_are_given()
+    {
+        var set = RuleSet.Defaults.Merge(new RuleSet(NoPullMarkers: [".drive-no-pull"]));
+        Assert.Equal([".drive-no-pull"], set.NoPullMarkers);
+        Assert.Equal(RuleSet.Defaults.RootMarkers, set.RootMarkers);
+
+        Assert.Equal([".drive-no-pull"], set.Merge(new RuleSet(ColdAfterDays: 7)).NoPullMarkers);
+        Assert.Equal(["other"], set.Merge(new RuleSet(NoPullMarkers: ["other"])).NoPullMarkers);
+    }
 }

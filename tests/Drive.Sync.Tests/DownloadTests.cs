@@ -1,3 +1,4 @@
+using Drive.Sync.Rules;
 using Drive.Contracts;
 using Drive.Contracts.Mounts;
 using Drive.Sync.Control;
@@ -135,6 +136,43 @@ public sealed class DownloadTests : IAsyncLifetime
         await PullAsync("other/d.txt");
         await TestDevice.EventuallyAsync(() => StateOf("other/e.txt") == "hot", "the folder to be pulled when there is no marker");
         Assert.Equal("placeholder", StateOf("top.txt"));
+    }
+
+    [Fact]
+    public async Task A_folder_with_a_no_pull_marker_is_never_pulled_as_a_project_and_stops_the_search_from_below()
+    {
+        var files = new[]
+        {
+            "big/.drive-no-pull", "big/index.html", "big/notes.txt",
+            "big/report/summary.html", "big/report/chart.png", "big/report/data/rows.csv",
+            "big/raw/deep/one.csv", "big/raw/deep/two.csv", "big/raw/other.csv",
+        };
+        foreach (var file in files)
+        {
+            await _server.SeedFileAsync(_mount.Id, file, TestDevice.Random(500, seed: file.Length));
+        }
+
+        await _b.AttachAsync(_mount, new RuleSet(RootMarkers: ["*.html"], NoPullMarkers: [".drive-no-pull"]));
+
+        // A file opened in the marked folder comes down alone, though the folder holds a root marker of its own.
+        var alone = await _b.Daemon.PullAsync(null, _b.PathOf("big/index.html"), true, CancellationToken.None);
+        Assert.True(alone.Hydrated);
+        Assert.Equal(0, alone.Queued);
+        Assert.Equal("hot", StateOf("big/index.html"));
+
+        // No marker between this file and the marked folder: only the files beside it, and nothing of the marked folder.
+        var beside = await _b.Daemon.PullAsync(null, _b.PathOf("big/raw/deep/one.csv"), true, CancellationToken.None);
+        Assert.Equal(1, beside.Queued);
+        await TestDevice.EventuallyAsync(() => StateOf("big/raw/deep/two.csv") == "hot", "the file beside it to be pulled");
+
+        // A folder below with a root marker of its own is still a project.
+        var project = await _b.Daemon.PullAsync(null, _b.PathOf("big/report/summary.html"), true, CancellationToken.None);
+        Assert.Equal(2, project.Queued);
+        await TestDevice.EventuallyAsync(() => StateOf("big/report/data/rows.csv") == "hot", "the project below to be pulled");
+        await TestDevice.EventuallyAsync(() => StateOf("big/report/chart.png") == "hot", "the project below to be pulled");
+
+        Assert.Equal("placeholder", StateOf("big/notes.txt"));
+        Assert.Equal("placeholder", StateOf("big/raw/other.csv"));
     }
 
     [Fact]

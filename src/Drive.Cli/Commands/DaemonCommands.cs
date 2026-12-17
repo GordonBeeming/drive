@@ -78,13 +78,15 @@ internal static class DaemonCommands
         var marker = new Option<string[]>("--marker") { Description = "A file or folder name that marks a project root, such as .git. Repeat for several; replaces the current list." };
         var ignore = new Option<string[]>("--ignore") { Description = "A pattern for paths that are never synced, such as node_modules. Repeat for several; replaces the current list." };
         var cold = new Option<int?>("--cold-after") { Description = "Days without use before an uploaded file goes back to a placeholder." };
-        var set = new Command("set", "Change a mount's rules. Anything you leave out stays as it is.") { setMount, marker, ignore, cold };
+        var noPull = new Option<string[]>("--no-pull-marker") { Description = "A file or folder name that marks a folder as never a project root, such as .drive-no-pull: opening a file in it brings down that file alone, and folders below it never pull it. Repeat for several; replaces the current list." };
+        var set = new Command("set", "Change a mount's rules. Anything you leave out stays as it is.") { setMount, marker, ignore, cold, noPull };
         set.SetHandler(context, (parse, ct) => RuleSetAsync(
             context,
             parse.GetRequiredValue(setMount),
             parse.GetValue(marker),
             parse.GetValue(ignore),
             parse.GetValue(cold),
+            parse.GetValue(noPull),
             ct));
 
         rule.Subcommands.Add(list);
@@ -303,11 +305,12 @@ internal static class DaemonCommands
         string[]? markers,
         string[]? ignores,
         int? coldAfterDays,
+        string[]? noPullMarkers,
         CancellationToken cancellationToken)
     {
-        if (markers is not { Length: > 0 } && ignores is not { Length: > 0 } && coldAfterDays is null)
+        if (markers is not { Length: > 0 } && ignores is not { Length: > 0 } && coldAfterDays is null && noPullMarkers is not { Length: > 0 })
         {
-            throw new UsageException("Nothing to change. Pass --marker, --ignore or --cold-after.");
+            throw new UsageException("Nothing to change. Pass --marker, --ignore, --cold-after or --no-pull-marker.");
         }
 
         // Large enough to mean "never", small enough that the service can turn it into a time span.
@@ -316,7 +319,7 @@ internal static class DaemonCommands
             throw new UsageException($"--cold-after must be between 0 and {MaxColdAfterDays} days.");
         }
 
-        if ((markers ?? []).Concat(ignores ?? []).Any(string.IsNullOrWhiteSpace))
+        if ((markers ?? []).Concat(ignores ?? []).Concat(noPullMarkers ?? []).Any(string.IsNullOrWhiteSpace))
         {
             throw new UsageException("Markers and ignore patterns cannot be empty.");
         }
@@ -324,7 +327,8 @@ internal static class DaemonCommands
         var update = new RuleSet(
             markers is { Length: > 0 } ? markers : null,
             ignores is { Length: > 0 } ? ignores : null,
-            coldAfterDays);
+            coldAfterDays,
+            noPullMarkers is { Length: > 0 } ? noPullMarkers : null);
 
         await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
         var now = await daemon.SetRulesAsync(mount, update, cancellationToken).ConfigureAwait(false);
@@ -335,7 +339,8 @@ internal static class DaemonCommands
     internal static string RenderRules(RuleSet rules) =>
         $"markers:    {string.Join(", ", rules.RootMarkers ?? [])}\n"
         + $"ignore:     {string.Join(", ", rules.IgnoreGlobs ?? [])}\n"
-        + $"cold after: {rules.ColdAfterDays?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "never"} days\n";
+        + $"cold after: {rules.ColdAfterDays?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "never"} days\n"
+        + $"no pull:    {(rules.NoPullMarkers is { Count: > 0 } none ? string.Join(", ", none) : "-")}\n";
 
     /// <summary>The named mount, or every attached mount when none is named.</summary>
     internal static async Task<IReadOnlyList<string>> MountNamesAsync(IDaemonClient daemon, string? mount, CancellationToken cancellationToken)

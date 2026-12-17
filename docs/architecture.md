@@ -194,7 +194,9 @@ shown until the clash goes away; status lists it.
 ## Pull scope
 
 A rule belongs to a mount attachment. Opening a cold file walks up to the nearest root marker and queues that
-tree for download with batch lease requests. Files not used within the cold-after age (default 30 days) and fully
+tree for download with batch lease requests. A folder that holds a no-pull marker is never a project root, whatever else it
+holds: a file opened in it comes down alone, and a walk from further down stops there and takes only the files beside
+the opened file. Files not used within the cold-after age (default 30 days) and fully
 uploaded go back to placeholders, but only on a platform that can say when a file was last used: the adapter declares
 `ReportsAccess` and reports `LocalState.AccessedAt`, and the cold sweep asks for it immediately before each eviction, so
 the engine's own record (which only sees opens through the engine) never evicts a file that applications read. An

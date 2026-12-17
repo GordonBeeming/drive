@@ -218,6 +218,22 @@ public sealed class DaemonCommandTests
         Assert.Equal(["rules.set:work::target:"], cli.Daemon.Calls);
     }
 
+    [Fact]
+    public async Task Rule_set_takes_no_pull_markers_and_rule_list_shows_them()
+    {
+        using var cli = new CliHarness();
+
+        Assert.Equal(0, await cli.RunAsync("rule", "list", "work"));
+        Assert.Contains("no pull:    -", cli.Console.StdOut);
+
+        cli.Daemon.Calls.Clear();
+        Assert.Equal(0, await cli.RunAsync("rule", "set", "work", "--no-pull-marker", ".drive-no-pull", "--no-pull-marker", "*.big"));
+
+        Assert.Equal(["rules.set:work::::.drive-no-pull|*.big"], cli.Daemon.Calls);
+        Assert.Contains("no pull:    .drive-no-pull, *.big", cli.Console.StdOut);
+        Assert.Contains("markers:    .git, *.sln, *.slnx, package.json", cli.Console.StdOut);
+    }
+
     [Theory]
     [InlineData("rule", "set", "work")]
     [InlineData("rule", "set", "work", "--cold-after", "-3")]
