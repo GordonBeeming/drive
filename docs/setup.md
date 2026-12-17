@@ -49,10 +49,12 @@ The default adapter on macOS cannot take over a folder that already exists. If a
 ```sh
 mv ~/Documents/artifacts ~/Documents/artifacts-before-drive
 drive mount attach artifacts --at ~/Documents/artifacts
-cp -R ~/Documents/artifacts-before-drive/ ~/Documents/artifacts/
+rsync -a ~/Documents/artifacts-before-drive/ ~/Documents/artifacts/
 ```
 
 The files upload as they arrive. Keep the copy you moved aside until `drive status` shows the mount has nothing left to upload.
+
+The copy needs free disk space for the whole folder: a file stays on this Mac after it uploads, until it is evicted (`drive evict <path>` frees the space of files that are already uploaded). If the copy stops part way, for a full disk or anything else, run the same `rsync` again; it replaces the files that were cut short and carries on with the rest.
 
 If you would rather sync a folder exactly where it is, attach it with the folder adapter:
 
@@ -93,7 +95,7 @@ drive mount unshare artifacts someone@example.com
 | --- | --- |
 | `reader` | List, read and download |
 | `writer` | Everything a reader can do, plus create, change, move and delete files, and take the right to write one |
-| `owner` | Everything a writer can do, plus share the mount, unlock a file and delete the mount |
+| `owner` | Everything a writer can do, plus share the mount and unlock a file |
 
 Every user's files are stored in the server's one storage account, kept apart per mount. There is no storage quota per user. Someone who wants their own storage and their own bill deploys their own server.
 
@@ -134,4 +136,4 @@ pluginkit -e use -i dev.drivesync.Drive.FileProvider
 
 ### `drive service check` fails
 
-The install cannot run the sync service, and the message names the cause. Reinstall the cask.
+The message names the cause. "Cannot load the SQLite library" means the install is damaged: reinstall the cask. "Cannot open the sync state database" is about the temporary folder the check writes to, usually a full disk or a folder it may not write to; fix that and run the check again.
