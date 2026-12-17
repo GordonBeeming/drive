@@ -63,6 +63,21 @@ internal sealed record MountPath(string Mount, IReadOnlyList<string> Segments)
     }
 
     /// <summary>
+    /// Whether <paramref name="text"/> is written in the colon form (<c>mount:/a</c>, <c>mount:</c>) or starts with the
+    /// colon that says "a mount" (<c>:mount/a</c>), and so names a mount whatever else it could be read as.
+    /// </summary>
+    public static bool UsesColon(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var colon = text.IndexOf(':', StringComparison.Ordinal);
+        var slash = text.IndexOf('/', StringComparison.Ordinal);
+        return colon == 0
+            || (colon > 0 && (slash < 0 || colon < slash))
+            || text.Contains(":/", StringComparison.Ordinal)
+            || text.EndsWith(':');
+    }
+
+    /// <summary>
     /// The mount and what follows it; the rest is null when only a mount was named. Three spellings mean the same:
     /// <c>mount:/a/b</c>, <c>mount/a/b</c> and <c>:mount/a/b</c>. The colon form is looked for first, wherever its
     /// <c>:/</c> (or closing colon) falls, because it is the only way to name a mount whose own name holds a slash.

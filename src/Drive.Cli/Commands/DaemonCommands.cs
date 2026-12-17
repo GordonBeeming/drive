@@ -95,13 +95,13 @@ internal static class DaemonCommands
     }
 
     /// <summary>
-    /// Reads a path argument. Only a text that is a mount or a local path depending on what is attached costs a question
-    /// to the service; every other spelling is read as it stands.
+    /// Reads a path argument. A text that names a mount, or might, costs a question to the service about which mounts are
+    /// attached; a path that says it is local is read as it stands.
     /// </summary>
     private static async Task<DaemonPath> ParseTargetAsync(CliContext context, IDaemonClient daemon, string pathText, CancellationToken cancellationToken)
     {
         IReadOnlyCollection<DaemonPath.Attached> attached = [];
-        if (DaemonPath.CouldNameAMount(pathText))
+        if (DaemonPath.NeedsAttachedMounts(pathText))
         {
             var known = await daemon.StatusAsync(null, null, cancellationToken).ConfigureAwait(false);
             attached = [.. known.Mounts.Select(m => new DaemonPath.Attached(m.Name, m.MountId.ToString()))];
