@@ -25,14 +25,35 @@ public sealed class PathTests
     }
 
     [Theory]
+    [InlineData("work/a", "work", "a")]
+    [InlineData("work/a/b/c.txt", "work", "a/b/c.txt")]
+    [InlineData("work/", "work", "")]
+    [InlineData(":work", "work", "")]
+    [InlineData(":work/a/b", "work", "a/b")]
+    [InlineData(":work:/a/b", "work", "a/b")]
+    [InlineData("work/a:b/c", "work", "a:b/c")]
+    [InlineData("a/b:/c", "a", "b:/c")]
+    public void A_slash_or_a_leading_colon_names_the_mount_like_the_colon_form(string text, string mount, string path)
+    {
+        var parsed = MountPath.Parse(text, requirePath: false);
+
+        Assert.Equal(mount, parsed.Mount);
+        Assert.Equal(path, string.Join('/', parsed.Segments));
+    }
+
+    [Theory]
     [InlineData("work")]
     [InlineData("work:")]
     [InlineData("work:/")]
+    [InlineData("work/")]
+    [InlineData(":work")]
     public void Commands_that_change_things_refuse_a_bare_mount_or_root(string text) =>
         Assert.Throws<UsageException>(() => MountPath.Parse(text, requirePath: true));
 
     [Theory]
     [InlineData(":/a")]
+    [InlineData(":")]
+    [InlineData("work/a/../b")]
     [InlineData("work:a/b")]
     [InlineData("work:/a/../b")]
     public void Rejects_malformed_paths(string text) =>

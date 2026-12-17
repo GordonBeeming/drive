@@ -33,7 +33,7 @@ internal static class TransferCommands
     private static Command CreatePut(CliContext context)
     {
         var local = new Argument<string>("local-file") { Description = "The file on this machine." };
-        var target = new Argument<string>("target") { Description = "<mount>:/path to write. Replaces the file when it exists." };
+        var target = new Argument<string>("target") { Description = "<mount>/path to write. Replaces the file when it exists." };
         var json = CommandHelpers.JsonOption();
         var put = new Command("put", "Upload a file. Only the chunks the server does not already have are sent.") { local, target, json };
         put.SetHandler(context, (parse, ct) => PutAsync(context, parse.GetRequiredValue(local), parse.GetRequiredValue(target), parse.GetValue(json), ct));
@@ -42,7 +42,7 @@ internal static class TransferCommands
 
     private static Command CreateCat(CliContext context)
     {
-        var source = new Argument<string>("path") { Description = "<mount>:/path of the file to read." };
+        var source = new Argument<string>("path") { Description = "<mount>/path of the file to read." };
         var output = new Option<string?>("-o", "--output") { Description = "Write to this file instead of standard output." };
         var cat = new Command("cat", "Download a file and write it to standard output, or to a file with -o. Every chunk and the whole file are verified.") { source, output };
         cat.SetHandler(context, (parse, ct) => CatAsync(context, parse.GetRequiredValue(source), parse.GetValue(output), ct));

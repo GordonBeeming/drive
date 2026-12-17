@@ -42,6 +42,27 @@ Drive does not appear in Finder's sidebar until a mount is attached. With no mou
 
 On macOS the files of an attached mount live in `~/Library/CloudStorage/Drive-<mount>`, and the `--at` path is a link to that folder. Use either path.
 
+## Naming a file or folder
+
+Commands that take a file or folder look for a mount first:
+
+```sh
+drive status artifacts
+drive status artifacts/reports
+drive ls artifacts/reports
+```
+
+| Typed | Read as |
+| --- | --- |
+| `artifacts`, `artifacts/reports` | The mount `artifacts`, when it is attached here. Otherwise a local path. |
+| `:artifacts`, `:artifacts/reports` | Always the mount |
+| `artifacts:/reports` | Always the mount; the same thing spelled with a colon |
+| `./artifacts`, `~/x`, `/x` | Always a local path |
+
+`status`, `pull` and `evict` take a mount path or a local path, so they fall back to a local path when no attached mount has that name. `ls`, `rm`, `mkdir`, `mv`, `unlock`, `cat` and the target of `put` only take a mount path.
+
+A mount whose own name contains `/` needs the colon form.
+
 ## Bringing in a folder you already have
 
 The default adapter on macOS cannot take over a folder that already exists. If anything is at the `--at` path, the attach is refused and nothing changes. Move the folder aside, attach, then copy the files in:

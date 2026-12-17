@@ -15,19 +15,14 @@ internal sealed record MountPath(string Mount, IReadOnlyList<string> Segments)
     {
         ArgumentNullException.ThrowIfNull(text);
 
-        var colon = text.IndexOf(':', StringComparison.Ordinal);
-        if (colon < 0)
+        var (mount, path) = Split(text);
+        if (path is null)
         {
-            if (requirePath)
-            {
-                throw new UsageException($"'{text}' needs a path inside the mount, like {text}:/folder/file.");
-            }
-
-            return Named(text);
+            return requirePath
+                ? throw new UsageException($"'{text}' needs a path inside the mount, like {mount}:/folder/file.")
+                : Named(mount);
         }
 
-        var mount = text[..colon];
-        var path = text[(colon + 1)..];
         if (path.Length == 0)
         {
             return requirePath
@@ -65,6 +60,29 @@ internal sealed record MountPath(string Mount, IReadOnlyList<string> Segments)
         }
 
         return Named(mount, segments);
+    }
+
+    /// <summary>
+    /// The mount and what follows it; the rest is null when only a mount was named. Three spellings mean the same:
+    /// <c>mount:/a/b</c>, <c>mount/a/b</c> and <c>:mount/a/b</c>. A colon before any slash decides the first, so a mount
+    /// whose own name holds a slash can still be named with the colon form.
+    /// </summary>
+    private static (string Mount, string? Path) Split(string text)
+    {
+        var colon = text.IndexOf(':', StringComparison.Ordinal);
+        var slash = text.IndexOf('/', StringComparison.Ordinal);
+        if (colon > 0 && (slash < 0 || colon < slash))
+        {
+            return (text[..colon], text[(colon + 1)..]);
+        }
+
+        if (colon == 0)
+        {
+            // A leading colon only says "this is a mount", for where a local path could be meant instead.
+            return Split(text[1..]);
+        }
+
+        return slash < 0 ? (text, null) : (text[..slash], text[slash..]);
     }
 
     /// <summary>The path as typed back to the user: <c>mount:/a/b</c>.</summary>

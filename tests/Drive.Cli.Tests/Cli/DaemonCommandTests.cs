@@ -371,4 +371,96 @@ public sealed class DaemonCommandTests
         Assert.Equal("work", doc.RootElement.GetProperty("mount").GetString());
         Assert.Equal("/Users/someone/Kept Changes", doc.RootElement.GetProperty("preservedPath").GetString());
     }
+
+    [Theory]
+    [InlineData("work", "work", "")]
+    [InlineData("work/src/a.cs", "work", "src/a.cs")]
+    [InlineData("WORK/src", "work", "src")]
+    [InlineData(":work", "work", "")]
+    [InlineData(":work/src", "work", "src")]
+    [InlineData(":other/src", "other", "src")]
+    [InlineData("work:/src", "work", "src")]
+    public void A_path_names_an_attached_mount_before_a_local_folder(string text, string mount, string path)
+    {
+        var parsed = DaemonPath.Parse(text, "/WORKDIR", "/home/u", ["work", "docs"]);
+
+        Assert.Equal(mount, parsed.Mount);
+        Assert.Equal(path, parsed.Path);
+    }
+
+    [Theory]
+    [InlineData("other", "/WORKDIR/other")]
+    [InlineData("other/src", "/WORKDIR/other/src")]
+    [InlineData("./work", "/WORKDIR/work")]
+    [InlineData("./work/src", "/WORKDIR/work/src")]
+    [InlineData("../work", "/work")]
+    [InlineData(".", "/WORKDIR")]
+    [InlineData("/abs/work", "/abs/work")]
+    [InlineData("~/work", "/home/u/work")]
+    public void A_path_that_names_no_attached_mount_or_says_it_is_local_is_a_local_path(string text, string expected)
+    {
+        var parsed = DaemonPath.Parse(text, "/WORKDIR", "/home/u", ["work", "docs"]);
+
+        Assert.Null(parsed.Mount);
+        Assert.Equal(expected, parsed.Path);
+    }
+
+    [Fact]
+    public void An_exact_mount_name_wins_and_two_that_differ_only_in_case_must_be_typed_exactly()
+    {
+        Assert.Equal("Work", DaemonPath.Parse("Work/a", "/WORKDIR", "/home/u", ["work", "Work"]).Mount);
+
+        var ex = Assert.Throws<UsageException>(() => DaemonPath.Parse("WORK/a", "/WORKDIR", "/home/u", ["work", "Work"]));
+        Assert.Contains("Work, work", ex.Message);
+    }
+
+    [Fact]
+    public void Where_a_mount_is_attached_is_always_read_as_a_local_path()
+    {
+        var parsed = DaemonPath.Parse("work", "/WORKDIR", "/home/u");
+
+        Assert.Null(parsed.Mount);
+        Assert.Equal("/WORKDIR/work", parsed.Path);
+    }
+
+    [Theory]
+    [InlineData("work", "status:work:")]
+    [InlineData("work/src", "status:work:src")]
+    [InlineData(":work", "status:work:")]
+    public async Task Status_takes_a_mount_name_without_a_colon(string text, string call)
+    {
+        using var cli = new CliHarness();
+        cli.Daemon.Status = new DaemonStatus("test-mac", DeviceId.New(), [Mount("work")], null);
+
+        await cli.RunAsync("status", text);
+
+        Assert.Equal(call, cli.Daemon.Calls[^1]);
+    }
+
+    [Fact]
+    public async Task Pull_and_evict_take_a_mount_name_without_a_colon()
+    {
+        using var cli = new CliHarness();
+        cli.Daemon.Status = new DaemonStatus("test-mac", DeviceId.New(), [Mount("work")], null);
+
+        Assert.Equal(0, await cli.RunAsync("pull", "work/proj/main.cs"));
+        Assert.Equal(0, await cli.RunAsync("evict", "work/proj"));
+
+        Assert.Equal(["status::", "pull:work:proj/main.cs:True", "status::", "evict:work:proj"], cli.Daemon.Calls);
+    }
+
+    [Theory]
+    [InlineData("/sync/work/src")]
+    [InlineData("work:/src")]
+    [InlineData(":work/src")]
+    [InlineData("./src")]
+    public async Task A_path_that_can_only_be_read_one_way_asks_the_service_nothing_first(string text)
+    {
+        using var cli = new CliHarness();
+        cli.Daemon.Status = new DaemonStatus("test-mac", DeviceId.New(), [Mount("work")], null);
+
+        await cli.RunAsync("status", text);
+
+        Assert.Single(cli.Daemon.Calls);
+    }
 }

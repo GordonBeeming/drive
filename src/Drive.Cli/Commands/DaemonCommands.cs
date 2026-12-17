@@ -22,7 +22,7 @@ internal static class DaemonCommands
 
     private static Command CreateStatus(CliContext context)
     {
-        var path = new Argument<string?>("path") { Description = "A file or folder, as a local path or <mount>:/path.", Arity = ArgumentArity.ZeroOrOne };
+        var path = new Argument<string?>("path") { Description = "A file or folder: <mount>, <mount>/path or a local path. A mount is looked for first; ./name means a local folder, :name always a mount.", Arity = ArgumentArity.ZeroOrOne };
         var json = CommandHelpers.JsonOption();
         var status = new Command("status", "Show whether you are signed in, what the sync service is doing and how each mount is doing.") { path, json };
         status.SetHandler(context, (parse, ct) => StatusAsync(context, parse.GetValue(path), parse.GetValue(json), ct));
@@ -31,7 +31,7 @@ internal static class DaemonCommands
 
     private static Command CreatePull(CliContext context)
     {
-        var path = PathArgument("The file or folder to bring local, as a local path or <mount>:/path. The project around it comes too.");
+        var path = PathArgument("The file or folder to bring local: <mount>/path or a local path (a mount is looked for first; ./name means a local folder). The project around it comes too.");
         var pull = new Command("pull", "Download a file, or a folder, and the project it belongs to.") { path };
         pull.SetHandler(context, (parse, ct) => PullAsync(context, parse.GetRequiredValue(path), ct));
         return pull;
@@ -39,7 +39,7 @@ internal static class DaemonCommands
 
     private static Command CreateEvict(CliContext context)
     {
-        var path = PathArgument("The file or folder to send back to placeholders, as a local path or <mount>:/path.");
+        var path = PathArgument("The file or folder to send back to placeholders: <mount>/path or a local path (a mount is looked for first; ./name means a local folder).");
         var evict = new Command("evict", "Free the disk space of files that are already uploaded. Files with unsaved changes are kept.") { path };
         evict.SetHandler(context, (parse, ct) => EvictAsync(context, parse.GetRequiredValue(path), ct));
         return evict;
@@ -92,16 +92,31 @@ internal static class DaemonCommands
         return rule;
     }
 
+    /// <summary>
+    /// Reads a path argument. Only a text that is a mount or a local path depending on what is attached costs a question
+    /// to the service; every other spelling is read as it stands.
+    /// </summary>
+    private static async Task<DaemonPath> ParseTargetAsync(CliContext context, IDaemonClient daemon, string pathText, CancellationToken cancellationToken)
+    {
+        IReadOnlyCollection<string> attached = [];
+        if (DaemonPath.CouldNameAMount(pathText))
+        {
+            var known = await daemon.StatusAsync(null, null, cancellationToken).ConfigureAwait(false);
+            attached = [.. known.Mounts.Select(m => m.Name)];
+        }
+
+        return DaemonPath.Parse(pathText, Environment.CurrentDirectory, HomeDirectory(context), attached);
+    }
+
     internal static async Task<int> StatusAsync(CliContext context, string? pathText, bool json, CancellationToken cancellationToken)
     {
         var session = ReadSession(context);
-        var target = pathText is null ? null : DaemonPath.Parse(pathText, Environment.CurrentDirectory, HomeDirectory(context));
-
         DaemonStatus? status = null;
         DaemonNotRunningException? notRunning = null;
         try
         {
             await using var daemon = await ConnectWithRetryAsync(context, cancellationToken).ConfigureAwait(false);
+            var target = pathText is null ? null : await ParseTargetAsync(context, daemon, pathText, cancellationToken).ConfigureAwait(false);
             status = await daemon.StatusAsync(target?.Path, target?.Mount, cancellationToken).ConfigureAwait(false);
         }
         catch (DaemonNotRunningException ex)
@@ -219,8 +234,8 @@ internal static class DaemonCommands
 
     internal static async Task<int> PullAsync(CliContext context, string pathText, CancellationToken cancellationToken)
     {
-        var target = DaemonPath.Parse(pathText, Environment.CurrentDirectory, HomeDirectory(context));
         await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+        var target = await ParseTargetAsync(context, daemon, pathText, cancellationToken).ConfigureAwait(false);
         var result = await daemon.PullAsync(target.Path, target.Mount, wait: true, cancellationToken).ConfigureAwait(false);
 
         context.Console.Out.WriteLine(result.Hydrated
@@ -231,8 +246,8 @@ internal static class DaemonCommands
 
     internal static async Task<int> EvictAsync(CliContext context, string pathText, CancellationToken cancellationToken)
     {
-        var target = DaemonPath.Parse(pathText, Environment.CurrentDirectory, HomeDirectory(context));
         await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
+        var target = await ParseTargetAsync(context, daemon, pathText, cancellationToken).ConfigureAwait(false);
         var result = await daemon.EvictAsync(target.Path, target.Mount, cancellationToken).ConfigureAwait(false);
 
         context.Console.Out.WriteLine($"Evicted {result.Evicted} file(s).");
