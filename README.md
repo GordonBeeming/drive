@@ -8,6 +8,8 @@ file, and only the chunks that changed are uploaded.
 Status: early scaffold. The contracts, the local orchestration and the CI skeleton are in place; the API,
 sync engine and macOS integration are being built on top of them. See [docs/architecture.md](docs/architecture.md).
 
+To use it on a Mac, see [docs/setup.md](docs/setup.md). To run your own server, see [docs/deploy.md](docs/deploy.md).
+
 ## Layout
 
 - `src/Drive.Contracts`: the `/v1` API contract shared by every component

@@ -233,7 +233,7 @@ A good result: `200` with `Healthy`. Then check that the API refuses an unauthen
 
 ```sh
 curl -i https://drive.example.com/v1/mounts          # 401
-drive login --api-url https://drive.example.com      # the bootstrap admin email and password
+drive login --api https://drive.example.com          # the bootstrap admin email and password
 drive whoami
 ```
 

@@ -32,11 +32,18 @@ cask "drive" do
   caveats <<~EOS
     Finish setting up Drive:
 
-      drive login
+      drive login --api https://<your Drive server>
       drive service install
 
     Then turn on the File Provider extension: open System Settings, go to
     Login Items & Extensions, find File Providers and enable Drive.
+
+    Drive shows in Finder once a mount is attached:
+
+      drive mount create <name>
+      drive mount attach <name> --at <path>
+
+    The full guide: https://github.com/GordonBeeming/drive/blob/main/docs/setup.md
 
     Synced files live under ~/Library/CloudStorage/Drive-<mount>. Uninstalling
     does not remove them.
