@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Drive.Contracts;
 using Drive.Sync.FileProvider.Tests.Support;
 using Drive.Sync.FileProvider.Wire;
@@ -6,7 +7,7 @@ using Drive.Sync.Tests.Fakes;
 
 namespace Drive.Sync.FileProvider.Tests;
 
-public sealed class DomainTests : IAsyncLifetime
+public sealed class DomainTests(Xunit.Abstractions.ITestOutputHelper output) : IAsyncLifetime
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "fm" + Guid.NewGuid().ToString("N")[..8]);
     private readonly FakeDriveServer _server = new();
@@ -123,6 +124,30 @@ public sealed class DomainTests : IAsyncLifetime
         await _daemon.WaitUntilReadyAsync(CancellationToken.None);
 
         Assert.False(_factory.LastAdapter?.StateWasReset);
+    }
+
+    [Fact]
+    public async Task A_File_Provider_mount_with_sixty_thousand_unchanged_files_is_ready_within_a_minute()
+    {
+        const int fileCount = 60_000;
+        var mount = _server.CreateMount("Wide");
+        _server.SeedManyEmptyFiles(mount.Id, "wide", fileCount);
+        await _daemon.AttachAsync(mount.Id.ToString(), Path.Combine(_root, "wide"), null, CancellationToken.None);
+        await _daemon.DisposeAsync();
+
+        _daemon = new SyncDaemon(
+            _server.CreateClient(_device), _factory,
+            new DriveSyncOptions { StateDirectory = Path.Combine(_root, "s"), DeviceName = "mac", DeviceId = _device });
+
+        var stopwatch = Stopwatch.StartNew();
+        await _daemon.StartAsync(CancellationToken.None);
+        await TestDevice.EventuallyAsync(
+            () => _daemon.GetStatus(null, null).Mounts.Single().State == "ready", "the wide mount to be ready", seconds: 60);
+        var elapsed = stopwatch.Elapsed;
+        Assert.True(elapsed < TimeSpan.FromMinutes(1), $"Ready after {elapsed}.");
+        output.WriteLine($"File Provider mount with {fileCount} files ready after {elapsed.TotalSeconds:F2} seconds.");
+        Assert.Equal((long)fileCount, _daemon.GetStatus(null, null).Mounts.Single().FileStates["placeholder"]);
+        await _daemon.WaitUntilReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromMinutes(2));
     }
 
     private static readonly TimeSpan SettleForNegativeCheck = TimeSpan.FromMilliseconds(100);

@@ -23,6 +23,65 @@ public sealed class RecoveryTests : IAsyncLifetime
     private string StateOf(string rel) => _a.StateOf(rel);
 
     [Fact]
+    public async Task A_restarted_mount_resumes_transfers_while_the_startup_scan_is_still_running()
+    {
+        var cold = TestDevice.Random(1000, seed: 11);
+        await _server.SeedFileAsync(_mount.Id, "cold.bin", cold);
+        await _a.EventuallyStateAsync("cold.bin", "placeholder");
+        var uploading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.Hook = async (_, call, ct) =>
+        {
+            if (call == "UploadMountChunksAsync")
+            {
+                uploading.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+        };
+        var queued = TestDevice.Random(1200, seed: 12);
+        _a.Write("queued.bin", queued);
+        await uploading.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await _a.StopDaemonAsync();
+        _server.Hook = null;
+
+        var scanning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _a.BeforeAdapterCall = (method, path, ct) =>
+        {
+            if (method == nameof(ScriptedAdapter.EnumerateAsync) && path.Length == 0)
+            {
+                scanning.TrySetResult();
+                return finish.Task.WaitAsync(ct);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        await _a.StartDaemonAsync();
+        try
+        {
+            await scanning.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            var status = Assert.Single(_a.Daemon.GetStatus(null, null).Mounts);
+            Assert.Equal("ready", status.State);
+            Assert.Equal(2, status.StartupScan?.FilesKnownAtStart);
+            Assert.Equal(0, status.StartupScan?.FilesChecked);
+
+            var pulled = await _a.Daemon.PullAsync(_mount.Id.ToString(), "cold.bin", wait: true, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.True(pulled.Hydrated);
+            Assert.Equal(cold, _a.Read("cold.bin"));
+            await TestDevice.EventuallyAsync(() => VersionOf("queued.bin") == 1, "the resumed upload to commit while scanning");
+            Assert.Equal(queued, _server.ReadFile(_mount.Id, "queued.bin"));
+        }
+        finally
+        {
+            finish.TrySetResult();
+        }
+
+        await _a.Daemon.WaitUntilReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Null(Assert.Single(_a.Daemon.GetStatus(null, null).Mounts).StartupScan);
+    }
+
+    [Fact]
     public async Task A_crash_between_the_intent_and_the_chunks_resumes_the_same_session()
     {
         var reached = 0;

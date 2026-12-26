@@ -155,8 +155,15 @@ public sealed class ScriptedAdapter(IPlatformAdapter inner) : IPlatformAdapter
         return state;
     }
 
-    public IAsyncEnumerable<LocalEntry> EnumerateAsync(string folderPath, CancellationToken cancellationToken) =>
-        inner.EnumerateAsync(folderPath, cancellationToken);
+    public async IAsyncEnumerable<LocalEntry> EnumerateAsync(
+        string folderPath, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await BeforeAsync(nameof(EnumerateAsync), folderPath, cancellationToken);
+        await foreach (var entry in inner.EnumerateAsync(folderPath, cancellationToken))
+        {
+            yield return entry;
+        }
+    }
 
     public async Task MarkCleanAsync(string path, CancellationToken cancellationToken)
     {

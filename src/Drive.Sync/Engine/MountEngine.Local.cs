@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using Drive.Contracts;
 using Drive.Contracts.Nodes;
+using Drive.Sync.Control;
 using Drive.Sync.Platform;
 using Drive.Sync.State;
 using Microsoft.Extensions.Logging;
@@ -298,7 +299,7 @@ internal sealed partial class MountEngine
     /// both sides, never from the kind of event that prompted the look, so duplicate, reordered and echoed events
     /// are harmless. The caller holds the tree lock.
     /// </summary>
-    private async Task ReconcilePathAsync(string path, CancellationToken ct)
+    private async Task ReconcilePathAsync(string path, CancellationToken ct, bool traverseNewFolders = true)
     {
         if (path.Length == 0 || _rules.IsIgnored(path))
         {
@@ -346,7 +347,7 @@ internal sealed partial class MountEngine
 
         if (node is null)
         {
-            await RegisterLocalAsync(path, local, ct).ConfigureAwait(false);
+            await RegisterLocalAsync(path, local, ct, traverseNewFolders).ConfigureAwait(false);
             return;
         }
 
@@ -442,7 +443,7 @@ internal sealed partial class MountEngine
     }
 
     /// <summary>Gives a file or folder the engine has not seen a node of its own, and queues it for upload.</summary>
-    private async Task RegisterLocalAsync(string path, LocalState local, CancellationToken ct)
+    private async Task RegisterLocalAsync(string path, LocalState local, CancellationToken ct, bool traverseNewFolders = true)
     {
         if (!local.IsMaterialized && local.Kind == NodeKind.File)
         {
@@ -505,7 +506,7 @@ internal sealed partial class MountEngine
         });
         _workSignal.Set();
 
-        if (isFolder)
+        if (isFolder && traverseNewFolders)
         {
             await foreach (var child in _adapter.EnumerateAsync(path, ct).ConfigureAwait(false))
             {
@@ -586,18 +587,43 @@ internal sealed partial class MountEngine
         _workSignal.Set();
     }
 
+    private sealed class StartupScan(long filesKnownAtStart)
+    {
+        private long _filesChecked;
+
+        public LocalScanProgress Progress => new(Interlocked.Read(ref _filesChecked), filesKnownAtStart);
+
+        public void FileChecked() => Interlocked.Increment(ref _filesChecked);
+    }
+
+    private StartupScan BeginStartupScan() => new(Store.CountByState(MountId).Values.Sum());
+
+    private async Task ScanAtStartupAsync(CancellationToken ct)
+    {
+        var scan = _startupScan ?? BeginStartupScan();
+        _startupScan = scan;
+        try
+        {
+            await ReconcileTreeAsync(confirmed: null, ct, scan).ConfigureAwait(false);
+        }
+        finally
+        {
+            _startupScan = null;
+        }
+    }
+
     /// <summary>
     /// Walks the local tree and the stored tree together, so changes made while the daemon was off are found. The walk
     /// is one pass: what it finds missing is deleted at the end, together, unless the bulk check holds it (or
     /// <paramref name="confirmed"/> names the held set the user confirmed). Returns how many nodes were deleted.
     /// </summary>
-    private async Task<int> ReconcileTreeAsync(HashSet<NodeId>? confirmed, CancellationToken ct)
+    private async Task<int> ReconcileTreeAsync(HashSet<NodeId>? confirmed, CancellationToken ct, StartupScan? scan = null)
     {
         var pass = new DeletePass(confirmed, fullScan: true);
         _pass = pass;
         try
         {
-            await WalkTreeAsync(pass, ct).ConfigureAwait(false);
+            await WalkTreeAsync(pass, scan, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -607,57 +633,56 @@ internal sealed partial class MountEngine
         return await WithTreeLockAsync(() => CommitPassAsync(pass, ct), ct).ConfigureAwait(false);
     }
 
-    private async Task WalkTreeAsync(DeletePass pass, CancellationToken ct)
+    private async Task WalkTreeAsync(DeletePass pass, StartupScan? scan, CancellationToken ct)
     {
         var folders = new Stack<string>();
         folders.Push(string.Empty);
         while (folders.TryPop(out var folder))
         {
-            await WithTreeLockAsync(async () =>
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            await foreach (var entry in _adapter.EnumerateAsync(folder, ct).ConfigureAwait(false))
             {
-                var folderRow = FindByPath(folder);
-                if (folderRow is null)
+                if (_rules.IsIgnored(entry.Path))
                 {
-                    return;
+                    continue;
                 }
 
-                var names = new HashSet<string>(StringComparer.Ordinal);
-                var entries = new List<LocalEntry>();
-                await foreach (var entry in _adapter.EnumerateAsync(folder, ct).ConfigureAwait(false))
-                {
-                    entries.Add(entry);
-                }
+                names.Add(RelPath.Name(entry.Path));
+                await ReconcileScanPathAsync(entry.Path, entry.Kind, scan, ct).ConfigureAwait(false);
+            }
 
-                foreach (var entry in entries)
+            var children = await WithTreeLockAsync(() => Task.FromResult(ScanChildren(folder)), ct).ConfigureAwait(false);
+            foreach (var child in children)
+            {
+                var path = RelPath.Combine(folder, child.Name);
+                if (!names.Contains(child.Name) && child.State != NodeState.Collided && !_rules.IsIgnored(path))
                 {
-                    if (_rules.IsIgnored(entry.Path))
-                    {
-                        continue;
-                    }
-
-                    names.Add(RelPath.Name(entry.Path));
-                    await ReconcilePathAsync(entry.Path, ct).ConfigureAwait(false);
+                    await ReconcileScanPathAsync(path, child.Kind, scan, ct).ConfigureAwait(false);
                 }
+            }
 
-                foreach (var child in Store.ListChildren(MountId, folderRow.NodeId))
+            foreach (var child in await WithTreeLockAsync(() => Task.FromResult(ScanChildren(folder)), ct).ConfigureAwait(false))
+            {
+                // A folder already found missing is deleted as a whole; nothing under it needs looking at.
+                var path = RelPath.Combine(folder, child.Name);
+                if (child.Kind == NodeKind.Folder && child.State != NodeState.Collided
+                    && !pass.Missing.ContainsKey(child.NodeId) && !_rules.IsIgnored(path))
                 {
-                    var childPath = RelPath.Combine(folder, child.Name);
-                    if (!names.Contains(child.Name) && child.State != NodeState.Collided && !_rules.IsIgnored(childPath))
-                    {
-                        await ReconcilePathAsync(childPath, ct).ConfigureAwait(false);
-                    }
+                    folders.Push(path);
                 }
+            }
+        }
+    }
 
-                foreach (var child in Store.ListChildren(MountId, folderRow.NodeId))
-                {
-                    // A folder already found missing is deleted as a whole; nothing under it needs looking at.
-                    if (child.Kind == NodeKind.Folder && child.State != NodeState.Collided
-                        && !pass.Missing.ContainsKey(child.NodeId) && !_rules.IsIgnored(RelPath.Combine(folder, child.Name)))
-                    {
-                        folders.Push(RelPath.Combine(folder, child.Name));
-                    }
-                }
-            }, ct).ConfigureAwait(false);
+    private IReadOnlyList<NodeRow> ScanChildren(string folder) =>
+        FindByPath(folder) is { } row ? Store.ListChildren(MountId, row.NodeId) : [];
+
+    private async Task ReconcileScanPathAsync(string path, NodeKind kind, StartupScan? scan, CancellationToken ct)
+    {
+        await WithTreeLockAsync(() => ReconcilePathAsync(path, ct, traverseNewFolders: false), ct).ConfigureAwait(false);
+        if (kind == NodeKind.File)
+        {
+            scan?.FileChecked();
         }
     }
 

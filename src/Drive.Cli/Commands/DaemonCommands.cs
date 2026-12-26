@@ -193,6 +193,15 @@ internal static class DaemonCommands
                 .Select(m => (IReadOnlyList<string>)[m.Name, m.State, m.QueueDepth.ToString(System.Globalization.CultureInfo.InvariantCulture), FileCounts(m), m.LocalPath])
                 .ToList();
             text.Append('\n').Append(Formatting.Table(["MOUNT", "STATE", "QUEUE", "FILES", "PATH"], rows));
+            foreach (var mount in daemon.Mounts)
+            {
+                if (mount.StartupScan is { } scan)
+                {
+                    text.Append('\n').Append(mount.Name).Append(" scanning local files: ")
+                        .Append(scan.FilesChecked).Append(" checked (").Append(scan.FilesKnownAtStart).Append(" known at start)\n");
+                }
+            }
+
             foreach (var mount in daemon.Mounts.Where(m => m.Error is not null))
             {
                 // A paused mount is holding local deletions for confirmation; its message says how many and the command.
