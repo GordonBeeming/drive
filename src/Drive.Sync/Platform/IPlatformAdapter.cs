@@ -71,6 +71,9 @@ public sealed record LocalState(
 {
     /// <summary>The state of a path with nothing at it.</summary>
     public static LocalState Missing { get; } = new(false, NodeKind.File, false, false, 0, default);
+
+    /// <summary>The engine node this adapter associates with the item, even after a local move.</summary>
+    public NodeId? NodeId { get; init; }
 }
 
 /// <summary>Whether an adapter's view of the mount can be trusted to say what exists locally.</summary>
@@ -269,6 +272,9 @@ public interface IPlatformAdapter : IAsyncDisposable
 
     /// <summary>Whether the path exists, is materialised and is dirty.</summary>
     Task<LocalState> GetStateAsync(string path, CancellationToken cancellationToken);
+
+    /// <summary>The current path of a node when the adapter tracks its identity independently of its name.</summary>
+    string? GetPathForNode(NodeId nodeId) => null;
 
     /// <summary>The direct children of a folder. A missing folder has none.</summary>
     IAsyncEnumerable<LocalEntry> EnumerateAsync(string folderPath, CancellationToken cancellationToken);

@@ -268,7 +268,18 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
         if (!_ready.Task.IsCompleted)
         {
             // One owner handles full scans and live events, so a partial batch cannot bypass the bulk delete check.
-            await ScanAtStartupAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await ScanAtStartupAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && Failure.IsPermanent(ex))
+            {
+                _ready.TrySetException(ex);
+                _error = $"scan local tree: {Failure.Describe(ex)}";
+                _state = "degraded";
+                _log.LogError(ex, "The startup scan could not finish.");
+            }
+
             _ready.TrySetResult();
         }
 
@@ -358,6 +369,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
 
                 if (_state == "degraded")
                 {
+                    _error = null;
                     _state = "ready";
                 }
             }

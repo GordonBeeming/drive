@@ -51,6 +51,50 @@ public sealed class SafetyTests : IAsyncLifetime
 
     private long VersionOf(string path) => _server.Find(_mount.Id, path)?.Version?.Number ?? 0;
 
+    [Fact]
+    public async Task Losses_on_both_sides_of_the_startup_scan_are_held_together()
+    {
+        _a = await StartAsync("a", options => options.BulkDeleteMinimum = 3);
+        var content = TestDevice.Random(64, seed: 4);
+        var gone = new[] { "z/first.txt", "a/second.txt", "a/third.txt" };
+        await UploadedAsync(_a, ("keep.txt", content), (gone[0], content), (gone[1], content), (gone[2], content));
+        await _a.StopDaemonAsync();
+
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _a.BeforeAdapterCall = (method, path, ct) =>
+        {
+            if (method == nameof(ScriptedAdapter.EnumerateAsync) && path == "a")
+            {
+                reached.TrySetResult();
+                return resume.Task.WaitAsync(ct);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        await _a.StartDaemonAsync();
+        try
+        {
+            await reached.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            var sink = _a.Adapters?.Latest?.Sink ?? throw new InvalidOperationException("The restarted adapter has no event sink.");
+            foreach (var path in gone)
+            {
+                File.Delete(_a.PathOf(path));
+                await sink.ReportAsync(new LocalEvent(LocalEventKind.Deleted, path), CancellationToken.None);
+            }
+        }
+        finally
+        {
+            resume.TrySetResult();
+        }
+
+        await _a.Daemon.WaitUntilReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal("paused", StatusOf(_a).State);
+        Assert.Contains("3 files and folders are missing", StatusOf(_a).Error, StringComparison.Ordinal);
+        Assert.All(gone, path => Assert.Equal(1, VersionOf(path)));
+    }
+
     private MountStatus StatusOf(TestDevice device) => device.Daemon.GetStatus(null, null).Mounts[0];
 
     private void CountDeletes() =>

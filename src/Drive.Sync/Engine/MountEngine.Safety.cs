@@ -45,8 +45,6 @@ internal sealed partial class MountEngine
     private const int NearlyAllMinimum = 3;
     private const double NearlyAllShare = 0.9;
 
-    private DeletePass? _pass;
-
     // Deletions found by live passes, waiting for the tree to stop losing things. Owned by the event loop.
     private readonly Dictionary<NodeId, string> _settlingDeletes = [];
     private long _settlingDueMs;
@@ -160,7 +158,7 @@ internal sealed partial class MountEngine
     /// the bulk check. While the adapter's view was reset it is put back instead. Outside a pass the path is queued, so
     /// it is decided in one.
     /// </summary>
-    private async Task NoteLocalMissingAsync(NodeRow node, string path, CancellationToken ct)
+    private async Task NoteLocalMissingAsync(NodeRow node, string path, CancellationToken ct, DeletePass? pass)
     {
         if (_viewReset)
         {
@@ -168,7 +166,7 @@ internal sealed partial class MountEngine
             return;
         }
 
-        if (_pass is { } pass)
+        if (pass is not null)
         {
             pass.Missing[node.NodeId] = path;
             return;
@@ -202,6 +200,14 @@ internal sealed partial class MountEngine
             var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
             if (!local.Exists && local.MovedTo is null && !local.Unavailable)
             {
+                if (_adapter.GetPathForNode(nodeId) is { } movedTo && !string.Equals(path, movedTo, StringComparison.Ordinal)
+                    && !_rules.IsIgnored(movedTo))
+                {
+                    // The catalog already moved the item. Its event may be on the way, so the old name is not a deletion.
+                    QueuePath(movedTo);
+                    continue;
+                }
+
                 missing.Add((row, path));
             }
         }

@@ -314,9 +314,10 @@ internal sealed class StateStore : IDisposable
             // Where the file system folds Unicode normalisation (macOS) a name stored decomposed is found by its composed
             // spelling and the reverse, in any mix; the exact spelling wins when several rows are the same name, so a row
             // that was never folded is not shadowed by a later one. Where it does not fold, two spellings are two files.
+            // The primary key covers the mount. Forcing the name-form index keeps SQLite from scanning the mount before sorting.
             using var cmd = FoldsNormalization(mountId)
                 ? Command(
-                    $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND parent_id = @p AND name_form = @form "
+                    $"SELECT {NodeColumns} FROM nodes INDEXED BY ix_nodes_name_form WHERE mount_id = @m AND parent_id = @p AND name_form = @form "
                     + "ORDER BY (name = @name) DESC, node_id LIMIT 1",
                     ("m", mountId), ("p", parentId), ("name", name), ("form", NameForms.Composed(name)))
                 : Command(

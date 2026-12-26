@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Drive.Contracts;
+using Drive.Sync.FileProvider.Catalog;
 using Drive.Sync.FileProvider.Tests.Support;
 using Drive.Sync.FileProvider.Wire;
 using Drive.Sync.Platform;
@@ -147,7 +148,32 @@ public sealed class DomainTests(Xunit.Abstractions.ITestOutputHelper output) : I
         Assert.True(elapsed < TimeSpan.FromMinutes(1), $"Ready after {elapsed}.");
         output.WriteLine($"File Provider mount with {fileCount} files ready after {elapsed.TotalSeconds:F2} seconds.");
         Assert.Equal((long)fileCount, _daemon.GetStatus(null, null).Mounts.Single().FileStates["placeholder"]);
-        await _daemon.WaitUntilReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromMinutes(2));
+        await _daemon.WaitUntilReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromMinutes(1));
+        output.WriteLine($"Startup scan completed after {stopwatch.Elapsed.TotalSeconds:F2} seconds.");
+    }
+
+    [Fact]
+    public async Task A_cold_item_moved_in_the_catalog_before_the_engine_saw_the_event_is_renamed_on_restart()
+    {
+        var mount = _server.CreateMount("Moved");
+        await _server.SeedFileAsync(mount.Id, "before.txt", "keep"u8.ToArray());
+        var id = _server.Find(mount.Id, "before.txt")!.Id;
+        await _daemon.AttachAsync(mount.Id.ToString(), Path.Combine(_root, "moved"), null, CancellationToken.None);
+        await _daemon.DisposeAsync();
+
+        using (var catalog = ItemCatalog.Open(Path.Combine(StateOf(mount), "fileprovider-catalog.db")))
+        {
+            // The extension committed the rename to its catalog, then stopped before notifying the engine.
+            Assert.NotNull(catalog.Update(id.ToString(), row => row with { Name = "after.txt" }));
+        }
+
+        _daemon = new SyncDaemon(
+            _server.CreateClient(_device), _factory,
+            new DriveSyncOptions { StateDirectory = Path.Combine(_root, "s"), DeviceName = "mac", DeviceId = _device });
+        await _daemon.StartAsync(CancellationToken.None);
+        await _daemon.WaitUntilReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+        await Wait.UntilAsync(() => _server.Find(mount.Id, "after.txt")?.Id == id, "the same server node at the new name");
+        Assert.Null(_server.Find(mount.Id, "before.txt"));
     }
 
     private static readonly TimeSpan SettleForNegativeCheck = TimeSpan.FromMilliseconds(100);
