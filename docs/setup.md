@@ -73,7 +73,7 @@ drive mount attach artifacts --at ~/Documents/artifacts
 rsync -a ~/Documents/artifacts-before-drive/ ~/Documents/artifacts/
 ```
 
-The files upload as they arrive. Keep the copy you moved aside until `drive status` shows the mount has nothing left to upload.
+The files upload as they arrive. Keep the copy you moved aside until `drive status` shows the local scan has finished and the upload queue has cleared. Check that the expected files are on the server before removing the copy.
 
 The copy needs free disk space for the whole folder: a file stays on this Mac after it uploads, until it is evicted (`drive evict <path>` frees the space of files that are already uploaded). If the copy stops part way, for a full disk or anything else, run the same `rsync` again; it replaces the files that were cut short and carries on with the rest.
 

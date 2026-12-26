@@ -197,8 +197,18 @@ internal static class DaemonCommands
             {
                 if (mount.StartupScan is { } scan)
                 {
-                    text.Append('\n').Append(mount.Name).Append(" scanning local files: ")
+                    var label = scan.State switch
+                    {
+                        "retrying" => " retrying local scan: ",
+                        "failed" => " local scan failed: ",
+                        _ => " scanning local files: ",
+                    };
+                    text.Append('\n').Append(mount.Name).Append(label)
                         .Append(scan.FilesChecked).Append(" checked (").Append(scan.FilesKnownAtStart).Append(" known at start)\n");
+                    if (scan.Error is { } scanError)
+                    {
+                        text.Append(scanError).Append('\n');
+                    }
                 }
             }
 

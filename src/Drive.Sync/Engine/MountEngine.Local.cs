@@ -591,22 +591,43 @@ internal sealed partial class MountEngine
     private sealed class StartupScan(long filesKnownAtStart, bool processLiveEvents)
     {
         private long _filesChecked;
+        private volatile string _state = "scanning";
+        private volatile string? _error;
 
         public bool ProcessLiveEvents { get; } = processLiveEvents;
+
+        public bool IsFailed => _state == "failed";
 
         // Both producers and the scan drain this under the tree lock.
         public HashSet<NodeId> MovedFolders { get; } = [];
 
-        public LocalScanProgress Progress => new(Interlocked.Read(ref _filesChecked), filesKnownAtStart);
+        public LocalScanProgress Progress => new(Interlocked.Read(ref _filesChecked), filesKnownAtStart)
+        {
+            State = _state,
+            Error = _error,
+        };
 
         public void FileChecked() => Interlocked.Increment(ref _filesChecked);
+
+        public void BeginAttempt()
+        {
+            Interlocked.Exchange(ref _filesChecked, 0);
+            _error = null;
+            _state = "scanning";
+        }
+
+        public void FailAttempt(Exception ex)
+        {
+            _error = Failure.Describe(ex);
+            _state = Failure.IsPermanent(ex) ? "failed" : "retrying";
+        }
     }
 
     private StartupScan BeginStartupScan() => new(Store.CountByState(MountId).Values.Sum(), _wasBootstrapped && !_viewReset);
 
     private void ScheduleMovedFolder(NodeRow row)
     {
-        if (row.Kind == NodeKind.Folder && _startupScan is { ProcessLiveEvents: true } scan)
+        if (row.Kind == NodeKind.Folder && _startupScan is { ProcessLiveEvents: true, IsFailed: false } scan)
         {
             scan.MovedFolders.Add(row.NodeId);
         }
@@ -615,14 +636,21 @@ internal sealed partial class MountEngine
     private async Task ScanAtStartupAsync(CancellationToken ct)
     {
         var scan = _startupScan ?? BeginStartupScan();
+        scan.BeginAttempt();
         _startupScan = scan;
         try
         {
             await ReconcileTreeAsync(confirmed: null, ct, scan).ConfigureAwait(false);
         }
-        finally
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            scan.FailAttempt(ex);
+            throw;
+        }
+        catch (OperationCanceledException)
         {
             _startupScan = null;
+            throw;
         }
     }
 
@@ -665,6 +693,9 @@ internal sealed partial class MountEngine
         {
             var applied = await WithTreeLockAsync(async () =>
             {
+                var deleted = scan is { MovedFolders.Count: > 0 }
+                    ? 0
+                    : await CommitPassAsync(pass, ct, scan).ConfigureAwait(false);
                 if (scan is { MovedFolders.Count: > 0 })
                 {
                     foreach (var folder in scan.MovedFolders)
@@ -676,7 +707,6 @@ internal sealed partial class MountEngine
                     return (int?)null;
                 }
 
-                var deleted = await CommitPassAsync(pass, ct).ConfigureAwait(false);
                 if (scan is not null)
                 {
                     // Close the scan under the same lock that schedules moves, after the last batch.

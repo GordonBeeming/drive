@@ -184,10 +184,10 @@ internal sealed partial class MountEngine
     /// and nothing reaches the server until the files come back or the user confirms that exact set. The caller holds
     /// the tree lock. Returns how many nodes were deleted.
     /// </summary>
-    private async Task<int> CommitPassAsync(DeletePass pass, CancellationToken ct)
+    private async Task<int> CommitPassAsync(DeletePass pass, CancellationToken ct, StartupScan? scan = null)
     {
         var missing = new List<(NodeRow Row, string Path)>();
-        foreach (var nodeId in pass.Missing.Keys)
+        foreach (var nodeId in pass.Missing.Keys.ToArray())
         {
             if (Store.GetNode(MountId, nodeId) is not { } row || !Store.IsShown(MountId, nodeId)
                 || row.State is NodeState.Conflict or NodeState.Hydrating or NodeState.Collided
@@ -204,12 +204,30 @@ internal sealed partial class MountEngine
                     && !_rules.IsIgnored(movedTo) && FindByPath(movedTo) is null)
                 {
                     // The catalog already moved the item. Its event may be on the way, so the old name is not a deletion.
-                    QueuePath(movedTo);
+                    if (row.Kind == NodeKind.Folder && scan is { ProcessLiveEvents: true })
+                    {
+                        await ReconcileRenameAsync(path, movedTo, ct, pass, traverseNewFolders: false).ConfigureAwait(false);
+                        if (string.Equals(Store.GetPath(MountId, nodeId), movedTo, StringComparison.Ordinal))
+                        {
+                            pass.Missing.Remove(nodeId);
+                        }
+                    }
+                    else
+                    {
+                        QueuePath(movedTo);
+                    }
+
                     continue;
                 }
 
                 missing.Add((row, path));
             }
+        }
+
+        if (scan is { MovedFolders.Count: > 0 })
+        {
+            // A newly discovered move may bring more missing paths into the same pass.
+            return 0;
         }
 
         var ids = missing.Select(m => m.Row.NodeId).ToHashSet();

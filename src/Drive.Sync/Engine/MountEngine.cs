@@ -275,8 +275,6 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             catch (Exception ex) when (!ct.IsCancellationRequested && Failure.IsPermanent(ex))
             {
                 _ready.TrySetException(ex);
-                _error = $"scan local tree: {Failure.Describe(ex)}";
-                _state = "error";
                 _log.LogError(ex, "The startup scan could not finish.");
             }
 

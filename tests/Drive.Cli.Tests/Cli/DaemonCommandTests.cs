@@ -93,6 +93,20 @@ public sealed class DaemonCommandTests
     }
 
     [Theory]
+    [InlineData("retrying", "retrying local scan")]
+    [InlineData("failed", "local scan failed")]
+    public async Task Status_reports_an_incomplete_scan_even_when_the_mount_can_transfer(string state, string label)
+    {
+        using var cli = new CliHarness();
+        var scan = new LocalScanProgress(10, 43) { State = state, Error = "Could not read the folder." };
+        cli.Daemon.Status = new DaemonStatus("test-mac", null, [Mount("work") with { StartupScan = scan }], null);
+
+        Assert.Equal(0, await cli.RunAsync("status"));
+        Assert.Contains($"work {label}: 10 checked (43 known at start)", cli.Console.StdOut);
+        Assert.Contains("Could not read the folder.", cli.Console.StdOut);
+    }
+
+    [Theory]
     [InlineData("/abs/path/file.txt", null, "/abs/path/file.txt")]
     [InlineData("work:/src/a.cs", "work", "src/a.cs")]
     [InlineData("work", null, "WORKDIR/work")]

@@ -22,8 +22,10 @@ public sealed class RecoveryTests : IAsyncLifetime
 
     private string StateOf(string rel) => _a.StateOf(rel);
 
-    [Fact]
-    public async Task A_folder_moved_into_an_already_scanned_parent_still_has_its_offline_edit_found()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_folder_moved_into_an_already_scanned_parent_still_has_its_offline_edit_found(bool discoveredAtDeleteCheck)
     {
         await _server.SeedFileAsync(_mount.Id, "a/child/edit.txt", "before"u8.ToArray());
         await _server.SeedFileAsync(_mount.Id, "z/keep.txt", "keep"u8.ToArray());
@@ -55,8 +57,18 @@ public sealed class RecoveryTests : IAsyncLifetime
         try
         {
             await reached.Task.WaitAsync(TimeSpan.FromSeconds(30));
-            _server.RenameNode(_mount.Id, "a/child", "z/child");
-            await TestDevice.EventuallyAsync(() => device.Exists("z/child/edit.txt"), "the feed to move the folder during the scan");
+            if (discoveredAtDeleteCheck)
+            {
+                var folderId = _server.Find(_mount.Id, "a/child")!.Id;
+                var adapter = device.Adapters?.Latest ?? throw new InvalidOperationException("The restarted adapter is missing.");
+                Directory.Move(device.PathOf("a/child"), device.PathOf("z/child"));
+                adapter.PathForNode = id => id == folderId ? "z/child" : null;
+            }
+            else
+            {
+                _server.RenameNode(_mount.Id, "a/child", "z/child");
+                await TestDevice.EventuallyAsync(() => device.Exists("z/child/edit.txt"), "the feed to move the folder during the scan");
+            }
         }
         finally
         {
