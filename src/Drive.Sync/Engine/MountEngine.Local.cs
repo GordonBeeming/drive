@@ -108,6 +108,11 @@ internal sealed partial class MountEngine
                 continue;
             }
 
+            if (_settlingDeletes.Count > 0 && _ctx.NowMs >= _settlingDueMs && !LookPendingBeforeDeletes(_ctx.NowMs))
+            {
+                continue;
+            }
+
             if (eventDue is { } due)
             {
                 nextDue = nextDue is { } previous ? Math.Min(due, previous) : due;
@@ -308,17 +313,12 @@ internal sealed partial class MountEngine
         if (node is null && local.NodeId is { } itemId && Store.GetPath(MountId, itemId) is { } previous
             && !_rules.IsIgnored(previous))
         {
-            // The catalog can move a cold item before the corresponding event arrives. Its new path does not
-            // represent a second item, even if the old path has already been reused.
+            // The catalog can move a cold item before the corresponding event arrives. While the old name is free,
+            // carry the engine node to the new path before deciding whether its content changed.
             if (!(await _adapter.GetStateAsync(previous, ct).ConfigureAwait(false)).Exists)
             {
                 await ReconcileRenameAsync(previous, path, ct, pass, traverseNewFolders).ConfigureAwait(false);
                 node = FindByPath(path);
-            }
-
-            if (node is null)
-            {
-                return;
             }
         }
 
@@ -349,6 +349,11 @@ internal sealed partial class MountEngine
         {
             _log.LogWarning("{Path} changed between file and folder; leaving it for the next server change to settle.", path);
             return;
+        }
+
+        if (local.NodeId is null)
+        {
+            _adapter.RecordNodeId(path, node.NodeId);
         }
 
         if (node.Kind == NodeKind.Folder)
@@ -498,6 +503,7 @@ internal sealed partial class MountEngine
                     MountId, TransferKind.Upload, row.NodeId, 0, _ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
             }
         });
+        _adapter.RecordNodeId(path, row.NodeId);
         _workSignal.Set();
 
         if (isFolder && traverseNewFolders)
@@ -625,8 +631,19 @@ internal sealed partial class MountEngine
             {
                 var settle = _ctx.Options.DeleteSettlePeriod;
                 var quiet = _ctx.Options.QuietPeriod;
-                await Task.Delay(settle >= quiet ? settle : quiet, _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
-                await ReconcilePendingEventsAsync(pass, _ctx.NowMs, ct).ConfigureAwait(false);
+                var interval = settle >= quiet ? settle : quiet;
+                for (var attempt = 0; attempt < 4; attempt++)
+                {
+                    await Task.Delay(interval, _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
+                    await ReconcilePendingEventsAsync(pass, _ctx.NowMs, ct).ConfigureAwait(false);
+                    lock (_eventLock)
+                    {
+                        if (_pendingRenames.Count == 0 && !_pendingPaths.Values.Any(due => due <= _ctx.NowMs + quiet.TotalMilliseconds))
+                        {
+                            break;
+                        }
+                    }
+                }
             }
         }
 

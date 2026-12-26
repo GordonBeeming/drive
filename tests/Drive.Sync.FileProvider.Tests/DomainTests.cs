@@ -152,19 +152,41 @@ public sealed class DomainTests(Xunit.Abstractions.ITestOutputHelper output) : I
         output.WriteLine($"Startup scan completed after {stopwatch.Elapsed.TotalSeconds:F2} seconds.");
     }
 
-    [Fact]
-    public async Task A_cold_item_moved_in_the_catalog_before_the_engine_saw_the_event_is_renamed_on_restart()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_cold_item_moved_in_the_catalog_before_the_engine_saw_the_event_is_renamed_on_restart(bool createdLocally)
     {
         var mount = _server.CreateMount("Moved");
-        await _server.SeedFileAsync(mount.Id, "before.txt", "keep"u8.ToArray());
+        var bytes = "keep"u8.ToArray();
+        if (!createdLocally)
+        {
+            await _server.SeedFileAsync(mount.Id, "before.txt", bytes);
+        }
+
+        var link = Path.Combine(_root, "moved");
+        await _daemon.AttachAsync(mount.Id.ToString(), link, null, CancellationToken.None);
+        if (createdLocally)
+        {
+            var extension = new ExtensionClient(_system.SocketPath, mount.Id.ToString());
+            _system.Extension = extension;
+            await File.WriteAllBytesAsync(_system.FullPath("before.txt"), bytes);
+            await extension.CreateAsync(WireIds.Root, "before.txt", bytes);
+            var path = Path.Combine(link, "before.txt");
+            await Wait.UntilAsync(
+                () => _server.Find(mount.Id, "before.txt")?.Version?.Number == 1 && _daemon.GetStatus(null, path).Path?.State == "hot",
+                "the new file to upload");
+            Assert.Equal(1, (await _daemon.EvictAsync(null, path, CancellationToken.None)).Evicted);
+        }
+
         var id = _server.Find(mount.Id, "before.txt")!.Id;
-        await _daemon.AttachAsync(mount.Id.ToString(), Path.Combine(_root, "moved"), null, CancellationToken.None);
         await _daemon.DisposeAsync();
 
         using (var catalog = ItemCatalog.Open(Path.Combine(StateOf(mount), "fileprovider-catalog.db")))
         {
             // The extension committed the rename to its catalog, then stopped before notifying the engine.
-            Assert.NotNull(catalog.Update(id.ToString(), row => row with { Name = "after.txt" }));
+            var item = Assert.IsType<ItemRow>(catalog.FindByEngineId(id.ToString()));
+            Assert.NotNull(catalog.Update(item.Id, row => row with { Name = "after.txt" }));
         }
 
         _daemon = new SyncDaemon(

@@ -155,6 +155,10 @@ public sealed class ScriptedAdapter(IPlatformAdapter inner) : IPlatformAdapter
         return state;
     }
 
+    public string? GetPathForNode(NodeId nodeId) => inner.GetPathForNode(nodeId);
+
+    public void RecordNodeId(string path, NodeId nodeId) => inner.RecordNodeId(path, nodeId);
+
     public async IAsyncEnumerable<LocalEntry> EnumerateAsync(
         string folderPath, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
     {

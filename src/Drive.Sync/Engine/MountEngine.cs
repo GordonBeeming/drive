@@ -276,7 +276,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             {
                 _ready.TrySetException(ex);
                 _error = $"scan local tree: {Failure.Describe(ex)}";
-                _state = "degraded";
+                _state = "error";
                 _log.LogError(ex, "The startup scan could not finish.");
             }
 
@@ -352,9 +352,10 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             {
                 var delay = Backoff.Delay(failures++, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap);
                 _log.LogError(ex, "The {Loop} loop failed; restarting it in {Delay}.", name, delay);
-                _error = $"{name}: {Failure.Describe(ex)}";
+                var error = $"{name}: {Failure.Describe(ex)}";
                 if (_state == "ready")
                 {
+                    _error = error;
                     _state = "degraded";
                 }
 
@@ -367,7 +368,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
                     return;
                 }
 
-                if (_state == "degraded")
+                if (_state == "degraded" && _error == error)
                 {
                     _error = null;
                     _state = "ready";

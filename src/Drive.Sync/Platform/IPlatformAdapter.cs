@@ -276,6 +276,9 @@ public interface IPlatformAdapter : IAsyncDisposable
     /// <summary>The current path of a node when the adapter tracks its identity independently of its name.</summary>
     string? GetPathForNode(NodeId nodeId) => null;
 
+    /// <summary>Associates a local item with its engine node on adapters that track a stable identity.</summary>
+    void RecordNodeId(string path, NodeId nodeId) { }
+
     /// <summary>The direct children of a folder. A missing folder has none.</summary>
     IAsyncEnumerable<LocalEntry> EnumerateAsync(string folderPath, CancellationToken cancellationToken);
 

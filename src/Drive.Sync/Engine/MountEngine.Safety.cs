@@ -201,7 +201,7 @@ internal sealed partial class MountEngine
             if (!local.Exists && local.MovedTo is null && !local.Unavailable)
             {
                 if (_adapter.GetPathForNode(nodeId) is { } movedTo && !string.Equals(path, movedTo, StringComparison.Ordinal)
-                    && !_rules.IsIgnored(movedTo))
+                    && !_rules.IsIgnored(movedTo) && FindByPath(movedTo) is null)
                 {
                     // The catalog already moved the item. Its event may be on the way, so the old name is not a deletion.
                     QueuePath(movedTo);

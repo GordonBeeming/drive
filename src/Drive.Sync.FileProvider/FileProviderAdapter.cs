@@ -1248,6 +1248,19 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         _catalog.FindByEngineId(nodeId.ToString()) is { } row ? _catalog.PathOf(row.Id) : null;
 
     /// <inheritdoc />
+    public void RecordNodeId(string path, NodeId nodeId)
+    {
+        var engineId = nodeId.ToString();
+        _catalog.InTransaction(() =>
+        {
+            if (_catalog.FindByPath(path) is { } row && row.EngineId != engineId && _catalog.FindByEngineId(engineId) is null)
+            {
+                _catalog.Save(row with { EngineId = engineId });
+            }
+        });
+    }
+
+    /// <inheritdoc />
     public async IAsyncEnumerable<LocalEntry> EnumerateAsync(
         string folderPath, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
