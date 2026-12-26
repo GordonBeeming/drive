@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
+using Drive.Contracts;
 using Drive.Contracts.Nodes;
 using Drive.Sync.FileProvider.Catalog;
 using Drive.Sync.FileProvider.Host;
@@ -1223,22 +1224,40 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         }
 
         var modified = DateTimeOffset.FromUnixTimeMilliseconds((long)(row.Mtime * 1000));
+        NodeId? nodeId = Guid.TryParse(row.EngineId, out var id) ? NodeId.From(id) : null;
         if (row.IsDirectory)
         {
-            return new LocalState(true, NodeKind.Folder, true, false, 0, modified);
+            return new LocalState(true, NodeKind.Folder, true, false, 0, modified) { NodeId = nodeId };
         }
 
         var source = SourceOf(row, path);
         if (source is not { } found)
         {
-            return new LocalState(true, NodeKind.File, false, false, row.Size, modified);
+            return new LocalState(true, NodeKind.File, false, false, row.Size, modified) { NodeId = nodeId };
         }
 
         Track(path, found);
         var hash = await CurrentHashAsync(row, found, cancellationToken).ConfigureAwait(false);
         var dirty = row.CleanHash is null || !string.Equals(hash, row.CleanHash, StringComparison.Ordinal);
         var fileModified = new DateTimeOffset(DateTime.UnixEpoch.AddTicks(found.Ticks), TimeSpan.Zero);
-        return new LocalState(true, NodeKind.File, true, dirty, found.Size, fileModified, Generation: hash);
+        return new LocalState(true, NodeKind.File, true, dirty, found.Size, fileModified, Generation: hash) { NodeId = nodeId };
+    }
+
+    /// <inheritdoc />
+    public string? GetPathForNode(NodeId nodeId) =>
+        _catalog.FindByEngineId(nodeId.ToString()) is { } row ? _catalog.PathOf(row.Id) : null;
+
+    /// <inheritdoc />
+    public void RecordNodeId(string path, NodeId nodeId)
+    {
+        var engineId = nodeId.ToString();
+        _catalog.InTransaction(() =>
+        {
+            if (_catalog.FindByPath(path) is { } row && row.EngineId != engineId && _catalog.FindByEngineId(engineId) is null)
+            {
+                _catalog.Save(row with { EngineId = engineId });
+            }
+        });
     }
 
     /// <inheritdoc />

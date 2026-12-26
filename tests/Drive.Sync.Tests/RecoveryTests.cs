@@ -22,6 +22,123 @@ public sealed class RecoveryTests : IAsyncLifetime
 
     private string StateOf(string rel) => _a.StateOf(rel);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_folder_moved_into_an_already_scanned_parent_still_has_its_offline_edit_found(bool discoveredAtDeleteCheck)
+    {
+        await _server.SeedFileAsync(_mount.Id, "a/child/edit.txt", "before"u8.ToArray());
+        await _server.SeedFileAsync(_mount.Id, "z/keep.txt", "keep"u8.ToArray());
+        await using var device = await TestDevice.StartAsync(_server, "b", adapterTweak: options =>
+        {
+            options.UseWatcher = false;
+            options.ScanInterval = TimeSpan.FromHours(1);
+        });
+        await device.AttachAsync(_mount);
+        await device.Daemon.PullAsync(_mount.Id.ToString(), "a/child/edit.txt", wait: true, CancellationToken.None);
+        await device.StopDaemonAsync();
+        var edited = "edited while stopped"u8.ToArray();
+        device.Write("a/child/edit.txt", edited);
+
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        device.BeforeAdapterCall = (method, path, ct) =>
+        {
+            if (method == nameof(ScriptedAdapter.EnumerateAsync) && path == "a")
+            {
+                reached.TrySetResult();
+                return resume.Task.WaitAsync(ct);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        await device.StartDaemonAsync();
+        try
+        {
+            await reached.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            if (discoveredAtDeleteCheck)
+            {
+                var folderId = _server.Find(_mount.Id, "a/child")!.Id;
+                var adapter = device.Adapters?.Latest ?? throw new InvalidOperationException("The restarted adapter is missing.");
+                Directory.Move(device.PathOf("a/child"), device.PathOf("z/child"));
+                adapter.PathForNode = id => id == folderId ? "z/child" : null;
+            }
+            else
+            {
+                _server.RenameNode(_mount.Id, "a/child", "z/child");
+                await TestDevice.EventuallyAsync(() => device.Exists("z/child/edit.txt"), "the feed to move the folder during the scan");
+            }
+        }
+        finally
+        {
+            resume.TrySetResult();
+        }
+
+        await device.Daemon.WaitUntilReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+        await TestDevice.EventuallyAsync(() => VersionOf("z/child/edit.txt") == 2, "the offline edit in the moved subtree to upload");
+        Assert.Equal(edited, _server.ReadFile(_mount.Id, "z/child/edit.txt"));
+    }
+
+    [Fact]
+    public async Task A_restarted_mount_resumes_transfers_while_the_startup_scan_is_still_running()
+    {
+        var cold = TestDevice.Random(1000, seed: 11);
+        await _server.SeedFileAsync(_mount.Id, "cold.bin", cold);
+        await _a.EventuallyStateAsync("cold.bin", "placeholder");
+        var uploading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.Hook = async (_, call, ct) =>
+        {
+            if (call == "UploadMountChunksAsync")
+            {
+                uploading.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+        };
+        var queued = TestDevice.Random(1200, seed: 12);
+        _a.Write("queued.bin", queued);
+        await uploading.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await _a.StopDaemonAsync();
+        _server.Hook = null;
+
+        var scanning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _a.BeforeAdapterCall = (method, path, ct) =>
+        {
+            if (method == nameof(ScriptedAdapter.EnumerateAsync) && path.Length == 0)
+            {
+                scanning.TrySetResult();
+                return finish.Task.WaitAsync(ct);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        await _a.StartDaemonAsync();
+        try
+        {
+            await scanning.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            var status = Assert.Single(_a.Daemon.GetStatus(null, null).Mounts);
+            Assert.Equal("ready", status.State);
+            Assert.Equal(2, status.StartupScan?.FilesKnownAtStart);
+            Assert.Equal(0, status.StartupScan?.FilesChecked);
+
+            var pulled = await _a.Daemon.PullAsync(_mount.Id.ToString(), "cold.bin", wait: true, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.True(pulled.Hydrated);
+            Assert.Equal(cold, _a.Read("cold.bin"));
+            await TestDevice.EventuallyAsync(() => VersionOf("queued.bin") == 1, "the resumed upload to commit while scanning");
+            Assert.Equal(queued, _server.ReadFile(_mount.Id, "queued.bin"));
+        }
+        finally
+        {
+            finish.TrySetResult();
+        }
+
+        await _a.Daemon.WaitUntilReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Null(Assert.Single(_a.Daemon.GetStatus(null, null).Mounts).StartupScan);
+    }
+
     [Fact]
     public async Task A_crash_between_the_intent_and_the_chunks_resumes_the_same_session()
     {

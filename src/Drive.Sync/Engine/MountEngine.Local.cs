@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using Drive.Contracts;
 using Drive.Contracts.Nodes;
+using Drive.Sync.Control;
 using Drive.Sync.Platform;
 using Drive.Sync.State;
 using Microsoft.Extensions.Logging;
@@ -86,102 +87,84 @@ internal sealed partial class MountEngine
                 continue;
             }
 
-            var renames = new List<(string Old, string New)>();
-            var due = new List<string>();
-            long? nextDue = null;
-            if (HeldDeletes > 0)
-            {
-                nextDue = Interlocked.Read(ref _nextHeldRecheckMs);
-            }
-
+            long? nextDue = HeldDeletes > 0 ? Interlocked.Read(ref _nextHeldRecheckMs) : null;
             if (_settlingDeletes.Count > 0)
             {
-                // While the judgement waits for reported paths, those paths' own due times wake the loop; the
-                // settle time only matters again once the wait runs out.
+                // After the settle time, the pending events or the hard deadline wake the delete check.
                 var settleAt = now >= _settlingDueMs ? _settlingDueMs + (4 * (long)_ctx.Options.DeleteSettlePeriod.TotalMilliseconds) : _settlingDueMs;
                 nextDue = nextDue is { } held ? Math.Min(held, settleAt) : settleAt;
             }
 
-            lock (_eventLock)
+            var pass = new DeletePass(confirmed: null, fullScan: false);
+            var eventDue = await ReconcilePendingEventsAsync(pass, now, ct).ConfigureAwait(false);
+            if (pass.Missing.Count > 0)
             {
-                while (_pendingRenames.TryDequeue(out var rename))
+                foreach (var (nodeId, missingPath) in pass.Missing)
                 {
-                    renames.Add(rename);
+                    _settlingDeletes[nodeId] = missingPath;
                 }
 
-                foreach (var (path, at) in _pendingPaths)
-                {
-                    if (at <= now)
-                    {
-                        due.Add(path);
-                    }
-                    else
-                    {
-                        nextDue = nextDue is null ? at : Math.Min(nextDue.Value, at);
-                    }
-                }
-
-                foreach (var path in due)
-                {
-                    _pendingPaths.Remove(path);
-                }
-            }
-
-            if (renames.Count == 0 && due.Count == 0)
-            {
-                var wait = nextDue is { } at ? TimeSpan.FromMilliseconds(Math.Max(1, at - now)) : TimeSpan.FromSeconds(1);
-                try
-                {
-                    await _eventSignal.WaitAsync(wait, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    return;
-                }
-
+                _settlingDueMs = _ctx.NowMs + (long)_ctx.Options.DeleteSettlePeriod.TotalMilliseconds;
                 continue;
             }
 
-            // One batch is one pass: what it finds missing is deleted together, after the bulk check.
-            var pass = new DeletePass(confirmed: null, fullScan: false);
-            try
+            if (_settlingDeletes.Count > 0 && _ctx.NowMs >= _settlingDueMs && !LookPendingBeforeDeletes(_ctx.NowMs))
             {
-                _pass = pass;
-                try
-                {
-                    foreach (var (oldPath, newPath) in renames)
-                    {
-                        await RunEventAsync(newPath, () => ReconcileRenameAsync(oldPath, newPath, ct), ct).ConfigureAwait(false);
-                    }
+                continue;
+            }
 
-                    // Parents first, so a new folder is registered before the files in it.
-                    foreach (var path in due.OrderBy(p => p.Count(c => c == '/')).ThenBy(p => p, StringComparer.Ordinal))
-                    {
-                        await RunEventAsync(path, () => ReconcilePathAsync(path, ct), ct).ConfigureAwait(false);
-                    }
+            if (eventDue is { } due)
+            {
+                nextDue = nextDue is { } previous ? Math.Min(due, previous) : due;
+            }
+
+            var wait = nextDue is { } at ? TimeSpan.FromMilliseconds(Math.Max(1, at - now)) : TimeSpan.FromSeconds(1);
+            await _eventSignal.WaitAsync(wait, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<long?> ReconcilePendingEventsAsync(DeletePass pass, long now, CancellationToken ct)
+    {
+        var renames = new List<(string Old, string New)>();
+        var due = new List<string>();
+        long? nextDue = null;
+        lock (_eventLock)
+        {
+            while (_pendingRenames.TryDequeue(out var rename))
+            {
+                renames.Add(rename);
+            }
+
+            foreach (var (path, at) in _pendingPaths)
+            {
+                if (at <= now)
+                {
+                    due.Add(path);
                 }
-                finally
+                else
                 {
-                    _pass = null;
-                }
-
-                if (pass.Missing.Count > 0)
-                {
-                    // Deletions wait until no more have turned up for a moment, so one `rm -rf *` (or a folder going
-                    // away while the scan finds it piece by piece) is judged as a whole, not batch by batch.
-                    foreach (var (nodeId, missingPath) in pass.Missing)
-                    {
-                        _settlingDeletes[nodeId] = missingPath;
-                    }
-
-                    _settlingDueMs = _ctx.NowMs + (long)_ctx.Options.DeleteSettlePeriod.TotalMilliseconds;
+                    nextDue = nextDue is null ? at : Math.Min(nextDue.Value, at);
                 }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+
+            foreach (var path in due)
             {
-                return;
+                _pendingPaths.Remove(path);
             }
         }
+
+        foreach (var (oldPath, newPath) in renames)
+        {
+            await RunEventAsync(newPath, () => ReconcileRenameAsync(oldPath, newPath, ct, pass), ct).ConfigureAwait(false);
+        }
+
+        // Parents first, so a new folder is registered before the files in it.
+        foreach (var path in due.OrderBy(p => p.Count(c => c == '/')).ThenBy(p => p, StringComparer.Ordinal))
+        {
+            await RunEventAsync(path, () => ReconcilePathAsync(path, ct, pass), ct).ConfigureAwait(false);
+        }
+
+        return nextDue;
     }
 
     /// <summary>
@@ -298,7 +281,7 @@ internal sealed partial class MountEngine
     /// both sides, never from the kind of event that prompted the look, so duplicate, reordered and echoed events
     /// are harmless. The caller holds the tree lock.
     /// </summary>
-    private async Task ReconcilePathAsync(string path, CancellationToken ct)
+    private async Task ReconcilePathAsync(string path, CancellationToken ct, DeletePass? pass, bool traverseNewFolders = true)
     {
         if (path.Length == 0 || _rules.IsIgnored(path))
         {
@@ -309,8 +292,8 @@ internal sealed partial class MountEngine
         if (!local.Exists && local.MovedTo is { } movedTo)
         {
             // What was here has been found at another path by its own mark: a rename, not a delete.
-            await ReconcileRenameAsync(path, movedTo, ct).ConfigureAwait(false);
-            await ReconcilePathAsync(movedTo, ct).ConfigureAwait(false);
+            await ReconcileRenameAsync(path, movedTo, ct, pass, traverseNewFolders).ConfigureAwait(false);
+            await ReconcilePathAsync(movedTo, ct, pass, traverseNewFolders).ConfigureAwait(false);
             return;
         }
 
@@ -323,8 +306,20 @@ internal sealed partial class MountEngine
 
         if (node is null && local.MovedFrom is { } movedFrom)
         {
-            await ReconcileRenameAsync(movedFrom, path, ct).ConfigureAwait(false);
+            await ReconcileRenameAsync(movedFrom, path, ct, pass, traverseNewFolders).ConfigureAwait(false);
             node = FindByPath(path);
+        }
+
+        if (node is null && local.NodeId is { } itemId && Store.GetPath(MountId, itemId) is { } previous
+            && !_rules.IsIgnored(previous))
+        {
+            // The catalog can move a cold item before the corresponding event arrives. While the old name is free,
+            // carry the engine node to the new path before deciding whether its content changed.
+            if (!(await _adapter.GetStateAsync(previous, ct).ConfigureAwait(false)).Exists)
+            {
+                await ReconcileRenameAsync(previous, path, ct, pass, traverseNewFolders).ConfigureAwait(false);
+                node = FindByPath(path);
+            }
         }
 
         if (!local.Exists)
@@ -338,7 +333,7 @@ internal sealed partial class MountEngine
 
             if (node is not null)
             {
-                await HandleLocalMissingAsync(node, path, ct).ConfigureAwait(false);
+                await HandleLocalMissingAsync(node, path, ct, pass).ConfigureAwait(false);
             }
 
             return;
@@ -346,7 +341,7 @@ internal sealed partial class MountEngine
 
         if (node is null)
         {
-            await RegisterLocalAsync(path, local, ct).ConfigureAwait(false);
+            await RegisterLocalAsync(path, local, ct, pass, traverseNewFolders).ConfigureAwait(false);
             return;
         }
 
@@ -354,6 +349,11 @@ internal sealed partial class MountEngine
         {
             _log.LogWarning("{Path} changed between file and folder; leaving it for the next server change to settle.", path);
             return;
+        }
+
+        if (local.NodeId is null)
+        {
+            _adapter.RecordNodeId(path, node.NodeId);
         }
 
         if (node.Kind == NodeKind.Folder)
@@ -418,7 +418,7 @@ internal sealed partial class MountEngine
         }
     }
 
-    private async Task HandleLocalMissingAsync(NodeRow node, string path, CancellationToken ct)
+    private async Task HandleLocalMissingAsync(NodeRow node, string path, CancellationToken ct, DeletePass? pass)
     {
         if (!Store.IsShown(MountId, node.NodeId))
         {
@@ -438,11 +438,11 @@ internal sealed partial class MountEngine
                 return;
         }
 
-        await NoteLocalMissingAsync(node, path, ct).ConfigureAwait(false);
+        await NoteLocalMissingAsync(node, path, ct, pass).ConfigureAwait(false);
     }
 
     /// <summary>Gives a file or folder the engine has not seen a node of its own, and queues it for upload.</summary>
-    private async Task RegisterLocalAsync(string path, LocalState local, CancellationToken ct)
+    private async Task RegisterLocalAsync(string path, LocalState local, CancellationToken ct, DeletePass? pass = null, bool traverseNewFolders = true)
     {
         if (!local.IsMaterialized && local.Kind == NodeKind.File)
         {
@@ -462,7 +462,7 @@ internal sealed partial class MountEngine
                 return;
             }
 
-            await ReconcilePathAsync(parentPath, ct).ConfigureAwait(false);
+            await ReconcilePathAsync(parentPath, ct, pass, traverseNewFolders).ConfigureAwait(false);
             if (FindByPath(path) is not null)
             {
                 return;
@@ -503,31 +503,32 @@ internal sealed partial class MountEngine
                     MountId, TransferKind.Upload, row.NodeId, 0, _ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
             }
         });
+        _adapter.RecordNodeId(path, row.NodeId);
         _workSignal.Set();
 
-        if (isFolder)
+        if (isFolder && traverseNewFolders)
         {
             await foreach (var child in _adapter.EnumerateAsync(path, ct).ConfigureAwait(false))
             {
                 if (!_rules.IsIgnored(child.Path))
                 {
-                    await ReconcilePathAsync(child.Path, ct).ConfigureAwait(false);
+                    await ReconcilePathAsync(child.Path, ct, pass, traverseNewFolders).ConfigureAwait(false);
                 }
             }
         }
     }
 
-    private async Task ReconcileRenameAsync(string oldPath, string newPath, CancellationToken ct)
+    private async Task ReconcileRenameAsync(string oldPath, string newPath, CancellationToken ct, DeletePass? pass, bool traverseNewFolders = true)
     {
         if (_rules.IsIgnored(newPath))
         {
-            await ReconcilePathAsync(oldPath, ct).ConfigureAwait(false);
+            await ReconcilePathAsync(oldPath, ct, pass, traverseNewFolders).ConfigureAwait(false);
             return;
         }
 
         if (_rules.IsIgnored(oldPath))
         {
-            await ReconcilePathAsync(newPath, ct).ConfigureAwait(false);
+            await ReconcilePathAsync(newPath, ct, pass, traverseNewFolders).ConfigureAwait(false);
             return;
         }
 
@@ -535,8 +536,8 @@ internal sealed partial class MountEngine
         {
             // The report is stale: something is at the old name again (the engine's own placeholder, usually), so
             // nothing was moved from the node's point of view. Look at each path as it is now.
-            await ReconcilePathAsync(oldPath, ct).ConfigureAwait(false);
-            await ReconcilePathAsync(newPath, ct).ConfigureAwait(false);
+            await ReconcilePathAsync(oldPath, ct, pass, traverseNewFolders).ConfigureAwait(false);
+            await ReconcilePathAsync(newPath, ct, pass, traverseNewFolders).ConfigureAwait(false);
             return;
         }
 
@@ -547,7 +548,7 @@ internal sealed partial class MountEngine
         var row = FindByPath(oldPath);
         if (row is null)
         {
-            await ReconcilePathAsync(newPath, ct).ConfigureAwait(false);
+            await ReconcilePathAsync(newPath, ct, pass, traverseNewFolders).ConfigureAwait(false);
             return;
         }
 
@@ -555,8 +556,8 @@ internal sealed partial class MountEngine
         if (existing is not null && existing.NodeId != row.NodeId)
         {
             // Renaming over a file, as an editor's atomic save does: the old name is gone, the target changed.
-            await ReconcilePathAsync(oldPath, ct).ConfigureAwait(false);
-            await ReconcilePathAsync(newPath, ct).ConfigureAwait(false);
+            await ReconcilePathAsync(oldPath, ct, pass, traverseNewFolders).ConfigureAwait(false);
+            await ReconcilePathAsync(newPath, ct, pass, traverseNewFolders).ConfigureAwait(false);
             return;
         }
 
@@ -564,13 +565,13 @@ internal sealed partial class MountEngine
         var newParent = FindByPath(newParentPath);
         if (newParent is null)
         {
-            await ReconcilePathAsync(newParentPath, ct).ConfigureAwait(false);
+            await ReconcilePathAsync(newParentPath, ct, pass, traverseNewFolders).ConfigureAwait(false);
             newParent = FindByPath(newParentPath);
         }
 
         if (newParent is null || newParent.Kind != NodeKind.Folder || newParent.NodeId == row.NodeId)
         {
-            await ReconcilePathAsync(oldPath, ct).ConfigureAwait(false);
+            await ReconcilePathAsync(oldPath, ct, pass, traverseNewFolders).ConfigureAwait(false);
             return;
         }
 
@@ -583,7 +584,74 @@ internal sealed partial class MountEngine
                 Store.Enqueue(MountId, TransferKind.Rename, row.NodeId, 3, _ctx.NowMs, freed);
             }
         });
+        ScheduleMovedFolder(row);
         _workSignal.Set();
+    }
+
+    private sealed class StartupScan(long filesKnownAtStart, bool processLiveEvents)
+    {
+        private long _filesChecked;
+        private volatile string _state = "scanning";
+        private volatile string? _error;
+
+        public bool ProcessLiveEvents { get; } = processLiveEvents;
+
+        public bool IsFailed => _state == "failed";
+
+        // Both producers and the scan drain this under the tree lock.
+        public HashSet<NodeId> MovedFolders { get; } = [];
+
+        public LocalScanProgress Progress => new(Interlocked.Read(ref _filesChecked), filesKnownAtStart)
+        {
+            State = _state,
+            Error = _error,
+        };
+
+        public void FileChecked() => Interlocked.Increment(ref _filesChecked);
+
+        public void BeginAttempt()
+        {
+            Interlocked.Exchange(ref _filesChecked, 0);
+            _error = null;
+            _state = "scanning";
+        }
+
+        public void FailAttempt(Exception ex)
+        {
+            _error = Failure.Describe(ex);
+            _state = Failure.IsPermanent(ex) ? "failed" : "retrying";
+        }
+    }
+
+    private StartupScan BeginStartupScan() => new(Store.CountByState(MountId).Values.Sum(), _wasBootstrapped && !_viewReset);
+
+    private void ScheduleMovedFolder(NodeRow row)
+    {
+        if (row.Kind == NodeKind.Folder && _startupScan is { ProcessLiveEvents: true, IsFailed: false } scan)
+        {
+            scan.MovedFolders.Add(row.NodeId);
+        }
+    }
+
+    private async Task ScanAtStartupAsync(CancellationToken ct)
+    {
+        var scan = _startupScan ?? BeginStartupScan();
+        scan.BeginAttempt();
+        _startupScan = scan;
+        try
+        {
+            await ReconcileTreeAsync(confirmed: null, ct, scan).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            scan.FailAttempt(ex);
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            _startupScan = null;
+            throw;
+        }
     }
 
     /// <summary>
@@ -591,73 +659,146 @@ internal sealed partial class MountEngine
     /// is one pass: what it finds missing is deleted at the end, together, unless the bulk check holds it (or
     /// <paramref name="confirmed"/> names the held set the user confirmed). Returns how many nodes were deleted.
     /// </summary>
-    private async Task<int> ReconcileTreeAsync(HashSet<NodeId>? confirmed, CancellationToken ct)
+    private async Task<int> ReconcileTreeAsync(HashSet<NodeId>? confirmed, CancellationToken ct, StartupScan? scan = null)
     {
         var pass = new DeletePass(confirmed, fullScan: true);
-        _pass = pass;
-        try
+        var folders = new Stack<NodeId>();
+        folders.Push(RootId);
+        await WalkTreeAsync(folders, pass, scan, ct).ConfigureAwait(false);
+        if (scan is { ProcessLiveEvents: true })
         {
-            await WalkTreeAsync(pass, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _pass = null;
+            // Events can report losses in folders already visited. Include them in the same delete judgement.
+            await ReconcilePendingEventsAsync(pass, _ctx.NowMs, ct).ConfigureAwait(false);
+            if (pass.Missing.Count > 0)
+            {
+                var settle = _ctx.Options.DeleteSettlePeriod;
+                var quiet = _ctx.Options.QuietPeriod;
+                var interval = settle >= quiet ? settle : quiet;
+                for (var attempt = 0; attempt < 4; attempt++)
+                {
+                    await Task.Delay(interval, _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
+                    await ReconcilePendingEventsAsync(pass, _ctx.NowMs, ct).ConfigureAwait(false);
+                    lock (_eventLock)
+                    {
+                        if (_pendingRenames.Count == 0 && !_pendingPaths.Values.Any(due => due <= _ctx.NowMs + quiet.TotalMilliseconds))
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
-        return await WithTreeLockAsync(() => CommitPassAsync(pass, ct), ct).ConfigureAwait(false);
+        while (true)
+        {
+            var applied = await WithTreeLockAsync(async () =>
+            {
+                var deleted = scan is { MovedFolders.Count: > 0 }
+                    ? 0
+                    : await CommitPassAsync(pass, ct, scan).ConfigureAwait(false);
+                if (scan is { MovedFolders.Count: > 0 })
+                {
+                    foreach (var folder in scan.MovedFolders)
+                    {
+                        folders.Push(folder);
+                    }
+
+                    scan.MovedFolders.Clear();
+                    return (int?)null;
+                }
+
+                if (scan is not null)
+                {
+                    // Close the scan under the same lock that schedules moves, after the last batch.
+                    _startupScan = null;
+                }
+
+                return deleted;
+            }, ct).ConfigureAwait(false);
+            if (applied is { } count)
+            {
+                return count;
+            }
+
+            await WalkTreeAsync(folders, pass, scan, ct).ConfigureAwait(false);
+        }
     }
 
-    private async Task WalkTreeAsync(DeletePass pass, CancellationToken ct)
+    private async Task WalkTreeAsync(Stack<NodeId> folders, DeletePass pass, StartupScan? scan, CancellationToken ct)
     {
-        var folders = new Stack<string>();
-        folders.Push(string.Empty);
-        while (folders.TryPop(out var folder))
+        var pathsUntilEvents = 0;
+        while (folders.TryPop(out var folderId))
         {
-            await WithTreeLockAsync(async () =>
+            ct.ThrowIfCancellationRequested();
+            if (Store.GetPath(MountId, folderId) is not { } folder || _rules.IsIgnored(folder))
             {
-                var folderRow = FindByPath(folder);
-                if (folderRow is null)
+                continue;
+            }
+
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            await foreach (var entry in _adapter.EnumerateAsync(folder, ct).ConfigureAwait(false))
+            {
+                if (_rules.IsIgnored(entry.Path))
                 {
-                    return;
+                    continue;
                 }
 
-                var names = new HashSet<string>(StringComparer.Ordinal);
-                var entries = new List<LocalEntry>();
-                await foreach (var entry in _adapter.EnumerateAsync(folder, ct).ConfigureAwait(false))
+                names.Add(RelPath.Name(entry.Path));
+                await ReconcileScanPathAsync(entry.Path, entry.Kind, pass, scan, ct).ConfigureAwait(false);
+                if (scan is { ProcessLiveEvents: true } && ++pathsUntilEvents >= 128)
                 {
-                    entries.Add(entry);
+                    pathsUntilEvents = 0;
+                    await ReconcilePendingEventsAsync(pass, _ctx.NowMs, ct).ConfigureAwait(false);
                 }
+            }
 
-                foreach (var entry in entries)
+            if (!string.Equals(folder, Store.GetPath(MountId, folderId), StringComparison.Ordinal))
+            {
+                // A feed or local rename moved the folder after we took its path; look at it under its new name.
+                folders.Push(folderId);
+                continue;
+            }
+
+            foreach (var child in Store.ListChildren(MountId, folderId))
+            {
+                var path = RelPath.Combine(folder, child.Name);
+                if (!names.Contains(child.Name) && child.State != NodeState.Collided && !_rules.IsIgnored(path))
                 {
-                    if (_rules.IsIgnored(entry.Path))
-                    {
-                        continue;
-                    }
-
-                    names.Add(RelPath.Name(entry.Path));
-                    await ReconcilePathAsync(entry.Path, ct).ConfigureAwait(false);
+                    await ReconcileScanPathAsync(path, child.Kind, pass, scan, ct).ConfigureAwait(false);
                 }
+            }
 
-                foreach (var child in Store.ListChildren(MountId, folderRow.NodeId))
+            if (!string.Equals(folder, Store.GetPath(MountId, folderId), StringComparison.Ordinal))
+            {
+                folders.Push(folderId);
+                continue;
+            }
+
+            foreach (var child in Store.ListChildren(MountId, folderId))
+            {
+                if (child.Kind == NodeKind.Folder && child.State != NodeState.Collided
+                    && !pass.Missing.ContainsKey(child.NodeId) && !_rules.IsIgnored(RelPath.Combine(folder, child.Name)))
                 {
-                    var childPath = RelPath.Combine(folder, child.Name);
-                    if (!names.Contains(child.Name) && child.State != NodeState.Collided && !_rules.IsIgnored(childPath))
-                    {
-                        await ReconcilePathAsync(childPath, ct).ConfigureAwait(false);
-                    }
+                    folders.Push(child.NodeId);
                 }
+            }
+        }
+    }
 
-                foreach (var child in Store.ListChildren(MountId, folderRow.NodeId))
-                {
-                    // A folder already found missing is deleted as a whole; nothing under it needs looking at.
-                    if (child.Kind == NodeKind.Folder && child.State != NodeState.Collided
-                        && !pass.Missing.ContainsKey(child.NodeId) && !_rules.IsIgnored(RelPath.Combine(folder, child.Name)))
-                    {
-                        folders.Push(RelPath.Combine(folder, child.Name));
-                    }
-                }
-            }, ct).ConfigureAwait(false);
+    private async Task ReconcileScanPathAsync(string path, NodeKind kind, DeletePass pass, StartupScan? scan, CancellationToken ct)
+    {
+        try
+        {
+            await WithTreeLockAsync(() => ReconcilePathAsync(path, ct, pass, traverseNewFolders: false), ct).ConfigureAwait(false);
+        }
+        catch (LocalContentUnreadableException ex) when (scan is { ProcessLiveEvents: true })
+        {
+            QueuePath(path, DeferUnreadable(path, ex));
+        }
+
+        if (kind == NodeKind.File)
+        {
+            scan?.FileChecked();
         }
     }
 

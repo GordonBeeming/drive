@@ -885,7 +885,10 @@ internal sealed partial class MountEngine
                 0)));
         var depth = Store.CountTransfers(MountId, TransferState.Queued) + Store.CountTransfers(MountId, TransferState.Running);
         var cursor = Store.GetAttachment(MountId)?.Cursor ?? 0;
-        return new MountStatus(MountId, MountName, LocalPath, _state, _error, cursor, depth, states, failed);
+        return new MountStatus(MountId, MountName, LocalPath, _state, _error, cursor, depth, states, failed)
+        {
+            StartupScan = _startupScan?.Progress,
+        };
     }
 
     public PathStatus GetPathStatus(string path)

@@ -131,7 +131,21 @@ public sealed record MountStatus(
     long Cursor,
     long QueueDepth,
     IReadOnlyDictionary<string, long> FileStates,
-    IReadOnlyList<FailedItem> Failed);
+    IReadOnlyList<FailedItem> Failed)
+{
+    /// <summary>Progress while the startup scan is looking for changes made while the daemon was stopped.</summary>
+    public LocalScanProgress? StartupScan { get; init; }
+}
+
+/// <summary>The number of files checked so far, and the inventory size before the scan found additions or deletions.</summary>
+public sealed record LocalScanProgress(long FilesChecked, long FilesKnownAtStart)
+{
+    /// <summary>Whether the attempt is scanning, waiting to retry, or failed.</summary>
+    public string State { get; init; } = "scanning";
+
+    /// <summary>Why the previous attempt could not finish.</summary>
+    public string? Error { get; init; }
+}
 
 /// <summary>A transfer that gave up.</summary>
 public sealed record FailedItem(string Path, string Kind, string Reason, int Attempts);

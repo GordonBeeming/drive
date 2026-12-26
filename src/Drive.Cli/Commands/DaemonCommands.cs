@@ -193,6 +193,25 @@ internal static class DaemonCommands
                 .Select(m => (IReadOnlyList<string>)[m.Name, m.State, m.QueueDepth.ToString(System.Globalization.CultureInfo.InvariantCulture), FileCounts(m), m.LocalPath])
                 .ToList();
             text.Append('\n').Append(Formatting.Table(["MOUNT", "STATE", "QUEUE", "FILES", "PATH"], rows));
+            foreach (var mount in daemon.Mounts)
+            {
+                if (mount.StartupScan is { } scan)
+                {
+                    var label = scan.State switch
+                    {
+                        "retrying" => " retrying local scan: ",
+                        "failed" => " local scan failed: ",
+                        _ => " scanning local files: ",
+                    };
+                    text.Append('\n').Append(mount.Name).Append(label)
+                        .Append(scan.FilesChecked).Append(" checked (").Append(scan.FilesKnownAtStart).Append(" known at start)\n");
+                    if (scan.Error is { } scanError)
+                    {
+                        text.Append(scanError).Append('\n');
+                    }
+                }
+            }
+
             foreach (var mount in daemon.Mounts.Where(m => m.Error is not null))
             {
                 // A paused mount is holding local deletions for confirmation; its message says how many and the command.

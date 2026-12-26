@@ -259,7 +259,7 @@ public sealed partial class FileProviderAdapter
 
             if (pinned is null || row is null)
             {
-                _log.LogWarning("No content to serve for {Path} after the engine was asked {Attempts} times.", path, ReopenAttempts + 1);
+                _log.LogDebug("No content to serve for {Path} after the engine was asked {Attempts} times.", path, ReopenAttempts + 1);
                 return Fail(request, WireErrorCodes.Unavailable, "The file's content is not available on this device.");
             }
 
@@ -276,6 +276,10 @@ public sealed partial class FileProviderAdapter
         catch (PendingUploadException ex)
         {
             return Fail(request, WireErrorCodes.PendingUpload, ex.Message);
+        }
+        catch (Engine.SyncRequestException ex) when (ex.Code == Control.ControlErrors.NotLocal)
+        {
+            return Fail(request, WireErrorCodes.Unavailable, "The file could not be downloaded right now.");
         }
         catch (Exception ex) when (ex is HttpRequestException or SocketException or TimeoutException or IOException)
         {

@@ -25,6 +25,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private readonly SyncContext _ctx;
     private readonly IPlatformAdapter _adapter;
     private readonly ILogger _log;
+    private readonly bool _wasBootstrapped;
     private readonly FastCdcChunker _chunker = new();
     private readonly SemaphoreSlim _treeLock = new(1, 1);
     private readonly SemaphoreSlim _slots;
@@ -59,6 +60,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private volatile string? _error;
     private volatile MountRole _role = MountRole.Owner;
     private volatile bool _signedOut;
+    private volatile StartupScan? _startupScan;
 
     // The API runs every write to a mount one at a time, holding the mount's row for the whole transaction, so two
     // batches sent at once make the second wait inside the server until its own 30 second command timeout. The engine
@@ -75,6 +77,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     {
         _ctx = ctx;
         _adapter = adapter;
+        _wasBootstrapped = attachment.Bootstrapped;
         MountId = attachment.MountId;
         MountName = attachment.MountName;
         LocalPath = attachment.LocalPath;
@@ -210,28 +213,33 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             await RetryForeverAsync("catch up", EnsureBootstrappedAsync, ct).ConfigureAwait(false);
             await _adapter.StartAsync(this, ct).ConfigureAwait(false);
             await RetryForeverAsync("show files no longer ignored", ShowUnshownAsync, ct).ConfigureAwait(false);
-            await RetryForeverAsync("scan local tree", token => ReconcileTreeAsync(confirmed: null, token), ct).ConfigureAwait(false);
-            if (_viewReset)
-            {
-                await _adapter.EstablishRootAsync(ct).ConfigureAwait(false);
-                _viewReset = false;
-                _log.LogInformation("Rebuilt the local records of {Mount} from the server; nothing was deleted.", MountName);
-            }
 
-            if (_state != "paused")
+            if (_wasBootstrapped && !_viewReset)
             {
-                _state = "ready";
-                _error = null;
+                _startupScan = BeginStartupScan();
+                MarkAvailable();
             }
+            else
+            {
+                await RetryForeverAsync("scan local tree", ScanAtStartupAsync, ct).ConfigureAwait(false);
+                if (_viewReset)
+                {
+                    await _adapter.EstablishRootAsync(ct).ConfigureAwait(false);
+                    _viewReset = false;
+                    _log.LogInformation("Rebuilt the local records of {Mount} from the server; nothing was deleted.", MountName);
+                }
 
-            _ready.TrySetResult();
+                MarkAvailable();
+                _ready.TrySetResult();
+            }
 
             await Task.WhenAll(
                 Task.Run(() => SuperviseAsync("change feed", FeedLoopAsync, ct), ct),
-                Task.Run(() => SuperviseAsync("local changes", EventLoopAsync, ct), ct),
+                Task.Run(() => SuperviseAsync("local changes", RunLocalChangesAsync, ct), ct),
                 Task.Run(() => SuperviseAsync("transfers", DispatchLoopAsync, ct), ct),
                 Task.Run(() => SuperviseAsync("cold files", MaintenanceLoopAsync, ct), ct),
                 Task.Run(() => SuperviseAsync("lease renewal", RenewLoopAsync, ct), ct)).ConfigureAwait(false);
+            _ready.TrySetCanceled(ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -244,6 +252,36 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             _log.LogError(ex, "The mount stopped working.");
             _ready.TrySetException(ex);
         }
+    }
+
+    private void MarkAvailable()
+    {
+        if (_state != "paused")
+        {
+            _error = null;
+            _state = "ready";
+        }
+    }
+
+    private async Task RunLocalChangesAsync(CancellationToken ct)
+    {
+        if (!_ready.Task.IsCompleted)
+        {
+            // One owner handles full scans and live events, so a partial batch cannot bypass the bulk delete check.
+            try
+            {
+                await ScanAtStartupAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && Failure.IsPermanent(ex))
+            {
+                _ready.TrySetException(ex);
+                _log.LogError(ex, "The startup scan could not finish.");
+            }
+
+            _ready.TrySetResult();
+        }
+
+        await EventLoopAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -312,9 +350,10 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             {
                 var delay = Backoff.Delay(failures++, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap);
                 _log.LogError(ex, "The {Loop} loop failed; restarting it in {Delay}.", name, delay);
-                _error = $"{name}: {Failure.Describe(ex)}";
+                var error = $"{name}: {Failure.Describe(ex)}";
                 if (_state == "ready")
                 {
+                    _error = error;
                     _state = "degraded";
                 }
 
@@ -327,8 +366,9 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
                     return;
                 }
 
-                if (_state == "degraded")
+                if (_state == "degraded" && _error == error)
                 {
+                    _error = null;
                     _state = "ready";
                 }
             }

@@ -439,10 +439,15 @@ internal sealed class ItemCatalog : IDisposable
         lock (_gate)
         {
             using var cmd = _db.CreateCommand();
-            cmd.CommandText =
-                $"SELECT {Columns} FROM items WHERE parent = $p AND id <> 'root' AND ($after IS NULL OR name > $after) ORDER BY name LIMIT $limit";
+            cmd.CommandText = afterName is null
+                ? $"SELECT {Columns} FROM items WHERE parent = $p AND id <> 'root' ORDER BY name LIMIT $limit"
+                : $"SELECT {Columns} FROM items WHERE parent = $p AND id <> 'root' AND name > $after ORDER BY name LIMIT $limit";
             cmd.Parameters.AddWithValue("$p", parentId);
-            cmd.Parameters.AddWithValue("$after", (object?)afterName ?? DBNull.Value);
+            if (afterName is not null)
+            {
+                cmd.Parameters.AddWithValue("$after", afterName);
+            }
+
             cmd.Parameters.AddWithValue("$limit", limit);
             return ReadRows(cmd);
         }

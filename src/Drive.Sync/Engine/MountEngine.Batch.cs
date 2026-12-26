@@ -309,6 +309,13 @@ internal sealed partial class MountEngine
         var before = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
         if (!before.Exists || !before.IsMaterialized)
         {
+            if (_startupScan is { ProcessLiveEvents: true }
+                || !string.Equals(path, Store.GetPath(MountId, node.NodeId), StringComparison.Ordinal))
+            {
+                // The startup scan can still find this node at a new path. Keep the persisted upload plan and session.
+                throw new RescheduleException(_ctx.NowMs + 1000);
+            }
+
             FinishDone(state, transfer);
             return null;
         }

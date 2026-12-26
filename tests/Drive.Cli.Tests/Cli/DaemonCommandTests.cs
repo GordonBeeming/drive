@@ -69,13 +69,41 @@ public sealed class DaemonCommandTests
     public async Task Status_json_includes_the_daemon_status()
     {
         using var cli = new CliHarness();
-        cli.Daemon.Status = new DaemonStatus("test-mac", null, [Mount("work")], null);
+        cli.Daemon.Status = new DaemonStatus("test-mac", null,
+            [Mount("work") with { StartupScan = new LocalScanProgress(10, 43) }], null);
 
         Assert.Equal(0, await cli.RunAsync("status", "--json"));
 
         Assert.Contains("\"service\": \"running\"", cli.Console.StdOut);
         Assert.Contains("\"signedIn\": true", cli.Console.StdOut);
         Assert.Contains("\"name\": \"work\"", cli.Console.StdOut);
+        Assert.Contains("\"filesChecked\": 10", cli.Console.StdOut);
+        Assert.Contains("\"filesKnownAtStart\": 43", cli.Console.StdOut);
+    }
+
+    [Fact]
+    public async Task Status_prints_progress_for_a_ready_mount_that_is_still_scanning()
+    {
+        using var cli = new CliHarness();
+        cli.Daemon.Status = new DaemonStatus("test-mac", null,
+            [Mount("work") with { StartupScan = new LocalScanProgress(10, 43) }], null);
+
+        Assert.Equal(0, await cli.RunAsync("status"));
+        Assert.Contains("work scanning local files: 10 checked (43 known at start)", cli.Console.StdOut);
+    }
+
+    [Theory]
+    [InlineData("retrying", "retrying local scan")]
+    [InlineData("failed", "local scan failed")]
+    public async Task Status_reports_an_incomplete_scan_even_when_the_mount_can_transfer(string state, string label)
+    {
+        using var cli = new CliHarness();
+        var scan = new LocalScanProgress(10, 43) { State = state, Error = "Could not read the folder." };
+        cli.Daemon.Status = new DaemonStatus("test-mac", null, [Mount("work") with { StartupScan = scan }], null);
+
+        Assert.Equal(0, await cli.RunAsync("status"));
+        Assert.Contains($"work {label}: 10 checked (43 known at start)", cli.Console.StdOut);
+        Assert.Contains("Could not read the folder.", cli.Console.StdOut);
     }
 
     [Theory]
