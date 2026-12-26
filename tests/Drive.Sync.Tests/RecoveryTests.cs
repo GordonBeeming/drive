@@ -23,6 +23,52 @@ public sealed class RecoveryTests : IAsyncLifetime
     private string StateOf(string rel) => _a.StateOf(rel);
 
     [Fact]
+    public async Task A_folder_moved_into_an_already_scanned_parent_still_has_its_offline_edit_found()
+    {
+        await _server.SeedFileAsync(_mount.Id, "a/child/edit.txt", "before"u8.ToArray());
+        await _server.SeedFileAsync(_mount.Id, "z/keep.txt", "keep"u8.ToArray());
+        await using var device = await TestDevice.StartAsync(_server, "b", adapterTweak: options =>
+        {
+            options.UseWatcher = false;
+            options.ScanInterval = TimeSpan.FromHours(1);
+        });
+        await device.AttachAsync(_mount);
+        await device.Daemon.PullAsync(_mount.Id.ToString(), "a/child/edit.txt", wait: true, CancellationToken.None);
+        await device.StopDaemonAsync();
+        var edited = "edited while stopped"u8.ToArray();
+        device.Write("a/child/edit.txt", edited);
+
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        device.BeforeAdapterCall = (method, path, ct) =>
+        {
+            if (method == nameof(ScriptedAdapter.EnumerateAsync) && path == "a")
+            {
+                reached.TrySetResult();
+                return resume.Task.WaitAsync(ct);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        await device.StartDaemonAsync();
+        try
+        {
+            await reached.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            _server.RenameNode(_mount.Id, "a/child", "z/child");
+            await TestDevice.EventuallyAsync(() => device.Exists("z/child/edit.txt"), "the feed to move the folder during the scan");
+        }
+        finally
+        {
+            resume.TrySetResult();
+        }
+
+        await device.Daemon.WaitUntilReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+        await TestDevice.EventuallyAsync(() => VersionOf("z/child/edit.txt") == 2, "the offline edit in the moved subtree to upload");
+        Assert.Equal(edited, _server.ReadFile(_mount.Id, "z/child/edit.txt"));
+    }
+
+    [Fact]
     public async Task A_restarted_mount_resumes_transfers_while_the_startup_scan_is_still_running()
     {
         var cold = TestDevice.Random(1000, seed: 11);

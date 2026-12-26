@@ -584,6 +584,7 @@ internal sealed partial class MountEngine
                 Store.Enqueue(MountId, TransferKind.Rename, row.NodeId, 3, _ctx.NowMs, freed);
             }
         });
+        ScheduleMovedFolder(row);
         _workSignal.Set();
     }
 
@@ -593,12 +594,23 @@ internal sealed partial class MountEngine
 
         public bool ProcessLiveEvents { get; } = processLiveEvents;
 
+        // Both producers and the scan drain this under the tree lock.
+        public HashSet<NodeId> MovedFolders { get; } = [];
+
         public LocalScanProgress Progress => new(Interlocked.Read(ref _filesChecked), filesKnownAtStart);
 
         public void FileChecked() => Interlocked.Increment(ref _filesChecked);
     }
 
     private StartupScan BeginStartupScan() => new(Store.CountByState(MountId).Values.Sum(), _wasBootstrapped && !_viewReset);
+
+    private void ScheduleMovedFolder(NodeRow row)
+    {
+        if (row.Kind == NodeKind.Folder && _startupScan is { ProcessLiveEvents: true } scan)
+        {
+            scan.MovedFolders.Add(row.NodeId);
+        }
+    }
 
     private async Task ScanAtStartupAsync(CancellationToken ct)
     {
@@ -622,7 +634,9 @@ internal sealed partial class MountEngine
     private async Task<int> ReconcileTreeAsync(HashSet<NodeId>? confirmed, CancellationToken ct, StartupScan? scan = null)
     {
         var pass = new DeletePass(confirmed, fullScan: true);
-        await WalkTreeAsync(pass, scan, ct).ConfigureAwait(false);
+        var folders = new Stack<NodeId>();
+        folders.Push(RootId);
+        await WalkTreeAsync(folders, pass, scan, ct).ConfigureAwait(false);
         if (scan is { ProcessLiveEvents: true })
         {
             // Events can report losses in folders already visited. Include them in the same delete judgement.
@@ -647,13 +661,41 @@ internal sealed partial class MountEngine
             }
         }
 
-        return await WithTreeLockAsync(() => CommitPassAsync(pass, ct), ct).ConfigureAwait(false);
+        while (true)
+        {
+            var applied = await WithTreeLockAsync(async () =>
+            {
+                if (scan is { MovedFolders.Count: > 0 })
+                {
+                    foreach (var folder in scan.MovedFolders)
+                    {
+                        folders.Push(folder);
+                    }
+
+                    scan.MovedFolders.Clear();
+                    return (int?)null;
+                }
+
+                var deleted = await CommitPassAsync(pass, ct).ConfigureAwait(false);
+                if (scan is not null)
+                {
+                    // Close the scan under the same lock that schedules moves, after the last batch.
+                    _startupScan = null;
+                }
+
+                return deleted;
+            }, ct).ConfigureAwait(false);
+            if (applied is { } count)
+            {
+                return count;
+            }
+
+            await WalkTreeAsync(folders, pass, scan, ct).ConfigureAwait(false);
+        }
     }
 
-    private async Task WalkTreeAsync(DeletePass pass, StartupScan? scan, CancellationToken ct)
+    private async Task WalkTreeAsync(Stack<NodeId> folders, DeletePass pass, StartupScan? scan, CancellationToken ct)
     {
-        var folders = new Stack<NodeId>();
-        folders.Push(RootId);
         var pathsUntilEvents = 0;
         while (folders.TryPop(out var folderId))
         {

@@ -872,6 +872,7 @@ internal sealed partial class MountEngine
             {
                 await _adapter.MoveAsync(oldPath, newPath, ct).ConfigureAwait(false);
                 Store.SetParentAndName(MountId, row.NodeId, newParentId, newName);
+                ScheduleMovedFolder(row);
             }
             else if (!oldIgnored)
             {
