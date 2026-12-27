@@ -272,7 +272,12 @@ public sealed class SafetyTests : IAsyncLifetime
         await _server.SeedFileAsync(_mount.Id, "p/one.txt", TestDevice.Random(400, 1));
         await _server.SeedFileAsync(_mount.Id, "p/two.txt", TestDevice.Random(500, 2));
         await _server.SeedFileAsync(_mount.Id, "p/three.txt", TestDevice.Random(600, 3));
-        await TestDevice.EventuallyAsync(() => _a.StateOf("p/three.txt") == "placeholder", "the placeholders");
+        // A declaration can be visible before the first version has created its placeholder on
+        // disk. Moving the folder sooner lets that pending creation recreate p while it is away.
+        string[] paths = ["p/one.txt", "p/two.txt", "p/three.txt"];
+        await TestDevice.EventuallyAsync(
+            () => paths.All(path => _a.StateOf(path) == "placeholder" && File.Exists(_a.PathOf(path))),
+            "all three placeholders on disk");
         CountDeletes();
         var commits = _server.Commits;
         var away = Path.Combine(_a.Home, "away");
@@ -282,7 +287,7 @@ public sealed class SafetyTests : IAsyncLifetime
         Directory.Move(away, _a.PathOf("p"));
 
         await TestDevice.EventuallyAsync(() => StatusOf(_a).State == "ready", "the hold to clear");
-        Assert.All(["p/one.txt", "p/two.txt", "p/three.txt"], f => Assert.Equal("placeholder", _a.StateOf(f)));
+        Assert.All(paths, f => Assert.Equal("placeholder", _a.StateOf(f)));
         Assert.Equal(0, Volatile.Read(ref _deletes));
         Assert.Equal(commits, _server.Commits);
         Assert.DoesNotContain(_server.AllPaths(_mount.Id), p => p.Contains("conflict", StringComparison.Ordinal));
