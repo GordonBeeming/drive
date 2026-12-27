@@ -1141,7 +1141,7 @@ public sealed class FolderAdapter : IPlatformAdapter
     public Task<LocalState> GetStateAsync(string path, CancellationToken cancellationToken) =>
         Task.FromResult(StateOf(path, _fs.Stat(path)));
 
-    private LocalState StateOf(string path, FsEntry? found)
+    private LocalState StateOf(string path, FsEntry? found, bool listing = false)
     {
         if (found is not { } entry)
         {
@@ -1173,7 +1173,11 @@ public sealed class FolderAdapter : IPlatformAdapter
         if (placeholder is not null && movedFrom is null && entry.Length == 0
             && _index.GetPlaceholderStamp(path) is var own and > 0 && own != ticks)
         {
-            _index.RemovePlaceholder(path);
+            if (!listing)
+            {
+                _index.RemovePlaceholder(path);
+            }
+
             placeholder = null;
         }
 
@@ -1186,7 +1190,7 @@ public sealed class FolderAdapter : IPlatformAdapter
 
             // Someone wrote into the placeholder: it is a real file now. If its size and time are a recorded clean
             // copy (an evict or hydrate interrupted halfway) it is that copy; otherwise it holds bytes nothing uploaded.
-            if (movedFrom is null)
+            if (!listing && movedFrom is null)
             {
                 _index.RemovePlaceholder(path);
             }
@@ -1345,7 +1349,9 @@ public sealed class FolderAdapter : IPlatformAdapter
             }
 
             var rel = folderPath.Length == 0 ? entry.Name : folderPath + "/" + entry.Name;
-            var state = StateOf(rel, FolderFs.StatLeaf(entry.FullName));
+            // A scan can see the old bytes after eviction records a placeholder but before the swap.
+            // Only the later check under the engine's tree lock may discard a mismatched mark.
+            var state = StateOf(rel, FolderFs.StatLeaf(entry.FullName), listing: true);
             if (state.Exists)
             {
                 yield return new LocalEntry(rel, state.Kind, state.IsMaterialized);

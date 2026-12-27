@@ -88,6 +88,38 @@ public sealed class FolderAdapterSafetyTests : IAsyncLifetime
     // ---- evict: crash points and the late re-check ----
 
     [Fact]
+    public async Task A_startup_listing_during_eviction_cannot_remove_the_new_placeholder_mark()
+    {
+        await HydratedAsync("f.bin", [1, 2, 3]);
+        var marked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _adapter.Step = step =>
+        {
+            if (step == "evict:marked")
+            {
+                marked.SetResult();
+                resume.Task.GetAwaiter().GetResult();
+            }
+        };
+        var eviction = Task.Run(() => _adapter.EvictAsync(new PlaceholderSpec("f.bin", NodeKind.File, 3, 1), default));
+        try
+        {
+            await marked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var entries = await _adapter.EnumerateAsync("", default).ToListAsync();
+            Assert.True(Assert.Single(entries).IsMaterialized);
+        }
+        finally
+        {
+            resume.SetResult();
+            await eviction;
+        }
+
+        var state = await _adapter.GetStateAsync("f.bin", default);
+        Assert.False(state.IsMaterialized);
+        Assert.Equal(3, state.Size);
+    }
+
+    [Fact]
     public async Task A_kill_after_the_evict_mark_leaves_the_clean_file_never_an_edit()
     {
         await HydratedAsync("f.bin", [1, 2, 3]);
