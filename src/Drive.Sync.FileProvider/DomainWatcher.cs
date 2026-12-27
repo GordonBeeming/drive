@@ -14,6 +14,8 @@ internal sealed class DomainWatcher : IAsyncDisposable
     private readonly TimeSpan _quiet;
     private readonly Func<string, CancellationToken, Task> _onPath;
     private readonly Func<string, bool> _isIgnored;
+    private readonly Action<string> _noteRetentionChange;
+    private readonly Action? _retentionEventsLost;
     private readonly ILogger _log;
     private readonly ConcurrentDictionary<string, long> _lastEvent = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _cts = new();
@@ -21,12 +23,14 @@ internal sealed class DomainWatcher : IAsyncDisposable
     private Task? _loop;
 
     public DomainWatcher(
-        string root, TimeSpan quiet, Func<string, CancellationToken, Task> onPath, Func<string, bool> isIgnored, ILogger log)
+        string root, TimeSpan quiet, Func<string, CancellationToken, Task> onPath, Func<string, bool> isIgnored, ILogger log, Action<string>? noteRetentionChange = null, Action? retentionEventsLost = null)
     {
         _root = Path.TrimEndingDirectorySeparator(root);
         _quiet = quiet;
         _onPath = onPath;
         _isIgnored = isIgnored;
+        _noteRetentionChange = noteRetentionChange ?? IgnoreRetentionChange;
+        _retentionEventsLost = retentionEventsLost;
         _log = log;
     }
 
@@ -40,18 +44,33 @@ internal sealed class DomainWatcher : IAsyncDisposable
         };
         watcher.Created += (_, e) => Note(e.FullPath);
         watcher.Changed += (_, e) => Note(e.FullPath);
-        watcher.Renamed += (_, e) => Note(e.FullPath);
-        watcher.Error += (_, e) => _log.LogWarning(e.GetException(), "The domain folder watcher dropped events.");
+        watcher.Deleted += (_, e) => Note(e.FullPath, retentionOnly: true);
+        watcher.Renamed += (_, e) =>
+        {
+            Note(e.OldFullPath, retentionOnly: true);
+            Note(e.FullPath);
+        };
+        watcher.Error += (_, e) =>
+        {
+            _retentionEventsLost?.Invoke();
+            _log.LogWarning(e.GetException(), "The domain folder watcher dropped events.");
+        };
         watcher.EnableRaisingEvents = true;
         _watcher = watcher;
         _loop = Task.Run(() => RunAsync(_cts.Token), CancellationToken.None);
     }
 
     /// <summary>Notes a path as changed; used by the file system events and by tests.</summary>
-    internal void Note(string fullPath)
+    internal void Note(string fullPath, bool retentionOnly = false)
     {
         var relative = Path.GetRelativePath(_root, fullPath).Replace(Path.DirectorySeparatorChar, '/');
-        if (relative is "." or "" || relative.StartsWith("../", StringComparison.Ordinal) || _isIgnored(relative))
+        if (relative is "." or "" || relative.StartsWith("../", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _noteRetentionChange(relative);
+        if (retentionOnly || _isIgnored(relative))
         {
             return;
         }
@@ -59,6 +78,8 @@ internal sealed class DomainWatcher : IAsyncDisposable
         _log.LogDebug("File system event for {Path}.", relative);
         _lastEvent[relative] = Environment.TickCount64;
     }
+
+    private static void IgnoreRetentionChange(string _) { }
 
     private async Task RunAsync(CancellationToken ct)
     {

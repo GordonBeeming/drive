@@ -259,6 +259,12 @@ internal sealed class FakeDaemonClient : IDaemonClient
 
     public Task<RuleSet> GetRulesAsync(string mount, CancellationToken cancellationToken) => Answer($"rules.list:{mount}", Rules);
 
+    public Task<RuleSet> AddRulesAsync(string mount, RuleSet rules, CancellationToken cancellationToken)
+    {
+        Rules = Rules.Add(rules);
+        return Answer($"rules.add:{mount}", Rules);
+    }
+
     public Task<RuleSet> SetRulesAsync(string mount, RuleSet rules, CancellationToken cancellationToken)
     {
         Rules = Rules.Merge(rules);

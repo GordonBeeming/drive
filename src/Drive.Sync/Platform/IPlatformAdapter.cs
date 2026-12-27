@@ -150,9 +150,15 @@ public interface ILocalEventSink
 {
     /// <summary>
     /// Whether the mount's rules ignore <paramref name="path"/>. Adapters use it to skip watching or scanning
-    /// ignored folders. Ignored paths are never uploaded and never touched by the engine.
+    /// ignored folders for sync. Opt-in maintenance can remove ignored paths.
     /// </summary>
     bool IsIgnored(string path);
+
+    /// <summary>Reports a filesystem change before the adapter filters or delays sync events for that path.</summary>
+    void NoteRetentionChange(string path) { }
+
+    /// <summary>Invalidates a maintenance snapshot when the watcher cannot account for all changes.</summary>
+    void RetentionEventsLost() { }
 
     /// <summary>Reports disk pressure for an adapter operation, or null once that operation succeeds on retry.</summary>
     void ReportDiskPressure(string operation, Exception? failure) { }
@@ -210,11 +216,22 @@ public interface IPlatformAdapter : IAsyncDisposable
 
     /// <summary>
     /// Whether this adapter fills <see cref="LocalState.AccessedAt"/> for materialised files with when they were last
-    /// used. The engine evicts files that have not been used within the cold-after age only for an adapter that says so;
-    /// one that cannot tell (the default) keeps its files until the user evicts them, because a timestamp only the engine
-    /// keeps sees opens through the engine and misses every read an application makes.
+    /// used. Without reliable reads, only marked projects are eligible for automatic eviction.
     /// </summary>
     bool ReportsAccess => false;
+
+    /// <summary>Whether reads can be observed, or null if the platform could not determine this yet.</summary>
+    bool? MaintenanceAccessTimes => ReportsAccess;
+
+    /// <summary>The adapter-owned directory to inspect for maintenance. Null disables filesystem cleanup.</summary>
+    string? IgnoredCleanupRoot => null;
+
+    /// <summary>Whether the on-disk entry can be inspected without materialising a placeholder.</summary>
+    bool? CanInspectMaintenanceEntry(string fullPath) => true;
+
+    /// <summary>Observes a file for project retention without reading its contents or materialising placeholders.</summary>
+    Task<LocalState> GetMaintenanceFileStateAsync(string path, CancellationToken cancellationToken) =>
+        GetStateAsync(path, cancellationToken);
 
     /// <summary>
     /// Makes <paramref name="spec"/> visible as a placeholder (a folder as a real folder) without any content.
@@ -255,6 +272,10 @@ public interface IPlatformAdapter : IAsyncDisposable
     /// missing path and never a file that reads as edited.
     /// </summary>
     Task EvictAsync(PlaceholderSpec placeholder, CancellationToken cancellationToken);
+
+    /// <summary>Evicts within the verified maintenance root when the adapter makes descriptor-relative changes.</summary>
+    Task EvictForMaintenanceAsync(PlaceholderSpec placeholder, (string Path, long Device, long Inode)? rootIdentity,
+        CancellationToken cancellationToken) => EvictAsync(placeholder, cancellationToken);
 
     /// <summary>
     /// Removes a file, a placeholder or an empty folder. Returns false, leaving everything in place, when the path

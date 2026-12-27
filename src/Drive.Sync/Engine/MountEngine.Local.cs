@@ -236,7 +236,7 @@ internal sealed partial class MountEngine
         try
         {
             // Keep this event (including the original rename pair) while waiting for a durable replay.
-            await RetryDiskAsync(operation, () => WithTreeLockAsync(work, ct), ct).ConfigureAwait(false);
+            await RetryDiskAsync(operation, () => WithTreeLockAsync(work, ct, invalidatesRetention: false), ct).ConfigureAwait(false);
             lock (_eventLock)
             {
                 _eventRetries.Remove(path);
@@ -406,6 +406,7 @@ internal sealed partial class MountEngine
             case NodeState.Uploading:
                 if (local.IsDirty)
                 {
+                    Store.ObserveLocalSize(MountId, node.NodeId, local.Size);
                     if (node.State == NodeState.Hot)
                     {
                         Store.SetState(MountId, node.NodeId, NodeState.Dirty, node.Aux);
@@ -511,6 +512,7 @@ internal sealed partial class MountEngine
             }
             else
             {
+                Store.ObserveLocalSize(MountId, row.NodeId, local.Size);
                 Store.Enqueue(
                     MountId, TransferKind.Upload, row.NodeId, 0, _ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
             }
@@ -591,6 +593,7 @@ internal sealed partial class MountEngine
         Store.InTransaction(() =>
         {
             Store.SetParentAndName(MountId, row.NodeId, newParent.NodeId, RelPath.Name(newPath));
+            Store.Touch(MountId, row.NodeId, _ctx.NowMs);
             if (row.RemoteCreated)
             {
                 Store.Enqueue(MountId, TransferKind.Rename, row.NodeId, 3, _ctx.NowMs, freed);
@@ -635,7 +638,7 @@ internal sealed partial class MountEngine
         }
     }
 
-    private StartupScan BeginStartupScan() => new(Store.CountByState(MountId).Values.Sum(), _wasBootstrapped && !_viewReset);
+    private StartupScan BeginStartupScan() => new(Store.FileTotals(MountId).Values.Sum(t => t.Count), _wasBootstrapped && !_viewReset);
 
     private void ScheduleMovedFolder(NodeRow row)
     {

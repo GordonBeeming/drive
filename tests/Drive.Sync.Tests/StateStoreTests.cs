@@ -418,7 +418,7 @@ public sealed class StateStoreTests : IDisposable
         using var raw = new SqliteConnection($"Data Source={DbPath};Pooling=False");
         raw.Open();
         using var cmd = raw.CreateCommand();
-        cmd.CommandText = "DROP INDEX ix_nodes_name_form; ALTER TABLE nodes DROP COLUMN name_form; PRAGMA user_version = 7;";
+        cmd.CommandText = "ALTER TABLE nodes DROP COLUMN local_size; DROP INDEX ix_nodes_name_form; ALTER TABLE nodes DROP COLUMN name_form; PRAGMA user_version = 7;";
         cmd.ExecuteNonQuery();
     }
 

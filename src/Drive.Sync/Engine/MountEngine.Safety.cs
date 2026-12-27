@@ -504,6 +504,7 @@ internal sealed partial class MountEngine
             return false;
         }
 
+        NoteRetentionChange(path);
         Store.InTransaction(() =>
         {
             Store.SetContent(MountId, row.NodeId, NodeState.Hot, versionId, number, hash, size, _ctx.NowMs);
@@ -595,15 +596,13 @@ internal sealed partial class MountEngine
     /// ignored path. Never reads their empty paths as deletions.
     /// </summary>
     private async Task ShowUnshownAsync(CancellationToken ct) =>
-        await WithTreeLockAsync(
-            () => ShowNodesAsync(
-                Store.ListUnshown(MountId)
-                    .Select(r => (Row: r, Depth: Store.GetPath(MountId, r.NodeId)?.Count(c => c == '/') ?? 0))
-                    .OrderBy(x => x.Depth)
-                    .Select(x => x.Row)
-                    .ToList(),
-                ct),
-            ct).ConfigureAwait(false);
+        await WithTreeLockAsync(() => ShowNodesAsync(
+            Store.ListUnshown(MountId)
+                .Select(r => (Row: r, Depth: Store.GetPath(MountId, r.NodeId)?.Count(c => c == '/') ?? 0))
+                .OrderBy(x => x.Depth)
+                .Select(x => x.Row)
+                .ToList(),
+            ct), ct, invalidatesRetention: false).ConfigureAwait(false);
 
     /// <summary>Shows the given nodes, parents first, as the feed would have when they arrived. The caller holds the tree lock.</summary>
     private async Task ShowNodesAsync(IReadOnlyList<NodeRow> rows, CancellationToken ct)
@@ -622,6 +621,7 @@ internal sealed partial class MountEngine
                 continue;
             }
 
+            NoteRetentionChange(path);
             if (row.Kind == NodeKind.Folder)
             {
                 await MaterializeServerFolderAsync(path, row.NodeId, ct).ConfigureAwait(false);

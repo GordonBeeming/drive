@@ -3,6 +3,7 @@ using Drive.Contracts.Errors;
 using Drive.Contracts.Nodes;
 using Drive.Contracts.Sync;
 using Drive.Sync.Control;
+using Drive.Sync.Folder;
 using Drive.Sync.Platform;
 using Drive.Sync.State;
 using Microsoft.Extensions.Logging;
@@ -300,6 +301,7 @@ internal sealed partial class MountEngine
                     return;
                 }
 
+                NoteRetentionChange(currentPath);
                 Store.InTransaction(() =>
                 {
                     Store.SetContent(
@@ -368,6 +370,7 @@ internal sealed partial class MountEngine
             throw new SyncRequestException(ControlErrors.BadRequest, $"'{path}' is ignored by this mount's rules.");
         }
 
+        NoteRetentionChange(path);
         Store.Touch(MountId, node.NodeId, _ctx.NowMs);
         var hydrated = false;
         string scope;
@@ -458,7 +461,7 @@ internal sealed partial class MountEngine
             scope = path;
         }
 
-        var (queued, already) = QueueSubtree(scope, node.NodeId, recursive);
+        var (queued, already) = QueueSubtree(scope, node.NodeId, recursive, renew: node.Kind == NodeKind.Folder);
         return new PullResult(path, hydrated, queued, already);
     }
 
@@ -601,7 +604,7 @@ internal sealed partial class MountEngine
         }
     }
 
-    private (int Queued, int AlreadyLocal) QueueSubtree(string rootPath, NodeId exclude, bool recursive)
+    private (int Queued, int AlreadyLocal) QueueSubtree(string rootPath, NodeId exclude, bool recursive, bool renew)
     {
         var root = FindByPath(rootPath);
         if (root is null)
@@ -618,6 +621,13 @@ internal sealed partial class MountEngine
             var children = Store.ListChildren(MountId, folder.Row.NodeId);
             Store.InTransaction(() =>
             {
+                var now = _ctx.NowMs;
+                if (renew)
+                {
+                    NoteRetentionChange(folder.Path);
+                    Store.Touch(MountId, folder.Row.NodeId, now);
+                }
+
                 foreach (var child in children)
                 {
                     var childPath = RelPath.Combine(folder.Path, child.Name);
@@ -646,6 +656,10 @@ internal sealed partial class MountEngine
                     else
                     {
                         already++;
+                        if (renew && child.State is NodeState.Hot or NodeState.Dirty or NodeState.Uploading)
+                        {
+                            Store.Touch(MountId, child.NodeId, now);
+                        }
                     }
                 }
             });
@@ -695,7 +709,7 @@ internal sealed partial class MountEngine
     }
 
     /// <summary>Evicts one clean, fully uploaded file and lets the server know the device no longer holds it.</summary>
-    private async Task<bool> EvictNodeAsync(NodeId nodeId, CancellationToken ct, long? staleBeforeMs = null)
+    private async Task<bool> EvictNodeAsync(NodeId nodeId, CancellationToken ct, RetentionPass? pass = null, ColdCandidate? candidate = null)
     {
         var evictedGeneration = 0L;
         var grantsBefore = _grants.GetValueOrDefault(nodeId);
@@ -710,32 +724,49 @@ internal sealed partial class MountEngine
                 return false;
             }
 
-            // The cold pass listed this file a moment ago; if it was used or just uploaded since, it is not cold.
-            if (staleBeforeMs is { } cutoff && row.LastAccessMs >= cutoff)
-            {
-                return false;
-            }
-
             var path = PathOf(row);
-            var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
-            if (local.IsDirty)
+            if (pass is not null && (candidate is null || path != candidate.Path || !RetentionCurrent(pass)
+                || row.LastAccessMs >= pass.ColdCutoff || candidate.Project?.Eligible(pass.ColdCutoff) == false
+                || !SafeColdPath(pass, path) || !RetentionCandidateCurrent(pass, path, candidate.Project)))
             {
                 return false;
             }
 
-            // The engine only sees opens that go through a pull; the platform sees every read. Only the platform's word
-            // that the file has not been used since the cutoff lets it go: a file it cannot vouch for stays.
-            if (staleBeforeMs is { } coldCutoff)
+            var local = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
+            if (local.IsDirty || (pass is not null && (local.Unavailable || local.MovedFrom is not null || local.MovedTo is not null)))
             {
-                if (local.AccessedAt is not { } accessed)
+                if (candidate?.Project is { } project)
+                {
+                    project.Blocked = true;
+                }
+
+                return false;
+            }
+
+            if (pass is not null)
+            {
+                if (!RetentionCurrent(pass) || !SafeColdPath(pass, path) || !RetentionCandidateCurrent(pass, path, candidate?.Project))
                 {
                     return false;
                 }
 
-                if (accessed.ToUnixTimeMilliseconds() >= coldCutoff)
+                if (pass.ReliableReads)
                 {
-                    Store.Touch(MountId, nodeId, accessed.ToUnixTimeMilliseconds());
-                    return false;
+                    if (local.AccessedAt is not { } accessed)
+                    {
+                        return false;
+                    }
+
+                    if (accessed.ToUnixTimeMilliseconds() >= pass.ColdCutoff)
+                    {
+                        if (candidate?.Project is { } project)
+                        {
+                            project.LastActivity = Math.Max(project.LastActivity, Math.Min(pass.Now, accessed.ToUnixTimeMilliseconds()));
+                        }
+
+                        Store.Touch(MountId, nodeId, Math.Min(pass.Now, accessed.ToUnixTimeMilliseconds()));
+                        return false;
+                    }
                 }
             }
 
@@ -744,7 +775,16 @@ internal sealed partial class MountEngine
             {
                 try
                 {
-                    await _adapter.EvictAsync(SpecFor(path, row), ct).ConfigureAwait(false);
+                    if (pass is null)
+                    {
+                        await _adapter.EvictAsync(SpecFor(path, row), ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        var expectedRoot = pass.Root is { } root && pass.Fs is { } verifiedFs
+                            ? (verifiedFs.Root, root.Device, root.Inode) : ((string, long, long)?)null;
+                        await _adapter.EvictForMaintenanceAsync(SpecFor(path, row), expectedRoot, ct).ConfigureAwait(false);
+                    }
                 }
                 catch (LocalContentUnreadableException ex)
                 {
@@ -764,6 +804,11 @@ internal sealed partial class MountEngine
                 }
             }
 
+            if (pass?.Fs is { } fs)
+            {
+                pass.EvictionEchoes[RetentionPathKey(path)] = FolderFs.EntryId(fs.FullPath(path));
+            }
+
             Store.InTransaction(() =>
             {
                 Store.SetState(MountId, nodeId, NodeState.Placeholder);
@@ -771,7 +816,7 @@ internal sealed partial class MountEngine
                 Store.DeleteTransfers(MountId, nodeId, TransferKind.Download);
             });
             return true;
-        }, ct).ConfigureAwait(false);
+        }, ct, invalidatesRetention: pass is null).ConfigureAwait(false);
 
         if (done && !IsReader)
         {
@@ -810,37 +855,6 @@ internal sealed partial class MountEngine
         return done;
     }
 
-    /// <summary>Evicts clean, committed files not accessed within the cold-after age.</summary>
-    public async Task<int> ColdSweepAsync(CancellationToken ct)
-    {
-        if (!_adapter.ReportsAccess)
-        {
-            return 0;
-        }
-
-        var cutoff = _ctx.NowMs - (long)_rules.ColdAfter.TotalMilliseconds;
-        var evicted = 0;
-        foreach (var row in Store.ListHotFilesOlderThan(MountId, cutoff, 1000))
-        {
-            if (Store.GetPath(MountId, row.NodeId) is { } path && _rules.IsIgnored(path))
-            {
-                continue;
-            }
-
-            if (await EvictNodeAsync(row.NodeId, ct, cutoff).ConfigureAwait(false))
-            {
-                evicted++;
-            }
-        }
-
-        if (evicted > 0)
-        {
-            _log.LogInformation("Evicted {Count} files not used for {Days} days.", evicted, _rules.ColdAfter.TotalDays);
-        }
-
-        return evicted;
-    }
-
     private async Task MaintenanceLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -865,9 +879,29 @@ internal sealed partial class MountEngine
 
     public MountStatus GetStatus()
     {
-        var counts = Store.CountByState(MountId);
+        var counts = Store.FileTotals(MountId);
+        long? local = 0;
+        long? cloud = 0;
+        foreach (var (fileState, totals) in counts)
+        {
+            // A download only becomes local once the complete file has been installed.
+            if (fileState == NodeState.Conflict)
+            {
+                // During a conflict the same bytes may already be registered under the new name.
+                local = null;
+            }
+            else if (fileState is NodeState.Placeholder or NodeState.Hydrating or NodeState.Collided)
+            {
+                cloud += totals.Bytes;
+            }
+            else
+            {
+                local += totals.Bytes;
+            }
+        }
+
         var states = Enum.GetValues<NodeState>()
-            .ToDictionary(s => s.ToString().ToLowerInvariant(), s => counts.GetValueOrDefault(s));
+            .ToDictionary(s => s.ToString().ToLowerInvariant(), s => counts.GetValueOrDefault(s).Count);
         var failed = Store.ListTransfers(MountId, TransferState.Failed, 100)
             .Select(t => new FailedItem(
                 Store.GetPath(MountId, t.NodeId) ?? $"(node {t.NodeId})", t.Kind.ToString().ToLowerInvariant(), t.Error ?? "unknown", t.Attempts))
@@ -903,6 +937,8 @@ internal sealed partial class MountEngine
         return new MountStatus(MountId, MountName, LocalPath, state, error, cursor, depth, states, failed)
         {
             StartupScan = _startupScan?.Progress,
+            LocalBytes = local,
+            CloudOnlyBytes = cloud,
         };
     }
 

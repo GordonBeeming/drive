@@ -51,7 +51,7 @@ These words mean one thing each, in code, docs and the API.
 - **lease**: the right of one device to write a file. Everyone else holds a placeholder.
 - **intent**: a device's declaration that it is about to upload a change, made against a base version.
 - **device**: one registered machine acting for a user. Tokens carry the user and the device.
-- **rule**: client-side pull scope: root markers, ignore globs and a cold-after age. The server never sees rules.
+- **rule**: per-device settings for pull scope, ignore patterns, eviction and optional cleanup. The server never sees rules.
 
 ## The `/v1` API
 
@@ -196,13 +196,23 @@ shown until the clash goes away; status lists it.
 A rule belongs to a mount attachment. Opening a cold file walks up to the nearest root marker and queues that
 tree for download with batch lease requests. A folder that holds a no-pull marker is never a project root, whatever else it
 holds: a file opened in it comes down alone, and a walk from further down stops there and takes only the files beside
-the opened file. Files not used within the cold-after age (default 30 days) and fully
-uploaded go back to placeholders, but only on a platform that can say when a file was last used: the adapter declares
-`ReportsAccess` and reports `LocalState.AccessedAt`, and the cold sweep asks for it immediately before each eviction, so
-the engine's own record (which only sees opens through the engine) never evicts a file that applications read. An
-adapter that cannot say keeps its files until the user evicts them. The folder adapter uses the file's access time where
-the file system moves it on a late read (Linux's default relatime does, once a day at most); APFS by default only moves
-it while it is older than the last change, so on macOS folder mounts nothing is evicted for age.
+the opened file.
+
+## Project retention
+
+A pull uses the nearest marker. The maintenance pass groups overlapping marked trees together, so a write
+inside one package keeps its enclosing repository local. A no-pull marker stops activity crossing that
+folder. A project inside it can have its own markers.
+
+Drive records local activity in its state database. Opening a cold file and completing its download both
+count, without changing the file's modification date. The sweep uses the latest activity in a project when
+checking the mount's cold age. Where the adapter reports reliable reads, a recent read also protects the
+project. File Provider can miss reads of local files, so it relies on the activity Drive can observe. Loose
+files outside projects still require reliable read times for automatic eviction.
+
+Eviction only turns clean, uploaded files into placeholders. Permanent removal of ignored items has a
+separate age and defaults to off. When enabled, it checks both project activity and the ignored tree's own
+timestamps. A package manifest inside an ignored dependency tree doesn't start another project.
 
 ## Failed changes
 

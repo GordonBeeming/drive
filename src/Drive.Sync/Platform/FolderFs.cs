@@ -16,6 +16,13 @@ namespace Drive.Sync.Folder;
 internal readonly record struct FsEntry(
     bool IsFolder, long Length, long MTimeTicks, bool IsOther = false, long ATimeTicks = 0, long Ino = 0, long CTimeTicks = 0);
 
+internal readonly record struct FsIdentity(long Device, long Inode, long Changed, long Modified, int Type, long LinkCount)
+{
+    public bool IsDirectory => Type == 0x4000;
+    public bool IsRegular => Type == 0x8000;
+    public bool IsLink => Type == 0xA000;
+}
+
 /// <summary>Raised when reaching a path would mean passing through something that is not a real folder.</summary>
 /// <summary>What <see cref="FolderFs.Access"/> found at a folder.</summary>
 internal enum FolderAccess
@@ -80,8 +87,13 @@ internal sealed partial class FolderFs
         }
     }
 
-    public FolderFs(string root)
+    private readonly bool _followRootLink;
+    private readonly (long Device, long Inode)? _expectedRoot;
+
+    public FolderFs(string root, bool followRootLink = true, (long Device, long Inode)? expectedRoot = null)
     {
+        _followRootLink = followRootLink;
+        _expectedRoot = expectedRoot;
         Root = root;
     }
 
@@ -122,6 +134,11 @@ internal sealed partial class FolderFs
             }
         }
     }
+
+    // Reject nested volumes and detect replacements between discovery and cleanup, including symbolic links.
+    public static FsIdentity? EntryId(string full) => Required.EntryId(full);
+
+    public static FsIdentity? FollowedRootId(string full) => Required.FollowedRootId(full);
 
     public bool RootExists() => Directory.Exists(Root);
 
@@ -633,7 +650,8 @@ internal sealed partial class FolderFs
 
     private SafeFileHandle OpenRoot(Native native)
     {
-        var fd = native.OpenAt(native.CurrentDirectory, Root, native.Directory | native.CloseOnExec, 0);
+        var flags = native.Directory | native.CloseOnExec | (_followRootLink ? 0 : native.NoFollow);
+        var fd = native.OpenAt(native.CurrentDirectory, Root, flags, 0);
         if (fd < 0)
         {
             var errno = Marshal.GetLastPInvokeError();
@@ -642,7 +660,14 @@ internal sealed partial class FolderFs
                 : native.Error("open the mount folder", Root, errno);
         }
 
-        return new SafeFileHandle(fd, ownsHandle: true);
+        var handle = new SafeFileHandle(fd, ownsHandle: true);
+        if (_expectedRoot is { } expected && native.RootIdentity(handle) != expected)
+        {
+            handle.Dispose();
+            throw new IOException($"The maintenance root '{Root}' changed.");
+        }
+
+        return handle;
     }
 
     private SafeFileHandle OpenParent(Native native, string rel, bool create, out string leaf)
@@ -907,15 +932,71 @@ internal sealed partial class FolderFs
             return result == 0 ? Read(buffer) : (0, 0);
         }
 
+        public FsIdentity? FollowedRootId(string full)
+        {
+            var fd = OpenAt(CurrentDirectory, full, Directory | CloseOnExec, 0);
+            if (fd < 0)
+            {
+                return null;
+            }
+
+            using var handle = new SafeFileHandle(fd, ownsHandle: true);
+            Span<byte> buffer = stackalloc byte[StatBufferBytes];
+            return StatHandle(handle, buffer) == 0 ? ReadEntry(buffer) : null;
+        }
+
+        public (long Device, long Inode)? RootIdentity(SafeFileHandle handle)
+        {
+            Span<byte> buffer = stackalloc byte[StatBufferBytes];
+            if (StatHandle(handle, buffer) != 0)
+            {
+                return null;
+            }
+
+            var identity = ReadEntry(buffer);
+            return (identity.Device, identity.Inode);
+        }
+
+        private int StatHandle(SafeFileHandle handle, Span<byte> buffer) =>
+            _mac ? (_appleArm64 ? FStatApple(Fd(handle), buffer) : FStatAppleX64(Fd(handle), buffer)) : FStatLinux(Fd(handle), buffer);
+
+        public FsIdentity? EntryId(string full)
+        {
+            Span<byte> buffer = stackalloc byte[StatBufferBytes];
+            var result = _mac ? (_appleArm64 ? LStatApple(full, buffer) : LStatAppleX64(full, buffer)) : LStatLinux(full, buffer);
+            if (result != 0)
+            {
+                return null;
+            }
+
+            return ReadEntry(buffer);
+        }
+
+        private FsIdentity ReadEntry(ReadOnlySpan<byte> buffer)
+        {
+            // st_dev is a 32-bit value on Darwin and 64-bit on Linux.
+            var (inode, changed) = Read(buffer);
+            var linuxX64 = RuntimeInformation.ProcessArchitecture == Architecture.X64;
+            var mode = _mac ? BitConverter.ToUInt16(buffer[4..]) : BitConverter.ToUInt32(buffer[(linuxX64 ? 24 : 16)..]);
+            var links = _mac ? BitConverter.ToUInt16(buffer[6..])
+                : linuxX64 ? BitConverter.ToInt64(buffer[16..]) : BitConverter.ToUInt32(buffer[20..]);
+            return new FsIdentity(_mac ? BitConverter.ToInt32(buffer) : BitConverter.ToInt64(buffer),
+                inode, changed, ReadTime(buffer, _mac ? 48 : 88), (int)(mode & 0xF000), links);
+        }
+
         // struct stat: st_ino is at 8 on both. The change time is st_ctimespec at 64 on Darwin (64-bit inode layout) and
         // st_ctim at 104 on Linux (x86_64 and the generic arm64 layout alike), each seconds then nanoseconds.
         private (long Ino, long CTimeTicks) Read(ReadOnlySpan<byte> stat)
         {
             var ino = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(stat[8..]);
-            var at = _mac ? 64 : 104;
+            return (ino, ReadTime(stat, _mac ? 64 : 104));
+        }
+
+        private static long ReadTime(ReadOnlySpan<byte> stat, int at)
+        {
             var seconds = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(stat[at..]);
             var nanos = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(stat[(at + 8)..]);
-            return (ino, DateTime.UnixEpoch.Ticks + (seconds * TimeSpan.TicksPerSecond) + (nanos / 100));
+            return DateTime.UnixEpoch.Ticks + (seconds * TimeSpan.TicksPerSecond) + (nanos / 100);
         }
 
         public IOException Error(string what, string rel) => Error(what, rel, Marshal.GetLastPInvokeError());

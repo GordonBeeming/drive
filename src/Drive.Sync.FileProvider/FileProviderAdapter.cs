@@ -178,7 +178,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         _loops.Add(Task.Run(() => PollLoopAsync(sink, _cts.Token), CancellationToken.None));
         if (_options.WatchDomainFolder)
         {
-            _watcher = new DomainWatcher(path, _options.WatchQuiet, OnWatchedPathAsync, sink.IsIgnored, _log);
+            _watcher = new DomainWatcher(path, _options.WatchQuiet, OnWatchedPathAsync, sink.IsIgnored, _log, sink.NoteRetentionChange, sink.RetentionEventsLost);
             _watcher.Start();
         }
 
@@ -750,9 +750,30 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     /// <summary>
     /// The system tells the extension when the user opens a file in an app that registers the use, and not when a program
     /// reads one (a build, a script), and the access time on the volume only moves while it is older than the
-    /// modification time. A file in daily use by a program would look unused, so the engine must not age-evict this mount.
+    /// modification time. The engine uses recorded device activity for marked projects on this platform.
     /// </summary>
     public bool ReportsAccess => false;
+
+    /// <inheritdoc />
+    public string? IgnoredCleanupRoot => DomainPath;
+
+    /// <inheritdoc />
+    public bool? CanInspectMaintenanceEntry(string fullPath) => _fs.Stat(fullPath) is { } entry ? !entry.IsDataless : null;
+
+    /// <inheritdoc />
+    public Task<LocalState> GetMaintenanceFileStateAsync(string path, CancellationToken cancellationToken)
+    {
+        if (_catalog.FindByPath(path) is not { IsDirectory: false } row)
+        {
+            return Task.FromResult(LocalState.Missing with { Unavailable = true });
+        }
+
+        var source = SourceOf(row, path);
+        var dirty = row.StagedKind == StagedKind.Pending || source is { } present
+            && (row.CleanHash is null || !string.Equals(row.CleanHash, row.CurrentHash, StringComparison.Ordinal)
+                || row.HashedSize != present.Size || row.HashedTicks != present.Ticks);
+        return Task.FromResult(new LocalState(true, NodeKind.File, source is not null, dirty, source?.Size ?? row.Size, default));
+    }
 
     /// <inheritdoc />
     public Task MaterializePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken)

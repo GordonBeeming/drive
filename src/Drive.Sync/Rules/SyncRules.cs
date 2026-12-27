@@ -7,24 +7,27 @@ namespace Drive.Sync.Rules;
 /// response every member is set.
 /// </summary>
 /// <param name="RootMarkers">File or folder name patterns that mark a project root.</param>
-/// <param name="IgnoreGlobs">Patterns for paths that are never uploaded, pulled or touched.</param>
+/// <param name="IgnoreGlobs">Patterns for paths that are excluded from sync.</param>
 /// <param name="ColdAfterDays">Clean files not accessed for this many days go back to placeholders.</param>
 /// <param name="NoPullMarkers">
 /// File or folder name patterns that mark a folder as never a project root: opening a file in it pulls that file alone,
 /// and the search for a root from further down stops there.
 /// </param>
+/// <param name="DeleteIgnoredAfterDays">Permanently remove ignored local items after this many days without writes. Zero disables cleanup.</param>
 public sealed record RuleSet(
     IReadOnlyList<string>? RootMarkers = null,
     IReadOnlyList<string>? IgnoreGlobs = null,
     int? ColdAfterDays = null,
-    IReadOnlyList<string>? NoPullMarkers = null)
+    IReadOnlyList<string>? NoPullMarkers = null,
+    int? DeleteIgnoredAfterDays = null)
 {
     /// <summary>The defaults a new attachment starts with.</summary>
     public static RuleSet Defaults { get; } = new(
         [".git", "*.sln", "*.slnx", "package.json"],
         ["node_modules", "bin", "obj", ".DS_Store"],
         30,
-        []);
+        [],
+        0);
 
     /// <summary>The longest cold-after age accepted, about a hundred years.</summary>
     public const int MaxColdAfterDays = 36_500;
@@ -32,6 +35,11 @@ public sealed record RuleSet(
     /// <summary>Throws when a member is out of range, so a bad value is refused before it is stored.</summary>
     public void Validate()
     {
+        if (DeleteIgnoredAfterDays is < 0 or > MaxColdAfterDays)
+        {
+            throw new ArgumentOutOfRangeException(nameof(DeleteIgnoredAfterDays), $"The ignored item age is 0 to {MaxColdAfterDays} days.");
+        }
+
         if (ColdAfterDays is { } days && (days < 0 || days > MaxColdAfterDays))
         {
             throw new ArgumentOutOfRangeException(nameof(ColdAfterDays), days, $"The cold-after age is 0 to {MaxColdAfterDays} days.");
@@ -46,7 +54,23 @@ public sealed record RuleSet(
             update.RootMarkers ?? RootMarkers,
             update.IgnoreGlobs ?? IgnoreGlobs,
             update.ColdAfterDays ?? ColdAfterDays,
-            update.NoPullMarkers ?? NoPullMarkers);
+            update.NoPullMarkers ?? NoPullMarkers,
+            update.DeleteIgnoredAfterDays ?? DeleteIgnoredAfterDays);
+    }
+
+    /// <summary>Append distinct patterns in input order without changing either age.</summary>
+    public RuleSet Add(RuleSet additions)
+    {
+        ArgumentNullException.ThrowIfNull(additions);
+        static IReadOnlyList<string>? Append(IReadOnlyList<string>? current, IReadOnlyList<string>? extra) =>
+            extra is null ? current : [.. (current ?? []).Union(extra, StringComparer.Ordinal)];
+
+        return this with
+        {
+            RootMarkers = Append(RootMarkers, additions.RootMarkers),
+            IgnoreGlobs = Append(IgnoreGlobs, additions.IgnoreGlobs),
+            NoPullMarkers = Append(NoPullMarkers, additions.NoPullMarkers),
+        };
     }
 
     /// <summary>Fills every member that is null from <see cref="Defaults"/>.</summary>
@@ -60,6 +84,7 @@ public sealed record RuleSet(
 /// </summary>
 public sealed class RuleMatcher
 {
+    private readonly RuleMatcher? _fileIgnores;
     private readonly string[] _segmentIgnores;
     private readonly string[] _pathIgnores;
     private readonly string[] _suffixIgnores;
@@ -72,6 +97,11 @@ public sealed class RuleMatcher
         ArgumentNullException.ThrowIfNull(rules);
         // As in a .gitignore: a pattern with no slash in it (a trailing one only marks a folder) matches a name at any
         // depth; "**/" in front means the same; any other pattern with a slash is matched from the top of the mount.
+        if (rules.DeleteIgnoredAfterDays > 0 && rules.IgnoreGlobs is { } patterns && patterns.Any(p => p.EndsWith('/')))
+        {
+            _fileIgnores = new RuleMatcher(new RuleSet(IgnoreGlobs: [.. patterns.Where(p => !p.EndsWith('/'))]));
+        }
+
         var segments = new List<string>();
         var anchored = new List<string>();
         var suffixes = new List<string>();
@@ -105,11 +135,21 @@ public sealed class RuleMatcher
         _suffixIgnores = [.. suffixes];
         _markers = [.. (rules.RootMarkers ?? []).Select(NameForms.Composed)];
         _noPullMarkers = [.. (rules.NoPullMarkers ?? []).Select(NameForms.Composed)];
+        DeleteIgnoredAfter = rules.DeleteIgnoredAfterDays is > 0 and <= RuleSet.MaxColdAfterDays ? TimeSpan.FromDays(rules.DeleteIgnoredAfterDays.Value) : null;
         ColdAfter = TimeSpan.FromDays(Math.Clamp(rules.ColdAfterDays ?? RuleSet.Defaults.ColdAfterDays!.Value, 0, RuleSet.MaxColdAfterDays));
     }
 
+    internal bool HasRootMarkers => _markers.Length > 0;
+
+    /// <summary>Minimum age of every entry in an ignored tree before permanent removal, or null when disabled.</summary>
+    public TimeSpan? DeleteIgnoredAfter { get; }
+
     /// <summary>How long a clean file may go unaccessed before it is evicted.</summary>
     public TimeSpan ColdAfter { get; }
+
+    // Cleanup walks from the top and stops at the first match. A trailing slash only selects folders.
+    internal bool IsCleanupTarget(string path, bool directory) =>
+        (directory ? this : _fileIgnores ?? this).IsIgnored(path);
 
     /// <summary>Whether the path, or any folder above it, is ignored.</summary>
     public bool IsIgnored(string path)

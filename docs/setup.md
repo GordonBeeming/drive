@@ -42,6 +42,12 @@ Drive does not appear in Finder's sidebar until a mount is attached. With no mou
 
 On macOS the files of an attached mount live in `~/Library/CloudStorage/Drive-<mount>`, and the `--at` path is a link to that folder. Use either path.
 
+## How much is local?
+
+`drive status` shows file counts and a storage table for each mount. The percentages use the sizes of files Drive tracks. They exclude untracked files such as ignored build outputs. A file counts as local while it waits to upload and as cloud only until a download finishes. The sizes can differ from the space Finder reports because the filesystem allocates space in blocks.
+
+If Drive still needs to check a pending edit or finish a conflict copy, the table shows `pending` for the local size and total. Use `drive status --json` for the byte counts in `localBytes` and `cloudOnlyBytes`. An older service only returns file counts.
+
 ## Naming a file or folder
 
 Commands that take a file or folder look for a mount first:
@@ -104,9 +110,31 @@ A no-pull marker is for a large folder you never want brought down whole. Put a 
 | A file further down, in a folder with a marker of its own | That folder and everything under it |
 | A file further down, with no marker between it and the marked folder | The files beside it |
 
-`--marker`, `--ignore` and `--no-pull-marker` each replace the current list, so name every entry you want to keep.
+Use `drive rule add` to keep the current list and skip duplicates. For example, `drive rule add artifacts --ignore .cache` adds `.cache` to the patterns this mount ignores. With `drive rule set`, each of `--marker`, `--ignore` and `--no-pull-marker` replaces its whole list. Both commands leave other settings alone.
 
-`--cold-after <days>` sets how long an uploaded file may go unused before it goes back to a placeholder. It has no effect on a File Provider mount, where macOS cannot say when a program last read a file; free space there with `drive evict <path>`.
+## How long a project stays local
+
+`drive rule set artifacts --cold-after 7` lets Drive turn clean files back into placeholders after seven days of project inactivity. The default is 30 days. Setting this to 0 makes clean files eligible at the next check. You can also free space yourself with `drive evict <path>`.
+
+Say a project has a `.git` folder and you open its cloud-only `README.md`. Drive downloads the README first and queues the rest of the project. Each completed download starts the clock again, even if the file was last edited months ago. Create a file on day six and the whole project gets another seven days. Packages under the same project share that protection, even if each has its own `package.json`. A no-pull marker separates the projects on either side.
+
+On macOS, File Provider can miss reads of files already on disk. If you only read local files, Drive can still evict them. Use `drive pull <path>` to refresh the project. Outside a marked project, Drive only evicts files automatically when the filesystem can report reads reliably.
+
+**Upgrading an existing mount?** Check `drive rule list artifacts` first. File Provider now uses the configured age for marked projects. Older clean files may go back to placeholders on the first check after the upgrade. You can download them again by opening them.
+
+## Clean up ignored files
+
+Drive leaves ignored files alone by default. You can opt in per mount, including on macOS File Provider. Check `drive rule list artifacts` first. **Cleanup permanently deletes local files and folders matching any ignore pattern, even when no cloud copy exists.** Adding a pattern later also makes those items eligible.
+
+```sh
+drive rule set artifacts --delete-ignored-after 7
+```
+
+With this setting, creating a file in `src` keeps the project's ignored `node_modules` for another seven days. A write inside `node_modules` also protects the project. Moving a file into the ignored folder or changing its metadata can restart the waiting period, even if the file has an old modification date.
+
+Drive skips indexed paths and leaves cloud content alone. It also leaves a folder alone if it contains a hard-linked file, which can happen when a package manager shares dependencies across projects. The age you choose for ignored items is independent of `--cold-after`.
+
+Use `drive rule set artifacts --delete-ignored-after 0` to turn cleanup off.
 
 ## Stop syncing a mount here
 

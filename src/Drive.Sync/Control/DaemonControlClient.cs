@@ -118,6 +118,11 @@ public sealed class DaemonControlClient : IAsyncDisposable
         (await SendAsync(new ControlRequest(ControlOps.SetRules, mount, Rules: rules), cancellationToken).ConfigureAwait(false)).Rules
             ?? throw new IOException("The daemon sent no rules.");
 
+    /// <summary>Appends patterns to the lists of an attached mount.</summary>
+    public async Task<RuleSet> AddRulesAsync(string mount, RuleSet rules, CancellationToken cancellationToken) =>
+        (await SendAsync(new ControlRequest(ControlOps.AddRules, mount, Rules: rules), cancellationToken).ConfigureAwait(false)).Rules
+            ?? throw new IOException("The daemon sent no rules.");
+
     /// <summary>Drops a mount's local state and rebuilds it from the server.</summary>
     public Task ResetAsync(string mount, CancellationToken cancellationToken) =>
         SendAsync(new ControlRequest(ControlOps.Reset, mount), cancellationToken);

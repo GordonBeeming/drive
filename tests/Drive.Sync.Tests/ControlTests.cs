@@ -56,6 +56,8 @@ public sealed class ControlTests : IAsyncLifetime
         var mountStatus = Assert.Single(status.Mounts);
         Assert.Equal("ready", mountStatus.State);
         Assert.Equal(3, mountStatus.FileStates["placeholder"]);
+        Assert.Equal(301100, mountStatus.CloudOnlyBytes);
+        Assert.Equal(0, mountStatus.LocalBytes);
 
         var pathStatus = await _client.StatusAsync(_device.PathOf("src/main.cs"), null, CancellationToken.None);
         Assert.Equal("placeholder", pathStatus.Path?.State);
@@ -68,6 +70,9 @@ public sealed class ControlTests : IAsyncLifetime
 
         var evict = await _client.EvictAsync(_device.PathOf("src"), null, CancellationToken.None);
         Assert.Equal(2, evict.Evicted);
+        var mixed = Assert.Single((await _client.StatusAsync(null, "proj", CancellationToken.None)).Mounts);
+        Assert.Equal(301000, mixed.CloudOnlyBytes);
+        Assert.Equal(100, mixed.LocalBytes);
         Assert.Equal(0, _device.LengthOf("src/main.cs"));
 
         var rules = await _client.GetRulesAsync("proj", CancellationToken.None);
@@ -75,6 +80,9 @@ public sealed class ControlTests : IAsyncLifetime
         var changed = await _client.SetRulesAsync("proj", new RuleSet(IgnoreGlobs: ["*.log"], ColdAfterDays: 3), CancellationToken.None);
         Assert.Equal(["*.log"], changed.IgnoreGlobs);
         Assert.Equal(3, changed.ColdAfterDays);
+        var added = await _client.AddRulesAsync("proj", new RuleSet(IgnoreGlobs: ["*.log", "cache"]), CancellationToken.None);
+        Assert.Equal(["*.log", "cache"], added.IgnoreGlobs);
+        Assert.Equal(3, added.ColdAfterDays);
         Assert.Equal(RuleSet.Defaults.RootMarkers, changed.RootMarkers);
         Assert.Equal(3, (await _client.GetRulesAsync("proj", CancellationToken.None)).ColdAfterDays);
 

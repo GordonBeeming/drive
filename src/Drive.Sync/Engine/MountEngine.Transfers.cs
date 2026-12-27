@@ -821,11 +821,17 @@ internal sealed partial class MountEngine
             var now = await _adapter.GetStateAsync(path, ct).ConfigureAwait(false);
             var unchanged = now.Exists && now.ModifiedAt == snapshot.ModifiedAt && now.Size == snapshot.Size
                 && await _adapter.MarkCleanAsync(path, chunks.Hash, snapshot.Generation, ct).ConfigureAwait(false);
+            NoteRetentionChange(path);
             Store.InTransaction(() =>
             {
                 Store.SetContent(
                     MountId, nodeId, unchanged ? NodeState.Hot : NodeState.Dirty,
                     version.Id, version.Number, version.Hash, version.Size, _ctx.NowMs);
+                if (!unchanged && now.Exists && now.IsMaterialized)
+                {
+                    Store.ObserveLocalSize(MountId, nodeId, now.Size);
+                }
+
                 if (needsLeaseLoss)
                 {
                     Store.SetState(MountId, nodeId, unchanged ? NodeState.Hot : NodeState.Dirty, LeaseLostMarker);

@@ -27,6 +27,29 @@ public sealed class DaemonCommandTests
         Assert.Contains("hot 3, placeholder 40", text);
         Assert.Contains("Failed work:/a.txt (upload, 8 tries): too big", text);
         Assert.DoesNotContain("dirty 0", text);
+        Assert.DoesNotContain("CLOUD ONLY", text);
+    }
+
+    [Theory]
+    [InlineData(1024L, 3072, "1 KiB (25%)", "3 KiB (75%)", "4 KiB")]
+    [InlineData(1L, 99999, "1 B (<0.1%)", "97.7 KiB (>99.9%)", "97.7 KiB")]
+    [InlineData(0L, 0, "0 B", "0 B", "0 B")]
+    [InlineData(null, 100, "pending", "100 B", "pending")]
+    public async Task Storage_shares_use_bytes_and_preserve_small_and_unknown_values(
+        long? local, long cloud, string left, string right, string total)
+    {
+        using var cli = new CliHarness();
+        var mount = Mount("work") with { LocalBytes = local, CloudOnlyBytes = cloud };
+        cli.Daemon.Status = new DaemonStatus("test-mac", DeviceId.New(), [mount], null);
+        Assert.Equal(0, await cli.RunAsync("status"));
+        var table = cli.Console.StdOut.Split("CLOUD ONLY")[1];
+        Assert.Contains(left, table);
+        Assert.Contains(right, table);
+        Assert.EndsWith(total, table.TrimEnd());
+        if (local == 0 && cloud == 0)
+        {
+            Assert.DoesNotContain("%", table);
+        }
     }
 
     [Fact]
@@ -70,13 +93,15 @@ public sealed class DaemonCommandTests
     {
         using var cli = new CliHarness();
         cli.Daemon.Status = new DaemonStatus("test-mac", null,
-            [Mount("work") with { StartupScan = new LocalScanProgress(10, 43) }], null);
+            [Mount("work") with { StartupScan = new LocalScanProgress(10, 43), LocalBytes = 4294967296, CloudOnlyBytes = 0 }], null);
 
         Assert.Equal(0, await cli.RunAsync("status", "--json"));
 
         Assert.Contains("\"service\": \"running\"", cli.Console.StdOut);
         Assert.Contains("\"signedIn\": true", cli.Console.StdOut);
         Assert.Contains("\"name\": \"work\"", cli.Console.StdOut);
+        Assert.Contains("\"localBytes\": 4294967296", cli.Console.StdOut);
+        Assert.Contains("\"cloudOnlyBytes\": 0", cli.Console.StdOut);
         Assert.Contains("\"filesChecked\": 10", cli.Console.StdOut);
         Assert.Contains("\"filesKnownAtStart\": 43", cli.Console.StdOut);
     }
@@ -226,9 +251,23 @@ public sealed class DaemonCommandTests
         Assert.Equal(0, await cli.RunAsync("rule", "list", "work"));
         Assert.Contains("markers:    .git, *.sln, *.slnx, package.json", cli.Console.StdOut);
         Assert.Contains("cold after: 30 days", cli.Console.StdOut);
+        Assert.Contains("delete ignored after: off", cli.Console.StdOut);
 
         Assert.Equal(0, await cli.RunAsync("rule", "list", "work", "--json"));
         Assert.Contains("\"coldAfterDays\": 30", cli.Console.StdOut);
+    }
+
+    [Fact]
+    public async Task Add_preserves_patterns_and_cleanup_age_and_skips_duplicates()
+    {
+        using var cli = new CliHarness();
+        Assert.Equal(0, await cli.RunAsync("rule", "set", "work", "--delete-ignored-after", "7"));
+        Assert.Contains("7 days (permanent)", cli.Console.StdOut);
+        Assert.Equal(0, await cli.RunAsync("rule", "add", "work", "--ignore", "cache", "--ignore", "bin", "--marker", "*.html", "--no-pull-marker", ".stop"));
+        Assert.Equal(["node_modules", "bin", "obj", ".DS_Store", "cache"], cli.Daemon.Rules.IgnoreGlobs);
+        Assert.Contains("*.html", cli.Daemon.Rules.RootMarkers ?? []);
+        Assert.Equal([".stop"], cli.Daemon.Rules.NoPullMarkers);
+        Assert.Equal(7, cli.Daemon.Rules.DeleteIgnoredAfterDays);
     }
 
     [Fact]
@@ -263,6 +302,8 @@ public sealed class DaemonCommandTests
     }
 
     [Theory]
+    [InlineData("rule", "add", "work")]
+    [InlineData("rule", "set", "work", "--delete-ignored-after", "-1")]
     [InlineData("rule", "set", "work")]
     [InlineData("rule", "set", "work", "--cold-after", "-3")]
     [InlineData("rule", "set", "work", "--cold-after", "999999999")]

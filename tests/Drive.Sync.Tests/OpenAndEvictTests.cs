@@ -162,7 +162,7 @@ public sealed class OpenAndEvictTests
     }
 
     [Fact]
-    public async Task An_adapter_that_cannot_say_when_files_were_used_has_none_evicted_for_age()
+    public async Task An_adapter_without_reliable_reads_does_not_age_evict_unmarked_files()
     {
         var server = new FakeDriveServer();
         var mount = server.CreateMount("cold");
