@@ -51,7 +51,10 @@ touch "$log"
 # one-shot job use the real macOS bootstrap namespace. No OS extension is registered by this test.
 cat >"$work/bin/gktool" <<EOF_GK
 #!/bin/bash
-if [[ -f "$work/reject" && \$2 == */1.0.3/Drive.app ]]; then exit 1; fi
+if [[ -f "$work/reject" && \$2 == */1.0.3/Drive.app ]]; then
+  touch "$work/scan-rejected"
+  exit 1
+fi
 exit 0
 EOF_GK
 cat >"$work/bin/lsregister" <<EOF_LS
@@ -197,8 +200,11 @@ brew reinstall --cask --appdir="$apps" "$ref"
 
 make_release 1.0.3
 touch "$work/reject"
-if brew upgrade --cask "$ref"; then
-  echo "Expected the rejected bundle to fail its upgrade." >&2
+# Homebrew emits GitHub Actions error annotations. Print its output only for an unexpected
+# failure, and require evidence that it reached the rejected scan and restored the old version.
+if brew upgrade --cask "$ref" >"$work/rejection.log" 2>&1 || [[ ! -f "$work/scan-rejected" ]]; then
+  cat "$work/rejection.log" >&2
+  echo "Expected the rejected bundle to fail its upgrade at the scan." >&2
   exit 1
 fi
 [[ ! -e "$plist" && -d "$app" ]]

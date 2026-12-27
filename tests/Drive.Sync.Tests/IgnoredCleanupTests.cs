@@ -45,7 +45,9 @@ public sealed class IgnoredCleanupTests
     {
         var server = new FakeDriveServer();
         var mount = server.CreateMount("cleanup");
-        await using var device = await TestDevice.StartAsync(server, "a");
+        // The clock jumps eight days immediately after setup. A delayed creation notice from
+        // the real watcher would correctly defer this sweep before it can exercise link safety.
+        await using var device = await TestDevice.StartAsync(server, "a", adapterTweak: DisableWatcher);
         await device.AttachAsync(mount, new RuleSet(DeleteIgnoredAfterDays: 7));
         var outside = Directory.CreateDirectory(Path.Combine(device.StateDirectory, "outside"));
         var target = Path.Combine(outside.FullName, "node_modules");
