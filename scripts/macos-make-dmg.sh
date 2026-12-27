@@ -8,12 +8,14 @@ if [[ $# -ne 2 ]]; then
 fi
 app="$1"
 out="$2"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
 
 # ditto keeps the extended attributes and the stapled ticket that a plain cp can drop.
 ditto "$app" "$stage/Drive.app"
+/usr/bin/install -m 755 "$here/drive-homebrew-setup.sh" "$stage/drive-homebrew-setup.sh"
 ln -s /Applications "$stage/Applications"
 
 mkdir -p "$(dirname "$out")"

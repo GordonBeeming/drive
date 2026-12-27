@@ -177,6 +177,17 @@ readlink "$(command -v drive)"
 
 To check the download itself: `shasum -a 256 -c SHA256SUMS` next to the DMG, and compare with the `sha256` in the tap's `Casks/drive.rb`.
 
+## Verify Homebrew setup
+
+The cask keeps the app and CLI link under Homebrew management. The signed DMG includes the installer helper beside the app. The installer checks the staged app and arranges a one-time setup job for the current macOS user. The final Homebrew step signals that the app and CLI have landed. The job checks the installed bundle before registering the extension and installing the service. This order matters because Homebrew runs its installer before moving the app, and its sandboxed postflight steps cannot talk to PlugInKit.
+
+The macOS CI job checks the rendered cask and runs the Homebrew lifecycle on a disposable runner. Fixtures stand in for the signed app and platform services. Verify the release on a Mac with a writable applications folder and keep `HOMEBREW_NO_SUDO=1` set for these checks.
+
+1. In a clean macOS account install the cask, run `drive login --api <server>`, create and attach a test mount and confirm it appears in Finder. Allow the extension if macOS requests consent. No separate service command should be needed.
+2. On a previous release with an attached mount, create a pending edit and upgrade. Check `drive status` until the mount reaches `ready`. Confirm the edit syncs and the installed extension is the one registered. Repeat the upgrade from a release that already includes the helper to cover the service handoff.
+3. Upgrade a previous installation that never installed the service and check that `drive service status` still reports it absent.
+4. In the test account uninstall the cask. Confirm the service and plist are gone and the state remains. Use zap only with disposable data and confirm that it removes the local state.
+
 ## Test the scripts locally
 
 `scripts/tests/run.sh` runs the deploy script against a fake `az` (success, failed migration, timeout, unhealthy revision, cutover failure and ordering), the release and deploy guards against a fake `gh` and `docker`, the repository settings check against fixtures, the certificate import against a throwaway `.p12` and the notary password flow against a stub prompt (both macOS only), checks the signed bundle's SQLite library handling and the new workflow steps (`macos-bundle.test.sh`), renders the cask and checks it with `ruby -c`, `brew style` and `brew audit` (skipped without Homebrew), and pushes to a local bare repository standing in for the tap. `actionlint` and `shellcheck -x scripts/*.sh scripts/tests/*` cover the rest, and CI runs all three.

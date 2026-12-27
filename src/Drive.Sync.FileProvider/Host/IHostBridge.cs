@@ -6,7 +6,7 @@ namespace Drive.Sync.FileProvider.Host;
 public sealed record HostItemFailure(string ItemId, string Message);
 
 /// <summary>Thrown when the host app helper cannot be reached or refuses an operation.</summary>
-public sealed class HostUnavailableException : Exception
+public class HostUnavailableException : Exception
 {
     public HostUnavailableException(string message)
         : base(message)
@@ -17,6 +17,25 @@ public sealed class HostUnavailableException : Exception
         : base(message, inner)
     {
     }
+}
+
+/// <summary>A helper connection or request failed before a platform operation could complete.</summary>
+public sealed class HostTransportException : HostUnavailableException
+{
+    public HostTransportException(string message) : base(message) { }
+    public HostTransportException(string message, Exception inner) : base(message, inner) { }
+}
+
+/// <summary>A File Provider domain folder has not appeared yet, with no detail from the helper exposed to callers.</summary>
+public sealed class HostDomainFolderUnavailableException : HostUnavailableException
+{
+    public HostDomainFolderUnavailableException() : base("The File Provider domain folder is not ready yet.") { }
+}
+
+/// <summary>A recognized File Provider system error code returned by the app helper.</summary>
+public sealed class HostFileProviderException(int code) : HostUnavailableException($"The File Provider operation failed with code {code}.")
+{
+    public int Code { get; } = code;
 }
 
 /// <summary>

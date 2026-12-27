@@ -272,7 +272,7 @@ public sealed class SyncDaemon : IAsyncDisposable
 
     private SyncContext Context => _ctx ?? throw new InvalidOperationException("The daemon is not started.");
 
-    private MountEngine StartEngine(AttachmentRow attachment)
+    private MountEngine StartEngine(AttachmentRow attachment, bool initialAttach = false)
     {
         var context = Context;
         var adapterState = Path.Combine(
@@ -280,7 +280,7 @@ public sealed class SyncDaemon : IAsyncDisposable
         Directory.CreateDirectory(adapterState);
         var adapter = _adapters.Create(new PlatformAdapterContext(
             attachment.MountId, attachment.MountName, attachment.LocalPath, adapterState));
-        var engine = new MountEngine(context, attachment, adapter) { Steps = EngineSteps };
+        var engine = new MountEngine(context, attachment, adapter, initialAttach) { Steps = EngineSteps };
         lock (_engines)
         {
             _engines[attachment.MountId] = engine;
@@ -335,7 +335,7 @@ public sealed class SyncDaemon : IAsyncDisposable
             context.Store.UpsertAttachment(row);
             try
             {
-                engine = StartEngine(row);
+                engine = StartEngine(row, initialAttach: true);
             }
             catch
             {
@@ -370,23 +370,43 @@ public sealed class SyncDaemon : IAsyncDisposable
         lock (_engines)
         {
             _engines.Remove(engine.MountId);
+            _detaching.Add(engine.MountId);
         }
 
-        await engine.StopAsync().ConfigureAwait(false);
-        if (engine.Adapter is IDetachableAdapter detachable)
+        try
         {
+            await engine.StopAsync().ConfigureAwait(false);
+            using var rollbackTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             try
             {
-                await detachable.DetachAsync(CancellationToken.None).ConfigureAwait(false);
+                if (engine.Adapter is IAttachRollbackAdapter rollback)
+                {
+                    await rollback.RollbackAttachAsync(rollbackTimeout.Token).ConfigureAwait(false);
+                }
+                else if (engine.Adapter is IDetachableAdapter detachable)
+                {
+                    await detachable.DetachAsync(rollbackTimeout.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (rollbackTimeout.IsCancellationRequested)
+            {
+                _log.LogWarning("Platform cleanup for attaching '{Mount}' reached its time limit.", engine.MountName);
             }
             catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
             {
                 _log.LogWarning(ex, "Could not undo what attaching '{Mount}' had made.", engine.MountName);
             }
-        }
 
-        await engine.DisposeAsync().ConfigureAwait(false);
-        Context.Store.DeleteAttachment(engine.MountId);
+            await engine.DisposeAsync().ConfigureAwait(false);
+            Context.Store.DeleteAttachment(engine.MountId);
+        }
+        finally
+        {
+            lock (_engines)
+            {
+                _detaching.Remove(engine.MountId);
+            }
+        }
     }
 
     /// <summary>
@@ -458,7 +478,7 @@ public sealed class SyncDaemon : IAsyncDisposable
     }
 
     /// <summary>Drops a mount's local state and rebuilds it from the server, adopting files that already match.</summary>
-    public async Task ResetAsync(string mount, CancellationToken cancellationToken)
+    public async Task<string?> ResetAsync(string mount, CancellationToken cancellationToken)
     {
         MountEngine engine;
         MountEngine replacement;
@@ -491,7 +511,26 @@ public sealed class SyncDaemon : IAsyncDisposable
             _mountsGate.Release();
         }
 
+        if (replacement.Adapter is IPlatformAdapterStartupRecovery)
+        {
+            // Rebuilding a large mount can take longer than the provider timeout. Only bound the
+            // wait for platform startup, leaving the engine running if macOS still needs consent.
+            await Task.WhenAny(replacement.AdapterStarting, replacement.Ready)
+                .WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await Task.WhenAny(replacement.AdapterStarted, replacement.Ready)
+                    .WaitAsync(_options.InitialAttachTimeout, _options.TimeProvider, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // The reset is committed. Report its progress without aborting a multi-mount reset.
+                return replacement.Error ?? "Check 'drive status' for progress.";
+            }
+        }
+
         await replacement.Ready.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return null;
     }
 
     /// <summary>Pulls a path, absolute or relative to <paramref name="mount"/>.</summary>
@@ -696,8 +735,8 @@ public sealed class SyncDaemon : IAsyncDisposable
                         true, Rules: SetRules(Required(request.Mount, "mount"), request.Rules ?? throw new SyncRequestException(ControlErrors.BadRequest, "rules is required.")));
 
                 case ControlOps.Reset:
-                    await ResetAsync(Required(request.Mount, "mount"), ct).ConfigureAwait(false);
-                    return new ControlResponse(true);
+                    return new ControlResponse(true,
+                        Message: await ResetAsync(Required(request.Mount, "mount"), ct).ConfigureAwait(false));
 
                 case ControlOps.Retry:
                     RetryFailed(Required(request.Mount, "mount"));

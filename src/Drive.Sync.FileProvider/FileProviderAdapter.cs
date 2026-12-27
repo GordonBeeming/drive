@@ -24,7 +24,7 @@ namespace Drive.Sync.FileProvider;
 /// bytes the extension hands over for upload are staged until the engine has uploaded them; edits made straight to
 /// a file in the domain folder are read from there.
 /// </remarks>
-public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableAdapter, IDomainRequestHandler
+public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAdapterStartupRecovery, IDetachableAdapter, IAttachRollbackAdapter, IDomainRequestHandler
 {
     private static readonly string[] SplitSeparator = ["/"];
 
@@ -76,6 +76,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private readonly object _observeGate = new();
 
     private string? _domainPath;
+    private bool _domainAddRequested;
 
     /// <summary>
     /// Where the domain's folder was the last time this device knew. The domain outlives the daemon, and the engine reads
@@ -110,6 +111,56 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     private FileProviderOptions _options => _runtime.Options;
 
     private IHostBridge _host => _runtime.Host;
+
+    bool IPlatformAdapterStartupRecovery.IsKnownStartupFailure(Exception exception) =>
+        exception is HostTransportException or HostDomainFolderUnavailableException || FileProviderStartupErrorCode(exception) is not null;
+
+    bool IPlatformAdapterStartupRecovery.IsRetryableStartupFailure(Exception exception)
+    {
+        if (exception is HostTransportException or HostDomainFolderUnavailableException)
+        {
+            return true;
+        }
+
+        var code = FileProviderStartupErrorCode(exception);
+        return code is -2001 or -2003 or -2011 or -2012 or -2014;
+    }
+
+    bool IPlatformAdapterStartupRecovery.IsUserActionRequired(Exception exception) =>
+        exception is not (HostTransportException or HostDomainFolderUnavailableException) &&
+        FileProviderStartupErrorCode(exception) is -2001 or -2003 or -2004 or -2011 or -2014;
+
+    string IPlatformAdapterStartupRecovery.StartupFailureMessage(Exception exception, bool initialAttach)
+    {
+        var code = FileProviderStartupErrorCode(exception);
+        var detail = code switch
+        {
+            -2003 or -2004 => "macOS reported a File Provider version conflict. Check that only the installed Drive extension is enabled.",
+            -2014 => "macOS cannot find the Drive File Provider extension. Check Drive under Login Items & Extensions in System Settings.",
+            -2012 => "The Drive File Provider domain is temporarily unavailable.",
+            _ when exception is HostTransportException => "Drive cannot reach its File Provider helper. Check that the Drive service is running.",
+            _ when exception is HostDomainFolderUnavailableException => "macOS has not made the Drive File Provider folder available yet.",
+            _ => "In System Settings, allow Drive under General, Login Items & Extensions, File Providers.",
+        };
+
+        if (initialAttach)
+        {
+            return detail + " Once resolved, run 'drive mount attach' again.";
+        }
+
+        return detail + (code == -2004
+            ? " Restart the Drive service after resolving the conflict."
+            : " This mount will retry automatically.");
+    }
+
+    string IPlatformAdapterStartupRecovery.StartupTimeoutMessage(bool initialAttach) => initialAttach
+        ? "The Drive File Provider helper did not respond in time. Check that the Drive service is running, then run 'drive mount attach' again."
+        : "The Drive File Provider helper did not respond in time. This mount will retry automatically.";
+
+    private static int? FileProviderStartupErrorCode(Exception exception)
+    {
+        return HostHelperFailure.FindFileProviderCode(exception);
+    }
 
     private IDomainFileSystem _fs => _runtime.FileSystem;
 
@@ -193,13 +244,25 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     /// </summary>
     private async Task ResolveErrorsAsync(CancellationToken ct)
     {
-        try
+        var failures = 0;
+        while (!ct.IsCancellationRequested)
         {
-            await _host.ResolveErrorsAsync(_domain, ct).ConfigureAwait(false);
-        }
-        catch (HostUnavailableException ex)
-        {
-            _log.LogWarning(ex, "Could not tell the system that {Domain} is reachable again.", _domain);
+            try
+            {
+                await _host.ResolveErrorsAsync(_domain, ct).ConfigureAwait(false);
+                return;
+            }
+            catch (HostTransportException ex) when (!ct.IsCancellationRequested)
+            {
+                var delay = TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, Math.Min(failures++, 5))));
+                _log.LogWarning(ex, "Could not tell the system that {Domain} is reachable again; retrying in {Delay}.", _domain, delay);
+                await Task.Delay(delay, _time, ct).ConfigureAwait(false);
+            }
+            catch (HostUnavailableException ex)
+            {
+                _log.LogWarning(ex, "Could not tell the system that {Domain} is reachable again.", _domain);
+                return;
+            }
         }
     }
 
@@ -223,6 +286,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             // The system starts asking the extension about the domain the moment it exists. An answer of "no such
             // mount" would make it back off for minutes, so the handler is in place first.
             _runtime.Server.Register(_domain, this);
+            _domainAddRequested = true;
             var path = await _host.AddDomainAsync(_domain, _context.MountName, ct).ConfigureAwait(false);
             _domainPath = Path.TrimEndingDirectorySeparator(path);
             _catalog.SavedDomainFolder = _domainPath;
@@ -328,9 +392,47 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
             return DetachResult.None;
         }
 
-        var domainPath = _domainPath ?? await _host.GetDomainPathAsync(_domain, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var domainPath = _domainPath ?? await _host.GetDomainPathAsync(_domain, cancellationToken).ConfigureAwait(false);
+            var preserved = await RemoveDomainAsync(domainPath, cancellationToken).ConfigureAwait(false);
+            return CompleteDetach(preserved);
+        }
+        catch (HostUnavailableException ex)
+        {
+            throw new IOException($"The File Provider helper could not detach domain '{_domain}'.", ex);
+        }
+    }
+
+    /// <summary>The helper may have registered the domain before the wait for its folder timed out.
+    /// Queue removal after that add even when no path came back. The helper orders mutations per domain.</summary>
+    public async Task RollbackAttachAsync(CancellationToken cancellationToken)
+    {
+        _detached = true;
+        if (!_runtime.IsStarted || !_domainAddRequested)
+        {
+            return;
+        }
+
+        try
+        {
+            var preserved = await RemoveDomainAsync(_domainPath, cancellationToken).ConfigureAwait(false);
+            CompleteDetach(preserved);
+        }
+        catch (HostUnavailableException ex)
+        {
+            throw new IOException($"The File Provider helper could not roll back domain '{_domain}'.", ex);
+        }
+    }
+
+    private async Task<string?> RemoveDomainAsync(string? domainPath, CancellationToken cancellationToken)
+    {
         RemoveLink(domainPath);
-        var preserved = await _host.RemoveDomainAsync(_domain, cancellationToken).ConfigureAwait(false);
+        return await _host.RemoveDomainAsync(_domain, cancellationToken).ConfigureAwait(false);
+    }
+
+    private DetachResult CompleteDetach(string? preserved)
+    {
         _log.LogInformation("Removed domain {Domain}.", _domain);
         if (preserved is not null)
         {

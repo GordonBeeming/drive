@@ -271,7 +271,10 @@ internal sealed class FakeDaemonClient : IDaemonClient
         return Answer($"rules.set:{mount}:{string.Join('|', rules.RootMarkers ?? [])}:{string.Join('|', rules.IgnoreGlobs ?? [])}:{rules.ColdAfterDays}{(rules.NoPullMarkers is null ? string.Empty : ":" + string.Join('|', rules.NoPullMarkers))}", Rules);
     }
 
-    public Task ResetAsync(string mount, CancellationToken cancellationToken) => Answer($"reset:{mount}", 0);
+    public Dictionary<string, string> ResetProgress { get; } = [];
+
+    public Task<string?> ResetAsync(string mount, CancellationToken cancellationToken) =>
+        Answer($"reset:{mount}", ResetProgress.GetValueOrDefault(mount));
 
     public Task RetryFailedAsync(string mount, CancellationToken cancellationToken) => Answer($"retry:{mount}", 0);
 

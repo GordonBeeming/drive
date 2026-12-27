@@ -165,6 +165,28 @@ public sealed class LaunchAgentTests
     }
 
     [Fact]
+    public async Task Install_records_the_app_bundle_resolved_from_a_stable_binary_link()
+    {
+        using var home = new TempDirectory();
+        var bundle = home.Combine("Custom Drive.app", "Contents", "Helpers");
+        var binary = Path.Combine(bundle, "drive");
+        Directory.CreateDirectory(bundle);
+        await File.WriteAllTextAsync(binary, "x");
+        var links = home.Combine("bin");
+        Directory.CreateDirectory(links);
+        var stable = Path.Combine(links, "drive");
+        File.CreateSymbolicLink(stable, binary);
+        var runner = new ScriptedRunner().Script("print", NotLoaded).Script("bootstrap", Ok);
+        var (installer, options) = Create(home, runner);
+
+        await installer.InstallAsync(new ServiceInstallRequest(stable, null), CancellationToken.None);
+
+        var plist = await File.ReadAllTextAsync(options.PlistPath);
+        Assert.Contains("<key>DRIVE_HOST_APP</key>", plist);
+        Assert.Contains($"<string>{Path.Combine(home.Root, "Custom Drive.app")}</string>", plist);
+    }
+
+    [Fact]
     public async Task Reinstall_boots_the_old_job_out_first_so_the_new_plist_takes_effect()
     {
         using var home = new TempDirectory();
@@ -189,6 +211,66 @@ public sealed class LaunchAgentTests
 
         Assert.Contains("Input/output error", ex.Message);
         Assert.Equal(3, runner.Calls.Count(c => c.StartsWith("bootstrap", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task An_explicit_uninstall_clears_a_failed_upgrade_even_without_a_plist()
+    {
+        using var home = new TempDirectory();
+        var runner = new ScriptedRunner().Script("print", NotLoaded, NotLoaded);
+        var (testService, options) = Create(home, runner);
+        var directory = home.Combine("Library", "Application Support", "drive");
+        Directory.CreateDirectory(directory);
+        var record = Path.Combine(directory, ".homebrew-handoff");
+        await File.WriteAllTextAsync(record, "present");
+        Assert.False(await testService.UninstallAsync(CancellationToken.None));
+        Assert.True(File.Exists(record));
+
+        var service = new MacOsServiceInstaller(options with { Label = ServiceDefaults.Label }, runner);
+        Assert.False(await service.UninstallAsync(CancellationToken.None));
+        Assert.False(File.Exists(record));
+    }
+
+    [Fact]
+    public async Task Manual_install_supersedes_an_older_automatic_request()
+    {
+        using var home = new TempDirectory();
+        var runner = new ScriptedRunner().Script("print", NotLoaded).Script("bootstrap", Ok);
+        var (_, options) = Create(home, runner);
+        var installer = new MacOsServiceInstaller(options with { Label = ServiceDefaults.Label }, runner);
+        var directory = home.Combine("Library", "Application Support", "drive");
+        Directory.CreateDirectory(directory);
+        var token = Guid.NewGuid().ToString("D");
+        await File.WriteAllTextAsync(Path.Combine(directory, ".homebrew-handoff"), $"501\n1.0.0\n{token}\npresent\n\n\n");
+        await installer.InstallAsync(new ServiceInstallRequest("/opt/drive", home.Combine("new")), CancellationToken.None);
+        await Assert.ThrowsAsync<ServiceInstallException>(() =>
+            installer.InstallAsync(new ServiceInstallRequest("/opt/drive", null, token), CancellationToken.None));
+        Assert.Single(runner.Calls, call => call.StartsWith("bootstrap", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Automatic_install_cannot_replay_a_consumed_or_revoked_handoff()
+    {
+        using var home = new TempDirectory();
+        var runner = new ScriptedRunner().Script("print", NotLoaded, Loaded).Script("bootstrap", Ok).Script("bootout", Ok);
+        var (_, options) = Create(home, runner);
+        options = options with { Label = ServiceDefaults.Label };
+        var installer = new MacOsServiceInstaller(options, runner);
+        var directory = home.Combine("Library", "Application Support", "drive");
+        Directory.CreateDirectory(directory);
+        var record = Path.Combine(directory, ".homebrew-handoff");
+        var token = Guid.NewGuid().ToString("D");
+        var request = new ServiceInstallRequest("/opt/drive", home.Combine("state"), token);
+        var data = $"501\n1.0.0\n{token}\npresent\n{request.StateDirectoryOverride}\n\n";
+        await File.WriteAllTextAsync(record, data);
+        await installer.InstallAsync(request, CancellationToken.None);
+        Assert.False(File.Exists(record));
+        await Assert.ThrowsAsync<ServiceInstallException>(() => installer.InstallAsync(request, CancellationToken.None));
+        await File.WriteAllTextAsync(record, data);
+        Assert.True(await installer.UninstallAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<ServiceInstallException>(() => installer.InstallAsync(request, CancellationToken.None));
+        Assert.False(File.Exists(options.PlistPath));
+        Assert.Single(runner.Calls, call => call.StartsWith("bootstrap", StringComparison.Ordinal));
     }
 
     [Fact]

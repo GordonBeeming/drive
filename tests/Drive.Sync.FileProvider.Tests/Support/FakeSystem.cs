@@ -17,6 +17,9 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _pathOfId = new(StringComparer.Ordinal) { [WireIds.Root] = string.Empty };
     private int _signals;
     private int _resolvedErrors;
+    private int _addDomainAttempts;
+    private int _removeDomainAttempts;
+    private int _addDomainFailuresRemaining;
     private readonly object _gate = new();
     private readonly string _stagingDirectory;
     private string _anchor = string.Empty;
@@ -43,6 +46,22 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
     public List<string> DomainsRemoved { get; } = [];
 
     public List<string> DisplayNames { get; } = [];
+
+    public int RemoveDomainAttempts => Volatile.Read(ref _removeDomainAttempts);
+
+    public int AddDomainAttempts => Volatile.Read(ref _addDomainAttempts);
+
+    public int AddDomainFailuresRemaining
+    {
+        get => Volatile.Read(ref _addDomainFailuresRemaining);
+        set => Volatile.Write(ref _addDomainFailuresRemaining, value);
+    }
+
+    public Exception? RemoveDomainFailure { get; set; }
+
+    public bool HangOnAddDomain { get; set; }
+
+    public bool HangOnRemoveDomain { get; set; }
 
     public List<string> Evictions { get; } = [];
 
@@ -130,18 +149,57 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
     // ---- IHostBridge ----
 
-    public Task<string> AddDomainAsync(string domain, string displayName, CancellationToken cancellationToken)
+    public async Task<string> AddDomainAsync(string domain, string displayName, CancellationToken cancellationToken)
     {
+        Interlocked.Increment(ref _addDomainAttempts);
+        if (ConsumeAddDomainFailure())
+        {
+            throw new HostTransportException("The fake helper failed to add the domain.");
+        }
+
+        if (HangOnAddDomain)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
+
         DomainsAdded.Add(domain);
         DisplayNames.Add(displayName);
         Directory.CreateDirectory(DomainPath);
-        return Task.FromResult(DomainPath);
+        return DomainPath;
     }
 
-    public Task<string?> RemoveDomainAsync(string domain, CancellationToken cancellationToken)
+    public async Task<string?> RemoveDomainAsync(string domain, CancellationToken cancellationToken)
     {
+        Interlocked.Increment(ref _removeDomainAttempts);
+        if (RemoveDomainFailure is { } failure)
+        {
+            throw failure;
+        }
+
+        if (HangOnRemoveDomain)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
+
         DomainsRemoved.Add(domain);
-        return Task.FromResult(PreservedPath);
+        return PreservedPath;
+    }
+
+    private bool ConsumeAddDomainFailure()
+    {
+        while (true)
+        {
+            var remaining = Volatile.Read(ref _addDomainFailuresRemaining);
+            if (remaining <= 0)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _addDomainFailuresRemaining, remaining - 1, remaining) == remaining)
+            {
+                return true;
+            }
+        }
     }
 
     public Task<string?> GetDomainPathAsync(string domain, CancellationToken cancellationToken) =>

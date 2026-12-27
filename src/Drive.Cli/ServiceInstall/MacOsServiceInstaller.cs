@@ -28,8 +28,55 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
     private const string Launchctl = "launchctl";
     private const int BootstrapAttempts = 3;
 
+    private string SetupDirectory => Path.Combine(options.HomeDirectory, "Library", "Application Support", "drive");
+    private string HandoffPath => Path.Combine(SetupDirectory, ".homebrew-handoff");
+
+    // Install and explicit removal must agree on the last user decision, including across CLI processes.
+    private async ValueTask<IAsyncDisposable> LockServiceAsync(CancellationToken ct)
+    {
+        try
+        {
+            return await AtomicFile.LockAsync(Path.Combine(SetupDirectory, ".service.lock"), TimeSpan.FromSeconds(10), ct)
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException ex)
+        {
+            throw new ServiceInstallException("Drive service setup is busy. Try the command again when it finishes.", ex);
+        }
+    }
+
+    private void ClearHandoff()
+    {
+        if (options.Label == ServiceDefaults.Label && File.Exists(HandoffPath) && new DirectoryInfo(SetupDirectory).LinkTarget is null)
+        {
+            File.Delete(HandoffPath);
+        }
+    }
+
+    private bool HasMatchingHandoff(ServiceInstallRequest request)
+    {
+        if (options.Label != ServiceDefaults.Label || !Guid.TryParseExact(request.HomebrewHandoff, "D", out _)
+            || !File.Exists(HandoffPath) || new FileInfo(HandoffPath).LinkTarget is not null
+            || new DirectoryInfo(SetupDirectory).LinkTarget is not null)
+        {
+            return false;
+        }
+
+        // The installer writes uid, version, attempt id, decision, state folder and reinstall receipt.
+        var fields = File.ReadAllLines(HandoffPath);
+        return fields.Length == 6 && fields[0] == options.UserId.ToString(CultureInfo.InvariantCulture)
+            && fields[2] == request.HomebrewHandoff && fields[3] == "present"
+            && fields[4] == (request.StateDirectoryOverride ?? string.Empty);
+    }
+
     public async Task InstallAsync(ServiceInstallRequest request, CancellationToken cancellationToken)
     {
+        await using var serviceLock = await LockServiceAsync(cancellationToken).ConfigureAwait(false);
+        if (request.HomebrewHandoff is not null && !HasMatchingHandoff(request))
+        {
+            throw new ServiceInstallException("The Homebrew setup request was withdrawn or replaced. The service was left unchanged.");
+        }
+
         Directory.CreateDirectory(options.LaunchAgentsDirectory);
         PrepareLog(rotate: true);
 
@@ -37,6 +84,11 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
         if (!string.IsNullOrEmpty(request.StateDirectoryOverride))
         {
             environment[DriveEnvironment.StateDirectory] = request.StateDirectoryOverride;
+        }
+
+        if (BinaryLocator.HostAppFor(request.BinaryPath) is { } hostApp)
+        {
+            environment[Drive.Sync.FileProvider.FileProviderOptions.HostAppVariable] = hostApp;
         }
 
         var plist = LaunchAgentPlist.Render(
@@ -54,10 +106,16 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
         }
 
         await BootstrapAsync(cancellationToken).ConfigureAwait(false);
+        // A successful manual install also supersedes a worker waiting with older state settings.
+        if (request.HomebrewHandoff is null || HasMatchingHandoff(request))
+        {
+            ClearHandoff();
+        }
     }
 
     public async Task<bool> UninstallAsync(CancellationToken cancellationToken)
     {
+        await using var serviceLock = await LockServiceAsync(cancellationToken).ConfigureAwait(false);
         var removedAnything = false;
         if (await IsLoadedAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -70,6 +128,10 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
             File.Delete(options.PlistPath);
             removedAnything = true;
         }
+
+        // Explicit removal supersedes a failed Homebrew upgrade, even if it left no plist.
+        // The cask keeps its handoff under the default home regardless of DRIVE_STATE_DIR.
+        ClearHandoff();
 
         return removedAnything;
     }

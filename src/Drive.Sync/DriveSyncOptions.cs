@@ -66,6 +66,9 @@ public sealed class DriveSyncOptions
     /// <summary>How often a mount whose folder is missing, or whose deletions are held, looks again.</summary>
     public TimeSpan RootRecheckInterval { get; set; } = TimeSpan.FromSeconds(10);
 
+    /// <summary>Maximum time a new attach waits for its platform view to become ready.</summary>
+    public TimeSpan InitialAttachTimeout { get; set; } = TimeSpan.FromSeconds(45);
+
     /// <summary>Whether to listen on the control socket.</summary>
     public bool EnableControlServer { get; set; } = true;
 
@@ -92,10 +95,10 @@ public sealed class DriveSyncOptions
             throw new InvalidOperationException("Concurrency and attempt limits must be at least 1.");
         }
 
-        if (BulkDeleteMinimum < 1 || RootRecheckInterval <= TimeSpan.Zero || DeleteSettlePeriod < TimeSpan.Zero)
+        if (BulkDeleteMinimum < 1 || RootRecheckInterval <= TimeSpan.Zero || DeleteSettlePeriod < TimeSpan.Zero || InitialAttachTimeout <= TimeSpan.Zero)
         {
             throw new InvalidOperationException(
-                "BulkDeleteMinimum must be at least 1, RootRecheckInterval positive and DeleteSettlePeriod not negative.");
+                "BulkDeleteMinimum must be at least 1, RootRecheckInterval and InitialAttachTimeout must be positive and DeleteSettlePeriod not negative.");
         }
 
         if (LeaseBatchSize is < 1 or > DriveLimits.LeaseBatchMax)

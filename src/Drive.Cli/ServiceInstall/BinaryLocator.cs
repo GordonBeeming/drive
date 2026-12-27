@@ -45,6 +45,31 @@ internal static class BinaryLocator
         return full;
     }
 
+    public static string? HostAppFor(string binaryPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(binaryPath);
+        var path = Path.GetFullPath(binaryPath);
+        try
+        {
+            path = File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path;
+        }
+        catch (IOException)
+        {
+            // The original path remains useful when a platform does not support final-target lookup.
+        }
+
+        var parts = path.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+        var appIndex = Array.FindIndex(parts, part => part.EndsWith(".app", StringComparison.OrdinalIgnoreCase));
+        if (appIndex < 0 || appIndex + 3 != parts.Length - 1 ||
+            !string.Equals(parts[appIndex + 1], "Contents", StringComparison.Ordinal) ||
+            parts[appIndex + 2] is not ("MacOS" or "Helpers"))
+        {
+            return null;
+        }
+
+        return Path.DirectorySeparatorChar + string.Join(Path.DirectorySeparatorChar, parts[..(appIndex + 1)]);
+    }
+
     private static bool PointsAt(string link, string target)
     {
         try

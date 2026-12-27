@@ -334,6 +334,25 @@ public interface IPlatformAdapter : IAsyncDisposable
     }
 }
 
+/// <summary>Optional startup recovery behaviour for adapters backed by a user controlled platform service.</summary>
+public interface IPlatformAdapterStartupRecovery
+{
+    /// <summary>Whether the adapter recognises this failure as one with platform-specific user guidance.</summary>
+    bool IsKnownStartupFailure(Exception exception);
+
+    /// <summary>Whether a startup error can clear without changing the mount or its data.</summary>
+    bool IsRetryableStartupFailure(Exception exception);
+
+    /// <summary>Whether a person needs to act before another retry can succeed.</summary>
+    bool IsUserActionRequired(Exception exception);
+
+    /// <summary>Actionable status text for a startup failure that is waiting for the platform or user.</summary>
+    string StartupFailureMessage(Exception exception, bool initialAttach);
+
+    /// <summary>Safe status text when a bounded request expires before a provider startup call returns.</summary>
+    string StartupTimeoutMessage(bool initialAttach);
+}
+
 /// <summary>What a detach left for the user to know about.</summary>
 /// <param name="PreservedPath">Where the platform kept changes it had not uploaded when the mount's folder went away
 /// (a File Provider domain removed with its unsynced data preserved), or null when nothing was kept.</param>
@@ -361,6 +380,13 @@ public interface IDetachableAdapter
     /// while any exist, so this must see what the adapter's own watching has not reported yet.
     /// </summary>
     Task<IReadOnlyList<string>> FindUnsyncedAsync(CancellationToken cancellationToken);
+}
+
+/// <summary>Adapter cleanup specific to an attach that never became ready.</summary>
+public interface IAttachRollbackAdapter
+{
+    /// <summary>Undoes domain creation requested during a failed attach, even if the reply never arrived.</summary>
+    Task RollbackAttachAsync(CancellationToken cancellationToken);
 }
 
 /// <summary>
