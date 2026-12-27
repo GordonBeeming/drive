@@ -385,7 +385,7 @@ public interface IDetachableAdapter
 /// <summary>Adapter cleanup specific to an attach that never became ready.</summary>
 public interface IAttachRollbackAdapter
 {
-    /// <summary>Undoes only domain state this adapter confirmed creating during the failed attach.</summary>
+    /// <summary>Undoes domain creation requested during a failed attach, even if the reply never arrived.</summary>
     Task RollbackAttachAsync(CancellationToken cancellationToken);
 }
 

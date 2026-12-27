@@ -118,7 +118,7 @@ public sealed class DomainTests(Xunit.Abstractions.ITestOutputHelper output) : I
     }
 
     [Fact]
-    public async Task A_timed_out_add_does_not_remove_an_unconfirmed_domain()
+    public async Task A_timed_out_add_queues_cleanup_before_reattach_even_without_a_folder_path()
     {
         _system.HangOnAddDomain = true;
         _system.HangOnRemoveDomain = true;
@@ -138,9 +138,9 @@ public sealed class DomainTests(Xunit.Abstractions.ITestOutputHelper output) : I
 
         Assert.Contains("run 'drive mount attach' again", failure.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("retry automatically", failure.Message, StringComparison.Ordinal);
-        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(6), $"Attach rollback took {elapsed.Elapsed}.");
+        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(10), $"Attach rollback took {elapsed.Elapsed}.");
         Assert.Empty(_daemon.GetStatus(null, null).Mounts);
-        Assert.Equal(0, _system.RemoveDomainAttempts);
+        Assert.Equal(1, _system.RemoveDomainAttempts);
         _system.HangOnAddDomain = false;
         _system.HangOnRemoveDomain = false;
         await _daemon.AttachAsync(mount.Id.ToString(), Path.Combine(_root, "first"), null, CancellationToken.None)

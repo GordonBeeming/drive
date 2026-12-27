@@ -232,6 +232,23 @@ public sealed class LaunchAgentTests
     }
 
     [Fact]
+    public async Task Manual_install_supersedes_an_older_automatic_request()
+    {
+        using var home = new TempDirectory();
+        var runner = new ScriptedRunner().Script("print", NotLoaded).Script("bootstrap", Ok);
+        var (_, options) = Create(home, runner);
+        var installer = new MacOsServiceInstaller(options with { Label = ServiceDefaults.Label }, runner);
+        var directory = home.Combine("Library", "Application Support", "drive");
+        Directory.CreateDirectory(directory);
+        var token = Guid.NewGuid().ToString("D");
+        await File.WriteAllTextAsync(Path.Combine(directory, ".homebrew-handoff"), $"501\n1.0.0\n{token}\npresent\n\n\n");
+        await installer.InstallAsync(new ServiceInstallRequest("/opt/drive", home.Combine("new")), CancellationToken.None);
+        await Assert.ThrowsAsync<ServiceInstallException>(() =>
+            installer.InstallAsync(new ServiceInstallRequest("/opt/drive", null, token), CancellationToken.None));
+        Assert.Single(runner.Calls, call => call.StartsWith("bootstrap", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Automatic_install_cannot_replay_a_consumed_or_revoked_handoff()
     {
         using var home = new TempDirectory();

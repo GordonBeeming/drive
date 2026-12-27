@@ -76,6 +76,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
     private readonly object _observeGate = new();
 
     private string? _domainPath;
+    private bool _domainAddRequested;
 
     /// <summary>
     /// Where the domain's folder was the last time this device knew. The domain outlives the daemon, and the engine reads
@@ -285,6 +286,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
             // The system starts asking the extension about the domain the moment it exists. An answer of "no such
             // mount" would make it back off for minutes, so the handler is in place first.
             _runtime.Server.Register(_domain, this);
+            _domainAddRequested = true;
             var path = await _host.AddDomainAsync(_domain, _context.MountName, ct).ConfigureAwait(false);
             _domainPath = Path.TrimEndingDirectorySeparator(path);
             _catalog.SavedDomainFolder = _domainPath;
@@ -402,11 +404,12 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
         }
     }
 
-    /// <summary>Rolls back only a domain whose add operation returned successfully for this adapter.</summary>
+    /// <summary>The helper may have registered the domain before the wait for its folder timed out.
+    /// Queue removal after that add even when no path came back. The helper orders mutations per domain.</summary>
     public async Task RollbackAttachAsync(CancellationToken cancellationToken)
     {
         _detached = true;
-        if (!_runtime.IsStarted || _domainPath is null)
+        if (!_runtime.IsStarted || !_domainAddRequested)
         {
             return;
         }

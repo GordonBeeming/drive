@@ -32,8 +32,26 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
     private string HandoffPath => Path.Combine(SetupDirectory, ".homebrew-handoff");
 
     // Install and explicit removal must agree on the last user decision, including across CLI processes.
-    private ValueTask<IAsyncDisposable> LockServiceAsync(CancellationToken ct) =>
-        AtomicFile.LockAsync(Path.Combine(SetupDirectory, ".service.lock"), TimeSpan.FromSeconds(10), ct);
+    private async ValueTask<IAsyncDisposable> LockServiceAsync(CancellationToken ct)
+    {
+        try
+        {
+            return await AtomicFile.LockAsync(Path.Combine(SetupDirectory, ".service.lock"), TimeSpan.FromSeconds(10), ct)
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException ex)
+        {
+            throw new ServiceInstallException("Drive service setup is busy. Try the command again when it finishes.", ex);
+        }
+    }
+
+    private void ClearHandoff()
+    {
+        if (options.Label == ServiceDefaults.Label && File.Exists(HandoffPath) && new DirectoryInfo(SetupDirectory).LinkTarget is null)
+        {
+            File.Delete(HandoffPath);
+        }
+    }
 
     private bool HasMatchingHandoff(ServiceInstallRequest request)
     {
@@ -88,9 +106,10 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
         }
 
         await BootstrapAsync(cancellationToken).ConfigureAwait(false);
-        if (request.HomebrewHandoff is not null && HasMatchingHandoff(request))
+        // A successful manual install also supersedes a worker waiting with older state settings.
+        if (request.HomebrewHandoff is null || HasMatchingHandoff(request))
         {
-            File.Delete(HandoffPath);
+            ClearHandoff();
         }
     }
 
@@ -112,13 +131,7 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
 
         // Explicit removal supersedes a failed Homebrew upgrade, even if it left no plist.
         // The cask keeps its handoff under the default home regardless of DRIVE_STATE_DIR.
-        if (options.Label == ServiceDefaults.Label)
-        {
-            if (File.Exists(HandoffPath) && new DirectoryInfo(SetupDirectory).LinkTarget is null)
-            {
-                File.Delete(HandoffPath);
-            }
-        }
+        ClearHandoff();
 
         return removedAnything;
     }
