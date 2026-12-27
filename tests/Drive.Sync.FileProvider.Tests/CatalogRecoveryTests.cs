@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Drive.Contracts;
 using Drive.Contracts.Nodes;
+using Drive.Sync.FileProvider.Host;
 using Drive.Sync.FileProvider.Tests.Support;
 using Drive.Sync.FileProvider.Wire;
 using Drive.Sync.Platform;
@@ -94,26 +95,171 @@ public sealed class CatalogRecoveryTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Extension_create_does_not_treat_catalog_full_as_a_duplicate_name()
+    public async Task Non_full_catalog_error_leaves_the_folder_unsettled_and_polling_continues()
     {
-        const string name = "new-folder";
-        BlockCatalogWrites("INSERT INTO items ");
-        var request = new WireRequest { Op = WireOps.Create, Parent = WireIds.Root, Name = name, Kind = WireKinds.Dir };
+        var failOnce = 1;
+        _adapter.CatalogForTest.BeforeWrite = sql =>
+        {
+            if (sql.StartsWith("INSERT INTO items ", StringComparison.Ordinal) && Interlocked.Exchange(ref failOnce, 0) == 1)
+            {
+                throw new SqliteException("database is busy", 5);
+            }
+        };
 
-        var error = await Assert.ThrowsAsync<SqliteException>(() => _adapter.HandleAsync(request, Stream.Null, CancellationToken.None));
-        Assert.Equal(13, error.SqliteErrorCode);
+        File.WriteAllText(_system.FullPath("first.txt"), "first");
+        File.WriteAllText(_system.FullPath("second.txt"), "second");
+
+        await Wait.UntilAsync(() => _sink.Has(LocalEventKind.Created, "first.txt") && _sink.Has(LocalEventKind.Created, "second.txt"),
+            "the poll to register both files after one save failed");
+        Assert.Equal(0, Volatile.Read(ref failOnce));
+        Assert.Empty(_sink.Pressure);
+    }
+
+    [Theory]
+    [InlineData(WireOps.Create)]
+    [InlineData(WireOps.Modify)]
+    public async Task Rejected_extension_write_cleans_up_its_payload_and_wakes_the_system_after_recovery(string operation)
+    {
+        const string name = "new.txt";
+        byte[] content = [1, 2, 3];
+        await Wait.UntilAsync(() => _system.ResolvedErrors == 1, "the startup recovery signal");
+        var probeWrites = 0;
+        var hostAttempts = 0;
+        _system.BeforeResolveErrors = () =>
+        {
+            if (Interlocked.Increment(ref hostAttempts) == 1)
+            {
+                throw new HostUnavailableException("The system could not resolve errors yet.");
+            }
+        };
+        Volatile.Write(ref _diskFull, 1);
+        _adapter.CatalogForTest.BeforeWrite = sql =>
+        {
+            var isSequenceWrite = sql.StartsWith("INSERT INTO meta ", StringComparison.Ordinal);
+            // The first staging attempt reaches the item save. Subsequent probe writes also fail until space is freed.
+            if (Volatile.Read(ref _diskFull) == 1 && (sql.StartsWith("INSERT INTO items ", StringComparison.Ordinal)
+                || (Volatile.Read(ref _writeFailures) > 0 && isSequenceWrite)))
+            {
+                Interlocked.Increment(ref _writeFailures);
+                throw new SqliteException("database or disk is full", 13);
+            }
+
+            if (Volatile.Read(ref _diskFull) == 0 && isSequenceWrite)
+            {
+                Interlocked.Increment(ref probeWrites);
+            }
+        };
+        var request = new WireRequest
+        {
+            Op = operation,
+            Item = "removed-item",
+            Parent = WireIds.Root,
+            Name = name,
+            Kind = WireKinds.File,
+            Fields = [WireFields.Contents],
+        };
+
+        using (var payload = new MemoryStream(content))
+        {
+            var rejected = await _adapter.HandleAsync(request, payload, CancellationToken.None);
+            try
+            {
+                Assert.Equal(WireErrorCodes.Unavailable, rejected.Header.Error?.Code);
+            }
+            finally
+            {
+                rejected.Finished?.Invoke();
+            }
+        }
+
         Assert.Null(_adapter.CatalogForTest.FindByPath(name));
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(_root, "state", "staging")));
+        await Wait.UntilAsync(() => Volatile.Read(ref _writeFailures) >= 3, "the extension recovery probe to retry");
+        AssertReportedDiskFull("file provider extension writes");
+        Assert.Equal(1, _system.ResolvedErrors);
 
         Volatile.Write(ref _diskFull, 0);
-        var reply = await _adapter.HandleAsync(request, Stream.Null, CancellationToken.None);
+        await Wait.UntilAsync(() => _system.ResolvedErrors == 2, "the disk recovery signal");
+        AssertReportedDiskFull("file provider extension writes");
+        Assert.Equal(2, Volatile.Read(ref hostAttempts));
+        Assert.Equal(1, Volatile.Read(ref probeWrites));
+
+        using var retryPayload = new MemoryStream(content);
+        var reply = await _adapter.HandleAsync(request, retryPayload, CancellationToken.None);
         try
         {
             Assert.True(reply.Header.Ok, reply.Header.Error?.Message);
+            var staged = Assert.IsType<string>(_adapter.CatalogForTest.FindByPath(name)?.StagedPath);
+            Assert.Equal(content, File.ReadAllBytes(staged));
+            Assert.Equal(2, _system.ResolvedErrors);
         }
         finally
         {
             reply.Finished?.Invoke();
         }
+
+        await AssertDiskPressureClearedAsync("file provider extension writes");
+    }
+
+    [Fact]
+    public async Task Small_catalog_write_keeps_pressure_and_throttles_signals_until_the_request_expires()
+    {
+        const string name = "large.txt";
+        var request = new WireRequest { Op = WireOps.Create, Name = name, Parent = WireIds.Root, Kind = WireKinds.File };
+        await Wait.UntilAsync(() => _system.ResolvedErrors == 1, "the startup recovery signal");
+        BlockCatalogWrites("INSERT INTO items ");
+
+        async Task RejectWriteAsync()
+        {
+            using var payload = new MemoryStream([1, 2, 3]);
+            var reply = await _adapter.HandleAsync(request, payload, CancellationToken.None);
+            try
+            {
+                Assert.Equal(WireErrorCodes.Unavailable, reply.Header.Error?.Code);
+            }
+            finally
+            {
+                reply.Finished?.Invoke();
+            }
+        }
+
+        await RejectWriteAsync();
+        await Wait.UntilAsync(() => _system.ResolvedErrors == 2, "the first recovery signal after the small meta write");
+        await RejectWriteAsync();
+        await Wait.UntilAsync(() => _system.ResolvedErrors == 3, "a later recovery signal after backoff");
+        await RejectWriteAsync();
+        await Task.Delay(TimeSpan.FromMilliseconds(150));
+        Assert.Equal(3, _system.ResolvedErrors);
+        AssertReportedDiskFull("file provider extension writes");
+
+        Volatile.Write(ref _diskFull, 0);
+        var unrelated = await _adapter.HandleAsync(
+            new WireRequest { Op = WireOps.Create, Name = "other", Parent = WireIds.Root, Kind = WireKinds.Dir },
+            Stream.Null, CancellationToken.None);
+        try
+        {
+            Assert.True(unrelated.Header.Ok);
+        }
+        finally
+        {
+            unrelated.Finished?.Invoke();
+        }
+
+        AssertReportedDiskFull("file provider extension writes");
+
+        // The latest delivery must be signaled even after a gap longer than the abandonment window.
+        _clock.Advance(TimeSpan.FromMinutes(6));
+        await Wait.UntilAsync(() => _system.ResolvedErrors == 4, "the recovery signal for the latest delivery");
+        AssertReportedDiskFull("file provider extension writes");
+
+        // A caller may then leave or cancel the rejected operation without telling the daemon.
+        await Wait.UntilAsync(() =>
+        {
+            _clock.Advance(TimeSpan.FromMinutes(6));
+            return _sink.Pressure.Count == 2;
+        }, "the signaled request's retry window to expire");
+        await AssertDiskPressureClearedAsync("file provider extension writes");
+        Assert.Equal(4, _system.ResolvedErrors);
     }
 
     private void AssertReportedDiskFull(string operation)
@@ -164,11 +310,13 @@ public sealed class CatalogRecoveryTests : IAsyncLifetime
 
     private sealed class RecoveryClock : TimeProvider
     {
-        private int _expired;
+        private long _offsetTicks;
 
-        public void ExpireStagedFiles() => Volatile.Write(ref _expired, 1);
+        public void Advance(TimeSpan amount) => Interlocked.Add(ref _offsetTicks, amount.Ticks);
 
-        public override DateTimeOffset GetUtcNow() => base.GetUtcNow().AddHours(Volatile.Read(ref _expired));
+        public void ExpireStagedFiles() => Advance(TimeSpan.FromHours(1));
+
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow().AddTicks(Interlocked.Read(ref _offsetTicks));
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
             base.CreateTimer(callback, state, dueTime == TimeSpan.FromSeconds(30) ? TimeSpan.FromMilliseconds(50) : dueTime, period);

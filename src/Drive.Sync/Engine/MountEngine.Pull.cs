@@ -885,13 +885,22 @@ internal sealed partial class MountEngine
                 0)));
         var depth = Store.CountTransfers(MountId, TransferState.Queued) + Store.CountTransfers(MountId, TransferState.Running);
         var cursor = Store.GetAttachment(MountId)?.Cursor ?? 0;
-        var diskFull = HasDiskPressure();
+        var state = _state;
         var error = _error;
-        if (diskFull)
+        if (state is not ("error" or "stopping") && HasDiskPressure())
         {
-            error = error is null ? DiskFullMessage : $"{DiskFullMessage} {error}";
+            if (state == "paused")
+            {
+                error = $"The local disk is full. Free disk space. Deletions still require confirmation. {error}";
+            }
+            else
+            {
+                state = "disk-full";
+                error = error is null ? DiskFullMessage : $"{DiskFullMessage} {error}";
+            }
         }
-        return new MountStatus(MountId, MountName, LocalPath, diskFull ? "disk-full" : _state, error, cursor, depth, states, failed)
+
+        return new MountStatus(MountId, MountName, LocalPath, state, error, cursor, depth, states, failed)
         {
             StartupScan = _startupScan?.Progress,
         };

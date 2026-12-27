@@ -228,6 +228,150 @@ public sealed partial class FileProviderAdapter
         }
     }
 
+    private static readonly TimeSpan ExtensionRetryWindow = TimeSpan.FromMinutes(5);
+    private readonly object _extensionRecoveryGate = new();
+    private readonly Dictionary<ExtensionWriteKey, ExtensionDiskFailure> _extensionDiskFailures = [];
+    private long _extensionFailureGeneration;
+    private Exception? _extensionDiskError;
+
+    private readonly record struct ExtensionWriteKey(string Operation, string? Item, string? Parent, string? Name, bool HasContents);
+    private sealed class ExtensionDiskFailure(long generation)
+    {
+        public long Generation { get; } = generation;
+        public long? ExpiresAt { get; set; }
+    }
+
+    // Only the poll loop changes the wakeup schedule. Request handling updates the pending writes under the gate.
+    private sealed class ExtensionWakeup
+    {
+        public bool Reported { get; set; }
+        public bool Warned { get; set; }
+        public bool CanWrite { get; set; }
+        public long NotBefore { get; set; }
+        public long SignaledGeneration { get; set; }
+        public int DelaySeconds { get; set; } = 1;
+
+        public void Reset()
+        {
+            Reported = Warned = CanWrite = false;
+            NotBefore = SignaledGeneration = 0;
+            DelaySeconds = 1;
+        }
+    }
+
+    private ExtensionDiskFailure? GetExtensionDiskFailure(ExtensionWriteKey key)
+    {
+        lock (_extensionRecoveryGate)
+        {
+            return _extensionDiskFailures.GetValueOrDefault(key);
+        }
+    }
+
+    private void NoteExtensionDiskFailure(ExtensionWriteKey key, Exception error)
+    {
+        lock (_extensionRecoveryGate)
+        {
+            _extensionDiskFailures[key] = new ExtensionDiskFailure(++_extensionFailureGeneration);
+            _extensionDiskError = error;
+        }
+    }
+
+    private void FinishExtensionDiskFailure(ExtensionWriteKey key, ExtensionDiskFailure failure)
+    {
+        lock (_extensionRecoveryGate)
+        {
+            if (ReferenceEquals(_extensionDiskFailures.GetValueOrDefault(key), failure))
+            {
+                _extensionDiskFailures.Remove(key);
+            }
+        }
+    }
+
+    private async Task RecoverExtensionWritesAsync(ILocalEventSink sink, ExtensionWakeup wakeup, CancellationToken ct)
+    {
+        const string operation = "file provider extension writes";
+        Exception? failure;
+        long generation;
+        var now = NowMs;
+        lock (_extensionRecoveryGate)
+        {
+            // macOS can abandon a request. Keep pressure only while a delivery is still recent.
+            foreach (var expired in _extensionDiskFailures.Where(f => f.Value.ExpiresAt <= now).Select(f => f.Key).ToArray())
+            {
+                _extensionDiskFailures.Remove(expired);
+            }
+
+            if (_extensionDiskFailures.Count == 0)
+            {
+                _extensionDiskError = null;
+            }
+
+            failure = _extensionDiskError;
+            generation = _extensionFailureGeneration;
+        }
+
+        if (failure is null)
+        {
+            if (wakeup.Reported)
+            {
+                wakeup.Reset();
+                sink.ReportDiskPressure(operation, null);
+            }
+
+            return;
+        }
+
+        if (!wakeup.Reported)
+        {
+            wakeup.Reported = true;
+            sink.ReportDiskPressure(operation, failure);
+        }
+
+        if (generation == wakeup.SignaledGeneration || now < wakeup.NotBefore)
+        {
+            return;
+        }
+
+        wakeup.NotBefore = now + wakeup.DelaySeconds * 1000L;
+        wakeup.DelaySeconds = Math.Min(wakeup.DelaySeconds * 2, 30);
+        try
+        {
+            if (!wakeup.CanWrite)
+            {
+                // This only gates signaling macOS. The original write stays pending until it is replayed.
+                _catalog.NextSeq();
+                wakeup.CanWrite = true;
+            }
+
+            await _host.ResolveErrorsAsync(_domain, ct).ConfigureAwait(false);
+            wakeup.SignaledGeneration = generation;
+            var expiresAt = NowMs + (long)ExtensionRetryWindow.TotalMilliseconds;
+            lock (_extensionRecoveryGate)
+            {
+                // Never expire a request until macOS has been told it can try again.
+                foreach (var pending in _extensionDiskFailures.Values)
+                {
+                    if (pending.Generation <= generation)
+                    {
+                        pending.ExpiresAt ??= expiresAt;
+                    }
+                }
+            }
+
+
+            wakeup.Warned = false;
+        }
+        catch (Exception ex) when (ex is SqliteException or HostUnavailableException || DiskPressure.IsFull(ex))
+        {
+            // Full already has a mount warning. Log other failures once until a signal succeeds.
+            if (!DiskPressure.IsFull(ex) && !wakeup.Warned)
+            {
+                wakeup.Warned = true;
+                _log.LogWarning(ex, "Could not wake the system to retry writes for {Domain}.", _domain);
+            }
+        }
+    }
+
     /// <summary>
     /// Looks at every tracked file's size and modification time. Reading them is cheap and always current, so an
     /// edit is found within one pass however late (or never) the file system event for it arrives.
@@ -236,6 +380,7 @@ public sealed partial class FileProviderAdapter
     {
         const string operation = "file provider scan";
         var diskFull = false;
+        var extensionWakeup = new ExtensionWakeup();
         try
         {
             while (!ct.IsCancellationRequested)
@@ -244,6 +389,7 @@ public sealed partial class FileProviderAdapter
                 var floor = _options.PollInterval.TotalSeconds;
                 var seconds = Math.Min(Math.Max(_tracked.Count / 5000.0, floor), Math.Max(10, floor));
                 await Task.Delay(TimeSpan.FromSeconds(seconds), _time, ct).ConfigureAwait(false);
+                await RecoverExtensionWritesAsync(sink, extensionWakeup, ct).ConfigureAwait(false);
                 try
                 {
                     await PollOnceAsync(sink, ct).ConfigureAwait(false);
@@ -412,6 +558,11 @@ public sealed partial class FileProviderAdapter
                 {
                     // Not registered: a file that cannot be read cannot be told from a new one. The folder is read again.
                     NoteUnreadable(childPath, ex);
+                    settled = false;
+                }
+                catch (SqliteException ex) when (!DiskPressure.IsFull(ex))
+                {
+                    _log.LogWarning(ex, "Could not register {Path} during a folder scan; the scan will retry it.", childPath);
                     settled = false;
                 }
             }

@@ -268,7 +268,8 @@ internal sealed partial class MountEngine
                 }
                 catch (Exception ex)
                 {
-                    await FinishExceptionAsync(state, transfer, ex, token).ConfigureAwait(false);
+                    // A sibling can cancel the parallel body while this claim still needs to be released.
+                    await FinishExceptionAsync(state, transfer, ex, ct).ConfigureAwait(false);
                 }
             }).ConfigureAwait(false);
 

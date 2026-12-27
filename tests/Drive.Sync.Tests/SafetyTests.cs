@@ -147,6 +147,11 @@ public sealed class SafetyTests : IAsyncLifetime
         await _a.StartDaemonAsync(createRoot: false);
 
         await TestDevice.EventuallyAsync(() => StatusOf(_a).State == "error", "the mount to report its missing folder");
+        var engine = _a.Daemon.EngineFor("work");
+        engine.ReportDiskPressure("scan", new IOException("Disk full"));
+        Assert.Equal("error", StatusOf(_a).State);
+        Assert.DoesNotContain("resume automatically", StatusOf(_a).Error, StringComparison.Ordinal);
+        engine.ReportDiskPressure("scan", null);
         Assert.Contains("missing", StatusOf(_a).Error, StringComparison.Ordinal);
         Assert.False(Directory.Exists(_a.Root));
         Assert.Equal(0, Volatile.Read(ref _deletes));
@@ -199,6 +204,14 @@ public sealed class SafetyTests : IAsyncLifetime
         File.Delete(_a.PathOf("top.txt"));
 
         await TestDevice.EventuallyAsync(() => StatusOf(_a).State == "paused", "the deletions to be held");
+        var engine = _a.Daemon.EngineFor("work");
+        engine.ReportDiskPressure("scan", new IOException("Disk full"));
+        var paused = StatusOf(_a);
+        Assert.Equal("paused", paused.State);
+        Assert.Contains("disk is full", paused.Error, StringComparison.Ordinal);
+        Assert.Contains("confirm-deletes work", paused.Error, StringComparison.Ordinal);
+        engine.ReportDiskPressure("scan", null);
+        Assert.Equal("paused", StatusOf(_a).State);
         Assert.Contains("confirm-deletes work", StatusOf(_a).Error, StringComparison.Ordinal);
         Assert.Equal(0, Volatile.Read(ref _deletes));
         Assert.Equal(1, VersionOf("docs/one.txt"));
