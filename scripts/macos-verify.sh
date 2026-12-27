@@ -8,10 +8,11 @@ if [[ $# -ne 1 ]]; then
   exit 64
 fi
 dmg="$1"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # shellcheck source=macos-verify-lib.sh
 # shellcheck source-path=SCRIPTDIR
-source "$(dirname "${BASH_SOURCE[0]}")/macos-verify-lib.sh"
+source "$here/macos-verify-lib.sh"
 
 work="$(mktemp -d)"
 mount_point="$work/mount"
@@ -27,6 +28,12 @@ xcrun stapler validate "$dmg"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
 
 hdiutil attach "$dmg" -nobrowse -noautoopen -mountpoint "$mount_point" > /dev/null
+setup="$mount_point/drive-homebrew-setup.sh"
+if [[ ! -f "$setup" || -L "$setup" || ! -x "$setup" ]] ||
+   ! cmp -s "$here/drive-homebrew-setup.sh" "$setup" || ! /bin/bash -n "$setup"; then
+  echo "verify: the DMG is missing the expected executable Homebrew setup helper" >&2
+  exit 1
+fi
 ditto "$mount_point/Drive.app" "$work/Drive.app"
 app="$work/Drive.app"
 
@@ -37,7 +44,7 @@ codesign --verify --deep --strict --verbose=2 "$app"
 xcrun stapler validate "$app"
 spctl --assess --type execute --verbose=2 "$app"
 
-"$(dirname "${BASH_SOURCE[0]}")/macos-check-entitlements.sh" "$app"
+"$here/macos-check-entitlements.sh" "$app"
 
 cli="$app/Contents/Helpers/drive"
 archs="$(lipo -archs "$cli")"

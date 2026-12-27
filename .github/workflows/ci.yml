@@ -79,6 +79,18 @@ jobs:
           scripts/tests/verify-lib.test.sh
           scripts/tests/check-entitlements.test.sh
           scripts/tests/macos-bundle.test.sh
+          scripts/tests/drive-homebrew-setup.test.sh
+
+      - name: Check the rendered Homebrew cask
+        env:
+          HOMEBREW_NO_SUDO: "1"
+        run: scripts/tests/render-cask.test.sh </dev/null
+
+      - name: Check the Homebrew cask lifecycle
+        env:
+          DRIVE_HOMEBREW_CI: "1"
+          HOMEBREW_NO_SUDO: "1"
+        run: scripts/tests/homebrew-lifecycle.test.sh </dev/null
 
       - name: Detect the Xcode project
         id: macos

@@ -148,4 +148,22 @@ verify_in "$work/plain/Drive.app"
 assert_eq "verify: a library without the hardened runtime fails" 1 "$code"
 assert_contains "verify: says the runtime flag is missing" "$out" "hardened runtime"
 
+# --- Staging the release image ---------------------------------------------------------------------------
+cat > "$work/bin/hdiutil" <<'FAKE'
+#!/bin/bash
+set -eu
+[[ $# -eq 9 && "$1 $2 $3 $4 $6 $7 $8" == 'create -volname Drive -srcfolder -ov -format UDZO' ]]
+cp -pR "$5" "$9"
+FAKE
+chmod +x "$work/bin/hdiutil"
+PATH="$work/bin:$PATH" "$here/../macos-make-dmg.sh" "$work/with/Drive.app" "$work/test.dmg"
+assert_eq "dmg: staging passes" 0 "$?"
+assert_eq "dmg: setup helper is beside the app" yes "$([[ -x "$work/test.dmg/drive-homebrew-setup.sh" ]] && echo yes || echo no)"
+cmp -s "$here/../drive-homebrew-setup.sh" "$work/test.dmg/drive-homebrew-setup.sh"
+assert_eq "dmg: ships the expected helper contents" 0 "$?"
+assert_eq "dmg: app resources exclude the setup helper" no \
+  "$([[ -e "$work/test.dmg/Drive.app/Contents/Helpers/drive-homebrew-setup.sh" ]] && echo yes || echo no)"
+codesign --verify --strict "$work/test.dmg/Drive.app" 2>/dev/null
+assert_eq "dmg: app signature still verifies" 0 "$?"
+
 finish

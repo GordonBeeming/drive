@@ -13,19 +13,15 @@ This is for someone who has an account on a Drive server and wants their files i
 ```sh
 brew install --cask gordonbeeming/tap/drive
 drive login --api https://drive.example.com
-drive service install
 ```
 
-`drive login` asks for your email and password and registers this Mac as a device. It needs `--api` the first time; after a successful sign-in the address is remembered. `drive service install` installs the background sync service for your user and starts it. It is safe to repeat.
+Homebrew sets up Drive for your macOS account. It registers the Finder extension and starts the sync service, which waits for you to sign in. Choose an applications folder you can write to. Drive's setup runs as your user and doesn't need an administrator password.
 
-Then turn on the Finder integration: open System Settings, go to General, Login Items & Extensions, find File Providers and enable Drive.
+`drive login` asks for your email and password and registers this Mac as a device. Drive remembers the server address after the first successful sign-in.
 
-Check where you are at any point:
+If macOS asks you to allow Drive, open System Settings, General, Login Items & Extensions, File Providers and enable Drive. Run `drive status` to check the service and account. Drive appears in Finder after you attach a mount.
 
-```sh
-drive whoami
-drive status
-```
+If you installed from the DMG yourself, copy Drive.app into Applications and run `/Applications/Drive.app/Contents/Helpers/drive service install` once. Use that same full path to the CLI for login and the remaining commands if `drive` isn't on your path.
 
 ## Create a mount and attach it
 
@@ -44,7 +40,20 @@ On macOS the files of an attached mount live in `~/Library/CloudStorage/Drive-<m
 
 ## Upgrading the sync service
 
-Update the CLI and the service together. On first start the service upgrades the local state database from version 8 to 9 to record the sizes of pending edits. Older services cannot open the upgraded database. If you need to recover, use a compatible service and keep the current database so you preserve pending work.
+```sh
+brew upgrade --cask gordonbeeming/tap/drive
+drive status
+```
+
+Homebrew replaces the app and CLI together. On a Mac with the service installed, Drive registers the new extension and restarts the service. Existing mounts can show `starting` while they catch up. Check that they reach `ready`. If you never installed the service on an older version, upgrading leaves it off.
+
+The first upgrade from 0.0.7 or earlier still runs the old cask's removal instructions. Those can request extra permissions on some Homebrew versions and can remove the service definition before the new installer sees it. For that first upgrade, use `HOMEBREW_NO_SUDO=1 brew upgrade --cask gordonbeeming/tap/drive` to refuse elevation. Drive checks for the service log in the default state folder on that transition. If you previously removed the service but kept its log, use `drive service uninstall` to turn it off again. If your old service used a custom state folder, see the recovery instructions below.
+
+The first start of 0.0.7 upgrades the local database from version 8 to 9. Earlier services cannot open that database. Keep the current database and use a compatible service so you preserve pending edits.
+
+### Recovering from an interrupted upgrade
+
+If your service uses a custom `DRIVE_STATE_DIR`, keep the full path handy before reinstalling. The new cask passes that path between its removal and installation steps during the same Homebrew invocation. An older cask can lose that setting during removal. If Homebrew couldn't finish replacing the app, check `brew list --cask --versions drive`. If necessary, run `brew reinstall --cask gordonbeeming/tap/drive`. Once the app is present, `drive service install` restores a missing service. For a custom state folder, use `DRIVE_STATE_DIR="/path/to/your/existing/state" drive service install` with the original folder. Don't reset your mounts. If an existing mount reports that File Provider needs permission, enable Drive in System Settings. The service retries automatically. If a first attachment timed out, repeat the attach command after enabling Drive.
 
 ## How much is local?
 
