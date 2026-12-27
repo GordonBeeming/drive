@@ -268,8 +268,11 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
         return Task.CompletedTask;
     }
 
+    public Action? BeforeResolveErrors { get; set; }
+
     public Task ResolveErrorsAsync(string domain, CancellationToken cancellationToken)
     {
+        BeforeResolveErrors?.Invoke();
         Interlocked.Increment(ref _resolvedErrors);
         return Task.CompletedTask;
     }

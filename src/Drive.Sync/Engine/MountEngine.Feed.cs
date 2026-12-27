@@ -159,6 +159,7 @@ internal sealed partial class MountEngine
                 var started = Stopwatch.GetTimestamp();
                 var page = await Api.GetChangesAsync(MountId, Cursor, DriveLimits.PageSize, ct).ConfigureAwait(false);
                 await ApplyPageAsync(page, ct).ConfigureAwait(false);
+                ClearDiskPressure("feed");
                 failures = 0;
                 if (deferredPath is not null)
                 {
@@ -185,6 +186,11 @@ internal sealed partial class MountEngine
             {
                 _log.LogInformation("The change feed cannot continue from the stored position; listing the tree again.");
                 await RelistWithBackoffAsync(ct).ConfigureAwait(false);
+                ClearDiskPressure("feed");
+            }
+            catch (Exception ex) when (DiskPressure.IsFull(ex))
+            {
+                await WaitForDiskAsync("feed", ex, ct).ConfigureAwait(false);
             }
             catch (LocalContentUnreadableException ex)
             {
@@ -716,17 +722,26 @@ internal sealed partial class MountEngine
                 // The lease went while an upload was being prepared. Written on the row, so the upload (and a restart of
                 // it) knows before it declares that this edit was made without the lease. A newer version is kept on its
                 // own: the upload's completion rewrites the row, and must still find it.
-                Store.SetState(MountId, row.NodeId, NodeState.Uploading, LeaseLostMarker);
-                if (newer is not null && newer.Number > (Store.GetRemoteNewer(MountId, row.NodeId)?.Number ?? 0))
+                Store.InTransaction(() =>
                 {
-                    Store.SetRemoteNewer(MountId, row.NodeId, newer);
-                }
+                    Store.SetState(MountId, row.NodeId, NodeState.Uploading, LeaseLostMarker);
+                    if (newer is not null && newer.Number > (Store.GetRemoteNewer(MountId, row.NodeId)?.Number ?? 0))
+                    {
+                        Store.SetRemoteNewer(MountId, row.NodeId, newer);
+                    }
+                });
 
                 return;
 
             case NodeState.Conflict:
                 // A conflict is already being handled.
                 return;
+        }
+
+        if (Store.GetRemoteNewer(MountId, row.NodeId) is { } pending
+            && pending.Number > row.VersionNumber && pending.Number > (newer?.Number ?? 0))
+        {
+            newer = pending;
         }
 
         var path = PathOf(row);
@@ -763,6 +778,7 @@ internal sealed partial class MountEngine
                 Store.InTransaction(() =>
                 {
                     Store.SetContent(MountId, row.NodeId, NodeState.Hot, newer.Id, newer.Number, newer.Hash, newer.Size, _ctx.NowMs);
+                    Store.SetRemoteNewer(MountId, row.NodeId, null);
                     Store.ReplaceChunks(MountId, row.NodeId, ToRefs(chunks));
                     Store.DeleteQueuedTransfers(MountId, row.NodeId, TransferKind.Upload);
                 });
@@ -770,7 +786,10 @@ internal sealed partial class MountEngine
                 return;
             }
 
-            dirty = row.VersionNumber == 0 || chunks.Hash != row.Hash;
+            // Eviction checks the adapter's clean record. Refresh it for a touch only if the exact
+            // generation we hashed is still there. A later save must survive as a conflict copy.
+            dirty = row.VersionNumber == 0 || chunks.Hash != row.Hash
+                || !await _adapter.MarkCleanAsync(path, chunks.Hash, generation, ct).ConfigureAwait(false);
         }
 
         if (!dirty)
@@ -799,6 +818,7 @@ internal sealed partial class MountEngine
         {
             Store.SetState(MountId, row.NodeId, NodeState.Placeholder);
             Store.ReplaceChunks(MountId, row.NodeId, []);
+            Store.SetRemoteNewer(MountId, row.NodeId, null);
             if (newer is not null)
             {
                 Store.SetServerVersion(MountId, row.NodeId, newer.Id, newer.Number, newer.Hash, newer.Size);
@@ -882,7 +902,7 @@ internal sealed partial class MountEngine
                 {
                     await _adapter.MoveAsync(oldPath, newPath, ct).ConfigureAwait(false);
                 }
-                catch (IOException ex)
+                catch (IOException ex) when (!DiskPressure.IsFull(ex))
                 {
                     _log.LogWarning(ex, "Could not move {Path} into the ignored {NewPath}; leaving it where it is.", oldPath, newPath);
                 }

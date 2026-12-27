@@ -88,9 +88,21 @@ internal sealed class StateStore : IDisposable
                 Execute("COMMIT");
                 return result;
             }
-            catch
+            catch (Exception error)
             {
-                Execute("ROLLBACK");
+                try
+                {
+                    // SQLite may already have rolled back the whole transaction.
+                    if (SQLitePCL.raw.sqlite3_get_autocommit(_db.Handle) == 0)
+                    {
+                        Execute("ROLLBACK");
+                    }
+                }
+                catch (Exception rollbackError)
+                {
+                    error.Data["SQLite rollback failure"] = rollbackError;
+                }
+
                 throw;
             }
             finally
@@ -942,6 +954,38 @@ internal sealed class StateStore : IDisposable
         }
     }
 
+    /// <summary>Releases a claim without changing its retry schedule, generation or upload journal.</summary>
+    internal void RequeueRunning(long id)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE transfers SET state = 0 WHERE id = @i AND state = 1", ("i", id));
+        }
+    }
+
+    /// <summary>Finds claimed IDs that have since been removed from the queue.</summary>
+    internal IReadOnlyList<long> MissingTransfers(IReadOnlyList<long> ids)
+    {
+        const int batchSize = 500;
+        var missing = ids.ToHashSet();
+        lock (_gate)
+        {
+            foreach (var batch in ids.Chunk(batchSize))
+            {
+                var parameters = batch.Select((id, index) => ($"id{index}", (object?)id)).ToArray();
+                var placeholders = string.Join(", ", parameters.Select(parameter => "@" + parameter.Item1));
+                using var command = Command($"SELECT id FROM transfers WHERE id IN ({placeholders})", parameters);
+                using var reader = command.ExecuteReader();
+                while (reader.Read())
+                {
+                    missing.Remove(reader.GetInt64(0));
+                }
+            }
+        }
+
+        return missing.ToArray();
+    }
+
     /// <summary>Puts a transfer back in the queue to run again at <paramref name="notBeforeMs"/>.</summary>
     public void Retry(TransferRow transfer, long notBeforeMs, bool countAttempt, string? error)
     {
@@ -1208,8 +1252,34 @@ internal sealed class StateStore : IDisposable
         return cmd;
     }
 
+    internal long GetPageCount()
+    {
+        lock (_gate)
+        {
+            return ScalarLong("PRAGMA page_count");
+        }
+    }
+
+    internal long SetMaxPageCount(long pages)
+    {
+        lock (_gate)
+        {
+            return ScalarLong("PRAGMA max_page_count = " + pages.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
+    /// <summary>Test seam for failing a write on this connection, without filling the host disk.</summary>
+    internal Action<string>? BeforeWrite { get; set; }
+
     private void Execute(string sql, params (string Name, object? Value)[] args)
     {
+        if (BeforeWrite is { } beforeWrite
+            && sql is not ("BEGIN IMMEDIATE" or "ROLLBACK")
+            && !sql.StartsWith("PRAGMA ", StringComparison.Ordinal))
+        {
+            beforeWrite(sql);
+        }
+
         using var cmd = Command(sql, args);
         cmd.ExecuteNonQuery();
     }

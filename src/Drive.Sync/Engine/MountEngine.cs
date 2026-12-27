@@ -200,9 +200,13 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     {
         try
         {
-            Store.BackfillNameKeys(MountId);
-            Store.RecoverAfterRestart(MountId);
-            BackfillUnshown();
+            await RetryDiskAsync("restore the queue", () =>
+            {
+                Store.BackfillNameKeys(MountId);
+                Store.RecoverAfterRestart(MountId);
+                BackfillUnshown();
+                return Task.CompletedTask;
+            }, ct).ConfigureAwait(false);
 
             // Nothing is read from the local tree until the adapter vouches for it: a missing or replaced root would
             // otherwise look like the user deleting everything.
@@ -383,7 +387,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
         {
             try
             {
-                await step(ct).ConfigureAwait(false);
+                await RetryDiskAsync(what, () => step(ct), ct).ConfigureAwait(false);
                 return;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested && !Failure.IsPermanent(ex))

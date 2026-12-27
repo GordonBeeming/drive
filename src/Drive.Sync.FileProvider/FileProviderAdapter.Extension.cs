@@ -1,5 +1,6 @@
 using System.Net.Sockets;
 using Drive.Contracts;
+using Drive.Sync.Engine;
 using Drive.Sync.FileProvider.Catalog;
 using Drive.Sync.FileProvider.Wire;
 using Drive.Sync.Platform;
@@ -73,9 +74,13 @@ public sealed partial class FileProviderAdapter
             request.Name = NameForms.Composed(incoming);
         }
 
+        var tracksWrite = request.Op is WireOps.Create or WireOps.Modify;
+        var key = new ExtensionWriteKey(request.Op, request.Item, request.Parent, request.Name,
+            request.Fields?.Contains(WireFields.Contents, StringComparer.Ordinal) == true);
+        var failure = tracksWrite ? GetExtensionDiskFailure(key) : null;
         try
         {
-            return request.Op switch
+            var reply = request.Op switch
             {
                 WireOps.Hello => ExtensionReply.Of(new WireReply { Id = request.Id, Anchor = CurrentAnchor() }),
                 WireOps.Stat => Stat(request),
@@ -87,13 +92,33 @@ public sealed partial class FileProviderAdapter
                 WireOps.Changes => Changes(request),
                 _ => Fail(request, WireErrorCodes.Invalid, $"Unknown operation '{request.Op}'."),
             };
+            if (failure is not null && reply.Header.Error?.Code != WireErrorCodes.Unavailable)
+            {
+                FinishExtensionDiskFailure(key, failure);
+            }
+
+            return reply;
         }
         catch (OperationCanceledException) when (_cts.IsCancellationRequested)
         {
             return Fail(request, WireErrorCodes.Unavailable, "The mount is stopping.");
         }
+        catch (Exception ex) when (tracksWrite && DiskPressure.IsFull(ex))
+        {
+            // macOS owns the request and its payload. Wake it once the catalog can write again.
+            return new ExtensionReply
+            {
+                Header = WireReply.Failure(request.Id, WireErrorCodes.Unavailable, "The local disk is full."),
+                Finished = () => NoteExtensionDiskFailure(key, ex),
+            };
+        }
         catch (StaleEditException ex)
         {
+            if (failure is not null)
+            {
+                FinishExtensionDiskFailure(key, failure);
+            }
+
             return Fail(request, WireErrorCodes.VersionConflict, ex.Message);
         }
     }
@@ -400,78 +425,79 @@ public sealed partial class FileProviderAdapter
         var id = NewProvisionalId();
         var mtime = request.Mtime ?? NowMs / 1000.0;
         ItemRow row;
-
-        if (isDirectory)
-        {
-            var seq = _catalog.NextSeq();
-            row = new ItemRow
-            {
-                Id = id, Parent = parent.Id, Name = request.Name, IsDirectory = true, ContentVersion = "s0",
-                MetaVersion = seq, Mtime = mtime, ChangeSeq = seq,
-            };
-        }
-        else
-        {
-            if (request.HasContents == false)
-            {
-                // The system had no content for a file this daemon does not know; making one from nothing would upload an
-                // empty file in place of the user's.
-                return Fail(request, WireErrorCodes.Invalid, "A new file was created without content.");
-            }
-
-            var staged = Path.Combine(_stagingDirectory, id + ".p");
-            var (hash, length) = await StageAsync(payload, staged, ct).ConfigureAwait(false);
-            var info = new FileInfo(staged);
-            var seq = _catalog.NextSeq();
-            row = new ItemRow
-            {
-                Id = id,
-                Parent = parent.Id,
-                Name = request.Name,
-                IsDirectory = false,
-                Size = length,
-                ContentVersion = ContentVersionOfHash(hash),
-                MetaVersion = seq,
-                Mtime = mtime,
-                CurrentHash = hash,
-                HashedSize = length,
-                HashedTicks = (info.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks,
-                StagedPath = staged,
-                StagedKind = StagedKind.Pending,
-                ChangeSeq = seq,
-            };
-        }
-
+        string? staged = null;
+        var saved = false;
         try
         {
-            _catalog.Save(row);
-        }
-        catch (Microsoft.Data.Sqlite.SqliteException)
-        {
-            // Something took the name between the check and the insert. When it is the folder poll's find of this very
-            // file, the report is for that item, and the bytes already staged here are the ones to adopt it with.
-            var occupant = _catalog.FindChild(parent.Id, request.Name);
+            if (isDirectory)
+            {
+                var seq = _catalog.NextSeq();
+                row = new ItemRow
+                {
+                    Id = id, Parent = parent.Id, Name = request.Name, IsDirectory = true, ContentVersion = "s0",
+                    MetaVersion = seq, Mtime = mtime, ChangeSeq = seq,
+                };
+            }
+            else
+            {
+                if (request.HasContents == false)
+                {
+                    // The system had no content for a file this daemon does not know; making one from nothing would upload an
+                    // empty file in place of the user's.
+                    return Fail(request, WireErrorCodes.Invalid, "A new file was created without content.");
+                }
+
+                staged = Path.Combine(_stagingDirectory, id + ".p");
+                var (hash, length) = await StageAsync(payload, staged, ct).ConfigureAwait(false);
+                var info = new FileInfo(staged);
+                var seq = _catalog.NextSeq();
+                row = new ItemRow
+                {
+                    Id = id,
+                    Parent = parent.Id,
+                    Name = request.Name,
+                    IsDirectory = false,
+                    Size = length,
+                    ContentVersion = ContentVersionOfHash(hash),
+                    MetaVersion = seq,
+                    Mtime = mtime,
+                    CurrentHash = hash,
+                    HashedSize = length,
+                    HashedTicks = (info.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks,
+                    StagedPath = staged,
+                    StagedKind = StagedKind.Pending,
+                    ChangeSeq = seq,
+                };
+            }
+
             try
             {
+                _catalog.Save(row);
+                saved = true;
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException ex) when (ItemCatalog.IsDuplicateName(ex))
+            {
+                // The poll may have claimed this name while the extension was staging its bytes.
+                var occupant = _catalog.FindChild(parent.Id, request.Name);
                 if (occupant is not null && IsUnconfirmed(occupant) && occupant.IsDirectory == isDirectory)
                 {
-                    if (row.StagedPath is not { } restaged)
+                    if (staged is null)
                     {
                         return await AdoptAsync(request, occupant, Stream.Null, ct).ConfigureAwait(false);
                     }
 
-                    await using var again = new FileStream(restaged, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.Asynchronous);
+                    await using var again = new FileStream(staged, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.Asynchronous);
                     return await AdoptAsync(request, occupant, again, ct).ConfigureAwait(false);
                 }
 
                 return Fail(request, WireErrorCodes.Exists, "An item with that name already exists.");
             }
-            finally
+        }
+        finally
+        {
+            if (!saved && staged is not null)
             {
-                if (row.StagedPath is { } leftover)
-                {
-                    TryDelete(leftover);
-                }
+                TryDelete(staged);
             }
         }
 
@@ -599,36 +625,46 @@ public sealed partial class FileProviderAdapter
             name = RecoveredName(request.Name ?? string.Empty, attempt);
         }
 
-        var staged = Path.Combine(_stagingDirectory, id + ".p");
-        var (hash, length) = await StageAsync(payload, staged, ct).ConfigureAwait(false);
-        var seq = _catalog.NextSeq();
-        var row = new ItemRow
-        {
-            Id = id,
-            Parent = parent.Id,
-            Name = name,
-            IsDirectory = false,
-            Size = length,
-            ContentVersion = ContentVersionOfHash(hash),
-            MetaVersion = seq,
-            Mtime = request.ContentMtime ?? request.Mtime ?? NowMs / 1000.0,
-            CurrentHash = hash,
-            HashedSize = length,
-            HashedTicks = (new FileInfo(staged).LastWriteTimeUtc - DateTime.UnixEpoch).Ticks,
-            StagedPath = staged,
-            StagedKind = StagedKind.Pending,
-            ChangeSeq = seq,
-        };
-
+        // Retried deliveries reuse the item ID. Their staged files need separate ownership for failure cleanup.
+        var staged = Path.Combine(_stagingDirectory, $"{id}.{Guid.NewGuid():N}.p");
+        ItemRow row;
+        var saved = false;
         try
         {
+            var (hash, length) = await StageAsync(payload, staged, ct).ConfigureAwait(false);
+            var seq = _catalog.NextSeq();
+            row = new ItemRow
+            {
+                Id = id,
+                Parent = parent.Id,
+                Name = name,
+                IsDirectory = false,
+                Size = length,
+                ContentVersion = ContentVersionOfHash(hash),
+                MetaVersion = seq,
+                Mtime = request.ContentMtime ?? request.Mtime ?? NowMs / 1000.0,
+                CurrentHash = hash,
+                HashedSize = length,
+                HashedTicks = (new FileInfo(staged).LastWriteTimeUtc - DateTime.UnixEpoch).Ticks,
+                StagedPath = staged,
+                StagedKind = StagedKind.Pending,
+                ChangeSeq = seq,
+            };
+
             _catalog.Save(row);
+            saved = true;
         }
-        catch (Microsoft.Data.Sqlite.SqliteException)
+        catch (Microsoft.Data.Sqlite.SqliteException ex) when (ItemCatalog.IsDuplicateName(ex))
         {
             // Something took the name in the meantime; the system asks again.
-            TryDelete(staged);
             return Fail(request, WireErrorCodes.Unavailable, "The name was taken while the edit was being kept.");
+        }
+        finally
+        {
+            if (!saved)
+            {
+                TryDelete(staged);
+            }
         }
 
         var path = _catalog.PathOf(id) ?? name;

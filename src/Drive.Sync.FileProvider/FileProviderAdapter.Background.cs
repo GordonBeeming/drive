@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
 using Drive.Contracts;
+using Drive.Sync.Engine;
 using Drive.Sync.FileProvider.Catalog;
 using Drive.Sync.FileProvider.Host;
 using Drive.Sync.FileProvider.Native;
 using Drive.Sync.Platform;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 
 namespace Drive.Sync.FileProvider;
@@ -226,12 +228,159 @@ public sealed partial class FileProviderAdapter
         }
     }
 
+    private static readonly TimeSpan ExtensionRetryWindow = TimeSpan.FromMinutes(5);
+    private readonly object _extensionRecoveryGate = new();
+    private readonly Dictionary<ExtensionWriteKey, ExtensionDiskFailure> _extensionDiskFailures = [];
+    private long _extensionFailureGeneration;
+    private Exception? _extensionDiskError;
+
+    private readonly record struct ExtensionWriteKey(string Operation, string? Item, string? Parent, string? Name, bool HasContents);
+    private sealed class ExtensionDiskFailure(long generation)
+    {
+        public long Generation { get; } = generation;
+        public long? ExpiresAt { get; set; }
+    }
+
+    // Only the poll loop changes the wakeup schedule. Request handling updates the pending writes under the gate.
+    private sealed class ExtensionWakeup
+    {
+        public bool Reported { get; set; }
+        public bool Warned { get; set; }
+        public bool CanWrite { get; set; }
+        public long NotBefore { get; set; }
+        public long SignaledGeneration { get; set; }
+        public int DelaySeconds { get; set; } = 1;
+
+        public void Reset()
+        {
+            Reported = Warned = CanWrite = false;
+            NotBefore = SignaledGeneration = 0;
+            DelaySeconds = 1;
+        }
+    }
+
+    private ExtensionDiskFailure? GetExtensionDiskFailure(ExtensionWriteKey key)
+    {
+        lock (_extensionRecoveryGate)
+        {
+            return _extensionDiskFailures.GetValueOrDefault(key);
+        }
+    }
+
+    private void NoteExtensionDiskFailure(ExtensionWriteKey key, Exception error)
+    {
+        lock (_extensionRecoveryGate)
+        {
+            _extensionDiskFailures[key] = new ExtensionDiskFailure(++_extensionFailureGeneration);
+            _extensionDiskError = error;
+        }
+    }
+
+    private void FinishExtensionDiskFailure(ExtensionWriteKey key, ExtensionDiskFailure failure)
+    {
+        lock (_extensionRecoveryGate)
+        {
+            if (ReferenceEquals(_extensionDiskFailures.GetValueOrDefault(key), failure))
+            {
+                _extensionDiskFailures.Remove(key);
+            }
+        }
+    }
+
+    private async Task RecoverExtensionWritesAsync(ILocalEventSink sink, ExtensionWakeup wakeup, CancellationToken ct)
+    {
+        const string operation = "file provider extension writes";
+        Exception? failure;
+        long generation;
+        var now = NowMs;
+        lock (_extensionRecoveryGate)
+        {
+            // macOS can abandon a request. Keep pressure only while a delivery is still recent.
+            foreach (var expired in _extensionDiskFailures.Where(f => f.Value.ExpiresAt <= now).Select(f => f.Key).ToArray())
+            {
+                _extensionDiskFailures.Remove(expired);
+            }
+
+            if (_extensionDiskFailures.Count == 0)
+            {
+                _extensionDiskError = null;
+            }
+
+            failure = _extensionDiskError;
+            generation = _extensionFailureGeneration;
+        }
+
+        if (failure is null)
+        {
+            if (wakeup.Reported)
+            {
+                wakeup.Reset();
+                sink.ReportDiskPressure(operation, null);
+            }
+
+            return;
+        }
+
+        if (!wakeup.Reported)
+        {
+            wakeup.Reported = true;
+            sink.ReportDiskPressure(operation, failure);
+        }
+
+        if (generation == wakeup.SignaledGeneration || now < wakeup.NotBefore)
+        {
+            return;
+        }
+
+        wakeup.NotBefore = now + wakeup.DelaySeconds * 1000L;
+        wakeup.DelaySeconds = Math.Min(wakeup.DelaySeconds * 2, 30);
+        try
+        {
+            if (!wakeup.CanWrite)
+            {
+                // This only gates signaling macOS. The original write stays pending until it is replayed.
+                _catalog.NextSeq();
+                wakeup.CanWrite = true;
+            }
+
+            await _host.ResolveErrorsAsync(_domain, ct).ConfigureAwait(false);
+            wakeup.SignaledGeneration = generation;
+            var expiresAt = NowMs + (long)ExtensionRetryWindow.TotalMilliseconds;
+            lock (_extensionRecoveryGate)
+            {
+                // Never expire a request until macOS has been told it can try again.
+                foreach (var pending in _extensionDiskFailures.Values)
+                {
+                    if (pending.Generation <= generation)
+                    {
+                        pending.ExpiresAt ??= expiresAt;
+                    }
+                }
+            }
+
+
+            wakeup.Warned = false;
+        }
+        catch (Exception ex) when (ex is SqliteException or HostUnavailableException || DiskPressure.IsFull(ex))
+        {
+            // Full already has a mount warning. Log other failures once until a signal succeeds.
+            if (!DiskPressure.IsFull(ex) && !wakeup.Warned)
+            {
+                wakeup.Warned = true;
+                _log.LogWarning(ex, "Could not wake the system to retry writes for {Domain}.", _domain);
+            }
+        }
+    }
+
     /// <summary>
     /// Looks at every tracked file's size and modification time. Reading them is cheap and always current, so an
     /// edit is found within one pass however late (or never) the file system event for it arrives.
     /// </summary>
     private async Task PollLoopAsync(ILocalEventSink sink, CancellationToken ct)
     {
+        const string operation = "file provider scan";
+        var diskFull = false;
+        var extensionWakeup = new ExtensionWakeup();
         try
         {
             while (!ct.IsCancellationRequested)
@@ -240,7 +389,24 @@ public sealed partial class FileProviderAdapter
                 var floor = _options.PollInterval.TotalSeconds;
                 var seconds = Math.Min(Math.Max(_tracked.Count / 5000.0, floor), Math.Max(10, floor));
                 await Task.Delay(TimeSpan.FromSeconds(seconds), _time, ct).ConfigureAwait(false);
-                await PollOnceAsync(sink, ct).ConfigureAwait(false);
+                await RecoverExtensionWritesAsync(sink, extensionWakeup, ct).ConfigureAwait(false);
+                try
+                {
+                    await PollOnceAsync(sink, ct).ConfigureAwait(false);
+                    if (diskFull)
+                    {
+                        diskFull = false;
+                        sink.ReportDiskPressure(operation, null);
+                    }
+                }
+                catch (Exception ex) when (DiskPressure.IsFull(ex))
+                {
+                    if (!diskFull)
+                    {
+                        diskFull = true;
+                        sink.ReportDiskPressure(operation, ex);
+                    }
+                }
             }
         }
         catch (OperationCanceledException)
@@ -263,7 +429,8 @@ public sealed partial class FileProviderAdapter
     }
 
     private async Task PollEditsAsync(string domainPath, ILocalEventSink sink, CancellationToken ct)
-    {        foreach (var (waiting, until) in _awaitingTrack)
+    {
+        foreach (var (waiting, until) in _awaitingTrack)
         {
             if (_fs.Stat(LocalFile(domainPath, waiting)) is { IsDirectory: false, IsDataless: false } here)
             {
@@ -309,13 +476,19 @@ public sealed partial class FileProviderAdapter
         {
             await OnWatchedPathAsync(path, ct).ConfigureAwait(false);
         }
-        catch (LocalContentUnreadableException ex)
+        catch (LocalContentUnreadableException ex) when (!DiskPressure.IsFull(ex))
         {
             // The system is refusing this folder for now. Nothing is known about the file, so it is not reported as edited;
             // it is looked at again on the next polls for as long as the refusal lasts.
             NoteUnreadable(path, ex);
             _tracked.TryRemove(path, out _);
             TrackSoon(path);
+        }
+        catch (Exception ex) when (DiskPressure.IsFull(ex))
+        {
+            _tracked.TryRemove(path, out _);
+            TrackSoon(path);
+            throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -381,10 +554,15 @@ public sealed partial class FileProviderAdapter
                 {
                     await RegisterFoundAsync(domainPath, folder, entry, childPath, found, sink, ct).ConfigureAwait(false);
                 }
-                catch (LocalContentUnreadableException ex)
+                catch (LocalContentUnreadableException ex) when (!DiskPressure.IsFull(ex))
                 {
                     // Not registered: a file that cannot be read cannot be told from a new one. The folder is read again.
                     NoteUnreadable(childPath, ex);
+                    settled = false;
+                }
+                catch (SqliteException ex) when (!DiskPressure.IsFull(ex))
+                {
+                    _log.LogWarning(ex, "Could not register {Path} during a folder scan; the scan will retry it.", childPath);
                     settled = false;
                 }
             }
@@ -450,7 +628,6 @@ public sealed partial class FileProviderAdapter
     private async Task RegisterFoundAsync(
         string domainPath, ItemRow parent, string name, string path, DomainFileInfo info, ILocalEventSink sink, CancellationToken ct)
     {
-        _candidates.TryRemove(path, out _);
         var seq = _catalog.NextSeq();
         var row = new ItemRow
         {
@@ -481,12 +658,14 @@ public sealed partial class FileProviderAdapter
         {
             _catalog.Save(row);
         }
-        catch (Microsoft.Data.Sqlite.SqliteException)
+        catch (SqliteException ex) when (ItemCatalog.IsDuplicateName(ex))
         {
             // The system reported the same item between the look and the insert; its report wins.
+            _candidates.TryRemove(path, out _);
             return;
         }
 
+        _candidates.TryRemove(path, out _);
         if (!info.IsDirectory)
         {
             _tracked[path] = (info.Size, info.ModifiedTicks);
@@ -529,12 +708,12 @@ public sealed partial class FileProviderAdapter
                 continue;
             }
 
-            _vanished.TryRemove(row.Id, out _);
             foreach (var removed in _catalog.RemoveSubtree(row.Id, tombstone: false))
             {
                 DeleteStaged(removed);
             }
 
+            _vanished.TryRemove(row.Id, out _);
             _tracked.TryRemove(path, out _);
             await sink.ReportAsync(new LocalEvent(LocalEventKind.Deleted, path), ct).ConfigureAwait(false);
         }
@@ -656,12 +835,31 @@ public sealed partial class FileProviderAdapter
     /// <summary>Drops staged copies nobody came for, and leftovers of an earlier run.</summary>
     private async Task SweepLoopAsync(CancellationToken ct)
     {
+        const string operation = "file provider staged cleanup";
+        var diskFull = false;
         try
         {
+            var sink = await _sinkReady.Task.WaitAsync(ct).ConfigureAwait(false);
             while (!ct.IsCancellationRequested)
             {
                 await Task.Delay(TimeSpan.FromSeconds(30), _time, ct).ConfigureAwait(false);
-                SweepStaged();
+                try
+                {
+                    SweepStaged();
+                    if (diskFull)
+                    {
+                        diskFull = false;
+                        sink.ReportDiskPressure(operation, null);
+                    }
+                }
+                catch (Exception ex) when (DiskPressure.IsFull(ex))
+                {
+                    if (!diskFull)
+                    {
+                        diskFull = true;
+                        sink.ReportDiskPressure(operation, ex);
+                    }
+                }
             }
         }
         catch (OperationCanceledException)
@@ -723,6 +921,9 @@ public sealed partial class FileProviderAdapter
             }
         }
     }
+
+    /// <summary>Allows tests to limit or fault the adapter's own catalog connection.</summary>
+    internal ItemCatalog CatalogForTest => _catalog;
 
     /// <summary>Test seam: runs after a watched path's busy check and before the file is looked at.</summary>
     internal Func<string, Task>? BeforeWatchedLook { get; set; }

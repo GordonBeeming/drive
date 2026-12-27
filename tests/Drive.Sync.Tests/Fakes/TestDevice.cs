@@ -71,11 +71,13 @@ public sealed class TestDevice : IAsyncDisposable
 
     public static async Task<TestDevice> StartAsync(
         FakeDriveServer server, string name, string? home = null, DeviceId? id = null, SkewedTimeProvider? clock = null,
-        Action<DriveSyncOptions>? tweak = null, Action<FolderAdapterOptions>? adapterTweak = null, MountRole role = MountRole.Owner)
+        Action<DriveSyncOptions>? tweak = null, Action<FolderAdapterOptions>? adapterTweak = null, MountRole role = MountRole.Owner,
+        Microsoft.Extensions.Logging.ILoggerFactory? loggerFactory = null)
     {
         var device = new TestDevice(server, name, home ?? NewHome(), id ?? DeviceId.New(), clock ?? new SkewedTimeProvider(), tweak);
         device._adapterTweak = adapterTweak;
         device._role = role;
+        device.LoggerFactory = loggerFactory;
         await device.StartDaemonAsync();
         return device;
     }
