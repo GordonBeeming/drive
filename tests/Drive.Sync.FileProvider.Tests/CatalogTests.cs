@@ -23,6 +23,28 @@ public sealed class CatalogTests : IDisposable
     private static ItemRow Row(string id, string name) => new() { Id = id, Parent = ItemCatalog.RootId, Name = name, IsDirectory = false };
 
     [Fact]
+    public void Sqlite_full_preserves_the_failure_and_the_catalog_accepts_writes_after_space_is_freed()
+    {
+        var pageCount = _catalog.GetPageCount();
+        Assert.Equal(pageCount, _catalog.SetMaxPageCount(pageCount));
+
+        var error = Assert.Throws<SqliteException>(() => _catalog.InTransaction(() =>
+        {
+            _catalog.Save(Row("first", "small"));
+            _catalog.Save(Row("second", new string('x', 1_000_000)));
+        }));
+
+        Assert.Equal(13, error.SqliteErrorCode);
+        Assert.Empty(error.Data);
+        Assert.Null(_catalog.Get("first"));
+        Assert.Null(_catalog.Get("second"));
+
+        Assert.Equal(pageCount + 1000, _catalog.SetMaxPageCount(pageCount + 1000));
+        _catalog.Save(Row("second", new string('x', 1_000_000)));
+        Assert.NotNull(_catalog.Get("second"));
+    }
+
+    [Fact]
     public void An_identifier_removed_and_made_again_is_not_reported_deleted()
     {
         _catalog.Save(Row("same", "thing") with { IsDirectory = false });

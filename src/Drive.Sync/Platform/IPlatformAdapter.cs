@@ -154,6 +154,9 @@ public interface ILocalEventSink
     /// </summary>
     bool IsIgnored(string path);
 
+    /// <summary>Reports disk pressure for an adapter operation, or null once that operation succeeds on retry.</summary>
+    void ReportDiskPressure(string operation, Exception? failure) { }
+
     /// <summary>Reports an event. See <see cref="LocalEventKind.OpenedCold"/> for the one that waits.</summary>
     Task ReportAsync(LocalEvent localEvent, CancellationToken cancellationToken);
 }

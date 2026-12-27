@@ -163,9 +163,17 @@ internal sealed partial class MountEngine
         }
         catch (Exception ex)
         {
-            foreach (var transfer in transfers.Where(t => !state.IsFinished(t)))
+            var unfinished = transfers.Where(t => !state.IsFinished(t));
+            if (DiskPressure.IsFull(ex))
             {
-                await HandleTransferFailureAsync(transfer, ex).ConfigureAwait(false);
+                await Task.WhenAll(unfinished.Select(t => RecoverTransferAsync(t, ex, replay: true, ct))).ConfigureAwait(false);
+            }
+            else
+            {
+                foreach (var transfer in unfinished)
+                {
+                    await HandleTransferFailureAsync(transfer, ex, ct).ConfigureAwait(false);
+                }
             }
         }
         finally
@@ -207,28 +215,26 @@ internal sealed partial class MountEngine
 
     private void FinishDone(BatchState state, TransferRow transfer)
     {
-        Store.Complete(transfer);
+        CompleteTransfer(transfer);
         state.Mark(transfer);
     }
 
     private void FinishRetry(BatchState state, TransferRow transfer, long notBeforeMs, bool countAttempt, string? error)
     {
-        Store.Retry(transfer, notBeforeMs, countAttempt, error);
-        RestoreIdleState(transfer);
+        RetryTransfer(transfer, notBeforeMs, countAttempt, error);
         state.Mark(transfer);
     }
 
     private async Task FinishFailedAsync(BatchState state, TransferRow transfer, string reason)
     {
         _log.LogError("Upload of node {Node} failed for good: {Reason}.", transfer.NodeId, reason);
-        Store.Fail(transfer, reason, _ctx.NowMs, await FailedContentAsync(transfer).ConfigureAwait(false));
-        RestoreIdleState(transfer);
+        FailTransfer(transfer, reason, await FailedContentAsync(transfer).ConfigureAwait(false));
         state.Mark(transfer);
     }
 
-    private async Task FinishExceptionAsync(BatchState state, TransferRow transfer, Exception ex)
+    private async Task FinishExceptionAsync(BatchState state, TransferRow transfer, Exception ex, CancellationToken ct)
     {
-        await HandleTransferFailureAsync(transfer, ex).ConfigureAwait(false);
+        await HandleTransferFailureAsync(transfer, ex, ct).ConfigureAwait(false);
         state.Mark(transfer);
     }
 
@@ -262,7 +268,7 @@ internal sealed partial class MountEngine
                 }
                 catch (Exception ex)
                 {
-                    await FinishExceptionAsync(state, transfer, ex).ConfigureAwait(false);
+                    await FinishExceptionAsync(state, transfer, ex, token).ConfigureAwait(false);
                 }
             }).ConfigureAwait(false);
 
@@ -297,6 +303,19 @@ internal sealed partial class MountEngine
     private async Task<UploadItem?> PrepareOneAsync(TransferRow transfer, BatchState state, CancellationToken ct)
     {
         var node = Store.GetNode(MountId, transfer.NodeId);
+        if (node is { Kind: NodeKind.File } && (node.Aux == LeaseLostMarker || node.State == NodeState.Conflict
+            || Store.GetRemoteNewer(MountId, node.NodeId) is not null))
+        {
+            // A stored version may need replay or just stale metadata cleanup, decided under the tree lock.
+            if (await ReplayPendingLeaseLossAsync(transfer, ct).ConfigureAwait(false))
+            {
+                FinishDone(state, transfer);
+                return null;
+            }
+
+            node = Store.GetNode(MountId, transfer.NodeId);
+        }
+
         // Only an edit of content this device holds is uploaded as a version: bytes found in a placeholder go through
         // the conflict path instead (SettleWrittenPlaceholderAsync), so a leftover upload for one does nothing.
         if (node is not { Kind: NodeKind.File } || node.State is NodeState.Placeholder or NodeState.Hydrating or NodeState.Conflict or NodeState.Collided
@@ -913,7 +932,7 @@ internal sealed partial class MountEngine
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     unreadable.Add(item);
-                    await FinishExceptionAsync(state, item.Transfer, ex).ConfigureAwait(false);
+                    await FinishExceptionAsync(state, item.Transfer, ex, ct).ConfigureAwait(false);
                 }
             }
 

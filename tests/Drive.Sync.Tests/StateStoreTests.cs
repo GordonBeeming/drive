@@ -17,6 +17,89 @@ public sealed class StateStoreTests : IDisposable
     private string DbPath => Path.Combine(_dir, "state.db");
 
     [Fact]
+    public void Missing_transfer_lookup_keeps_rows_in_every_state_and_chunks_large_requests()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+        store.Enqueue(mount, TransferKind.Upload, NodeId.New(), 0, 0);
+        var running = Assert.Single(store.Claim(mount, 1, 10, new HashSet<NodeId>()));
+        var missing = Enumerable.Range(1, 1001).Select(index => running.Id + index).ToArray();
+        var ids = missing.Append(running.Id).ToArray();
+
+        Assert.Equal(missing, store.MissingTransfers(ids).Order());
+        store.RequeueRunning(running.Id);
+        Assert.Empty(store.MissingTransfers([running.Id]));
+        var queued = Assert.Single(store.Claim(mount, 1, 10, new HashSet<NodeId>()));
+        store.Fail(queued, "terminal", 10, null);
+        Assert.Empty(store.MissingTransfers([running.Id]));
+    }
+
+    [Fact]
+    public void Sqlite_full_rolls_back_the_outer_transaction_and_preserves_the_original_error()
+    {
+        using var store = StateStore.Open(DbPath);
+        var pageCount = store.GetPageCount();
+        Assert.Equal(pageCount, store.SetMaxPageCount(pageCount));
+
+        var error = Assert.Throws<SqliteException>(() => store.InTransaction(() =>
+        {
+            store.SetMeta("first", "would be rolled back");
+            try
+            {
+                store.InTransaction(() => store.SetMeta("large", new string('x', 1_000_000)));
+            }
+            catch (SqliteException)
+            {
+                // The outer helper has not issued a rollback yet. SQLite already removed the earlier write.
+                Assert.Null(store.GetMeta("first"));
+                throw;
+            }
+        }));
+
+        Assert.Equal(13, error.SqliteErrorCode);
+        Assert.Empty(error.Data);
+        Assert.Null(store.GetMeta("first"));
+        Assert.Null(store.GetMeta("large"));
+
+        Assert.Equal(pageCount + 1000, store.SetMaxPageCount(pageCount + 1000));
+        store.InTransaction(() => store.SetMeta("large", new string('x', 1_000_000)));
+        Assert.Equal(1_000_000, store.GetMeta("large")?.Length);
+    }
+
+    [Fact]
+    public void Requeuing_one_claim_preserves_its_latest_generation_and_leaves_other_claims_alone()
+    {
+        using var store = StateStore.Open(DbPath);
+        var mount = MountId.New();
+        var upload = NodeId.New();
+        var other = NodeId.New();
+        var terminal = NodeId.New();
+        store.Enqueue(mount, TransferKind.Upload, upload, 0, 0);
+        store.Enqueue(mount, TransferKind.Upload, other, 0, 0);
+        store.Enqueue(mount, TransferKind.Upload, terminal, 0, 0);
+        var claims = store.Claim(mount, 3, 10, new HashSet<NodeId>());
+        var first = Assert.Single(claims, claim => claim.NodeId == upload);
+        var failed = Assert.Single(claims, claim => claim.NodeId == terminal);
+
+        store.SetPayload(first.Id, "upload journal");
+        store.Enqueue(mount, TransferKind.Upload, upload, 0, 0);
+        store.Fail(failed, "terminal", 10, null);
+
+        store.RequeueRunning(failed.Id);
+        store.RequeueRunning(first.Id);
+        store.RequeueRunning(first.Id);
+        var replay = Assert.Single(store.Claim(mount, 2, 10, new HashSet<NodeId>()));
+        Assert.Equal(first.Id, replay.Id);
+        Assert.True(replay.Generation > first.Generation);
+        Assert.Equal("upload journal", replay.Payload);
+        Assert.Equal(first.Attempts, replay.Attempts);
+
+        store.Complete(replay);
+        store.RequeueRunning(replay.Id);
+        Assert.Empty(store.Claim(mount, 2, 10, new HashSet<NodeId>()));
+    }
+
+    [Fact]
     public void A_new_database_is_migrated_to_the_current_version_and_reopens_unchanged()
     {
         using (var store = StateStore.Open(DbPath))

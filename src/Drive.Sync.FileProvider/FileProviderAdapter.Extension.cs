@@ -446,7 +446,7 @@ public sealed partial class FileProviderAdapter
         {
             _catalog.Save(row);
         }
-        catch (Microsoft.Data.Sqlite.SqliteException)
+        catch (Microsoft.Data.Sqlite.SqliteException ex) when (ItemCatalog.IsDuplicateName(ex))
         {
             // Something took the name between the check and the insert. When it is the folder poll's find of this very
             // file, the report is for that item, and the bytes already staged here are the ones to adopt it with.
@@ -624,7 +624,7 @@ public sealed partial class FileProviderAdapter
         {
             _catalog.Save(row);
         }
-        catch (Microsoft.Data.Sqlite.SqliteException)
+        catch (Microsoft.Data.Sqlite.SqliteException ex) when (ItemCatalog.IsDuplicateName(ex))
         {
             // Something took the name in the meantime; the system asks again.
             TryDelete(staged);

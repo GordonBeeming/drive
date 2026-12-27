@@ -885,7 +885,13 @@ internal sealed partial class MountEngine
                 0)));
         var depth = Store.CountTransfers(MountId, TransferState.Queued) + Store.CountTransfers(MountId, TransferState.Running);
         var cursor = Store.GetAttachment(MountId)?.Cursor ?? 0;
-        return new MountStatus(MountId, MountName, LocalPath, _state, _error, cursor, depth, states, failed)
+        var diskFull = HasDiskPressure();
+        var error = _error;
+        if (diskFull)
+        {
+            error = error is null ? DiskFullMessage : $"{DiskFullMessage} {error}";
+        }
+        return new MountStatus(MountId, MountName, LocalPath, diskFull ? "disk-full" : _state, error, cursor, depth, states, failed)
         {
             StartupScan = _startupScan?.Progress,
         };

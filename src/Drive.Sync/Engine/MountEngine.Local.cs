@@ -48,7 +48,7 @@ internal sealed partial class MountEngine
             {
                 try
                 {
-                    await ShowUnshownAsync(ct).ConfigureAwait(false);
+                    await RetryDiskAsync("show unignored paths", () => ShowUnshownAsync(ct), ct).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -155,13 +155,13 @@ internal sealed partial class MountEngine
 
         foreach (var (oldPath, newPath) in renames)
         {
-            await RunEventAsync(newPath, () => ReconcileRenameAsync(oldPath, newPath, ct, pass), ct).ConfigureAwait(false);
+            await RunEventAsync(newPath, ("rename", oldPath, newPath), () => ReconcileRenameAsync(oldPath, newPath, ct, pass), ct).ConfigureAwait(false);
         }
 
         // Parents first, so a new folder is registered before the files in it.
         foreach (var path in due.OrderBy(p => p.Count(c => c == '/')).ThenBy(p => p, StringComparer.Ordinal))
         {
-            await RunEventAsync(path, () => ReconcilePathAsync(path, ct, pass), ct).ConfigureAwait(false);
+            await RunEventAsync(path, ("path", path), () => ReconcilePathAsync(path, ct, pass), ct).ConfigureAwait(false);
         }
 
         return nextDue;
@@ -199,7 +199,7 @@ internal sealed partial class MountEngine
         _settlingDeletes.Clear();
         try
         {
-            await WithTreeLockAsync(() => CommitPassAsync(pass, ct), ct).ConfigureAwait(false);
+            await RetryDiskAsync("settled deletions", () => WithTreeLockAsync(() => CommitPassAsync(pass, ct), ct), ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -231,11 +231,12 @@ internal sealed partial class MountEngine
 
     private void ReadableAgain(string path) => _unreadable.TryRemove(path, out _);
 
-    private async Task RunEventAsync(string path, Func<Task> work, CancellationToken ct)
+    private async Task RunEventAsync(string path, object operation, Func<Task> work, CancellationToken ct)
     {
         try
         {
-            await WithTreeLockAsync(work, ct).ConfigureAwait(false);
+            // Keep this event (including the original rename pair) while waiting for a durable replay.
+            await RetryDiskAsync(operation, () => WithTreeLockAsync(work, ct), ct).ConfigureAwait(false);
             lock (_eventLock)
             {
                 _eventRetries.Remove(path);
@@ -247,7 +248,7 @@ internal sealed partial class MountEngine
         {
             // The platform refused the read: nothing is known about the file, so it is neither an edit nor unchanged. It is
             // looked at again later, as long as the refusal lasts, without using up the attempts a real failure gets.
-            QueuePath(path, DeferUnreadable(path, ex));
+            RequeueLocalEvent(path, operation, DeferUnreadable(path, ex));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -266,12 +267,23 @@ internal sealed partial class MountEngine
                     _eventRetries.Remove(path);
                 }
 
+                ClearDiskPressure(operation);
                 return;
             }
 
             _log.LogWarning(ex, "Could not process local change at {Path}; retrying.", path);
-            QueuePath(path, Backoff.Delay(attempts, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap));
+            RequeueLocalEvent(path, operation, Backoff.Delay(attempts, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap));
         }
+    }
+
+    private void RequeueLocalEvent(string path, object operation, TimeSpan delay)
+    {
+        if (_rules.IsIgnored(path) || !Equals(operation, ("path", path)))
+        {
+            ClearDiskPressure(operation);
+        }
+
+        QueuePath(path, delay);
     }
 
     // ---- reconcile ----
@@ -368,7 +380,7 @@ internal sealed partial class MountEngine
                 // The content went back to a placeholder (an evict that finished on disk before the store heard of it).
                 Store.InTransaction(() =>
                 {
-                    Store.SetState(MountId, node.NodeId, NodeState.Placeholder);
+                    Store.SetState(MountId, node.NodeId, NodeState.Placeholder, node.Aux);
                     Store.ReplaceChunks(MountId, node.NodeId, []);
                 });
             }
@@ -396,7 +408,7 @@ internal sealed partial class MountEngine
                 {
                     if (node.State == NodeState.Hot)
                     {
-                        Store.SetState(MountId, node.NodeId, NodeState.Dirty);
+                        Store.SetState(MountId, node.NodeId, NodeState.Dirty, node.Aux);
                     }
 
                     if (Store.ListTransfersForNode(MountId, node.NodeId)
@@ -816,6 +828,7 @@ internal sealed partial class MountEngine
     {
         var path = PathOf(row);
         var conflictPath = row.Aux ?? await MakeConflictPathAsync(path, ct).ConfigureAwait(false);
+        // The feed can advance while the copy is interrupted. Fetch the current version on resume.
         await FinishConflictAsync(row.NodeId, path, conflictPath, null, ct).ConfigureAwait(false);
     }
 
@@ -888,6 +901,7 @@ internal sealed partial class MountEngine
 
             Store.ReplaceChunks(MountId, nodeId, []);
             Store.SetState(MountId, nodeId, NodeState.Placeholder);
+            Store.SetRemoteNewer(MountId, nodeId, null);
         });
     }
 

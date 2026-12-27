@@ -47,15 +47,24 @@ internal sealed partial class MountEngine
                     continue;
                 }
 
-                await StepAsync("transfers:claim", ct).ConfigureAwait(false);
                 IReadOnlyList<TransferRow> claimed;
-                lock (_busyLock)
+                try
                 {
-                    claimed = Store.Claim(MountId, _ctx.NowMs, Math.Max(_ctx.Options.LeaseBatchSize, DriveLimits.BatchNodesMax), _busy);
-                    foreach (var transfer in claimed)
+                    await StepAsync("transfers:claim", ct).ConfigureAwait(false);
+                    lock (_busyLock)
                     {
-                        _busy.Add(transfer.NodeId);
+                        claimed = Store.Claim(MountId, _ctx.NowMs, Math.Max(_ctx.Options.LeaseBatchSize, DriveLimits.BatchNodesMax), _busy);
+                        foreach (var transfer in claimed)
+                        {
+                            _busy.Add(transfer.NodeId);
+                        }
                     }
+                    ClearDiskPressure("claim");
+                }
+                catch (Exception ex) when (DiskPressure.IsFull(ex))
+                {
+                    await WaitForDiskAsync("claim", ex, ct).ConfigureAwait(false);
+                    continue;
                 }
 
                 if (claimed.Count == 0)
@@ -96,8 +105,30 @@ internal sealed partial class MountEngine
 
                 var singles = claimed.Where(t => t.Kind is not (TransferKind.Upload or TransferKind.CreateFolder
                     or TransferKind.Delete or TransferKind.Rename)).ToList();
-                await StepAsync("transfers:claimed", ct).ConfigureAwait(false);
-                var leases = await PrefetchLeasesAsync(singles, ct).ConfigureAwait(false);
+                IReadOnlyDictionary<NodeId, PrefetchedLease> leases;
+                try
+                {
+                    await StepAsync("transfers:claimed", ct).ConfigureAwait(false);
+                    leases = await PrefetchLeasesAsync(singles, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await Task.WhenAll(singles.Select(t => RecoverTransferAsync(t, ex, DiskPressure.IsFull(ex), ct))).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        lock (_busyLock)
+                        {
+                            foreach (var transfer in singles)
+                            {
+                                _busy.Remove(transfer.NodeId);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 foreach (var transfer in singles)
                 {
                     var task = RunTransferAsync(transfer, leases, ct);
@@ -210,7 +241,7 @@ internal sealed partial class MountEngine
                     result[item.NodeId] = new PrefetchedLease(item.Lease, item.ErrorCode, grants.GetValueOrDefault(item.NodeId));
                 }
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
+            catch (Exception ex) when (!ct.IsCancellationRequested && !DiskPressure.IsFull(ex))
             {
                 _log.LogWarning(ex, "Batch lease request for {Count} files failed; they will ask one at a time.", slice.Length);
             }
@@ -351,7 +382,7 @@ internal sealed partial class MountEngine
                         throw new InvalidOperationException($"Unknown transfer kind {transfer.Kind}.");
                 }
 
-                Store.Complete(transfer);
+                CompleteTransfer(transfer);
                 _renameWaits.TryRemove(transfer.Id, out _);
                 if (transfer.Kind == TransferKind.Rename && !LocalRenamePending(transfer.NodeId))
                 {
@@ -370,12 +401,15 @@ internal sealed partial class MountEngine
         }
         catch (RescheduleException reschedule)
         {
-            Store.Retry(transfer, reschedule.NotBeforeMs, countAttempt: false, error: null);
-            RestoreIdleState(transfer);
+            await SettleTransferAsync(transfer, () =>
+            {
+                RetryTransfer(transfer, reschedule.NotBeforeMs, countAttempt: false, error: null);
+                return Task.CompletedTask;
+            }, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            await HandleTransferFailureAsync(transfer, ex).ConfigureAwait(false);
+            await HandleTransferFailureAsync(transfer, ex, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -404,14 +438,19 @@ internal sealed partial class MountEngine
         {
             return (await _adapter.GetStateAsync(path, CancellationToken.None).ConfigureAwait(false)).Generation;
         }
-        catch (IOException ex)
+        catch (IOException ex) when (!DiskPressure.IsFull(ex))
         {
             _log.LogInformation(ex, "Could not read {Path} while recording its failed upload.", path);
             return null;
         }
     }
 
-    private async Task HandleTransferFailureAsync(TransferRow transfer, Exception ex)
+    private Task HandleTransferFailureAsync(TransferRow transfer, Exception ex, CancellationToken ct) =>
+        DiskPressure.IsFull(ex)
+            ? RecoverTransferAsync(transfer, ex, replay: true, ct)
+            : SettleTransferAsync(transfer, () => RecordTransferFailureAsync(transfer, ex), ct);
+
+    private async Task RecordTransferFailureAsync(TransferRow transfer, Exception ex)
     {
         var reason = Failure.Describe(ex);
         var unauthorized = Failure.IsUnauthorized(ex);
@@ -430,7 +469,7 @@ internal sealed partial class MountEngine
         if (giveUp)
         {
             _log.LogError(ex, "Transfer {Kind} for node {Node} failed for good.", transfer.Kind, transfer.NodeId);
-            Store.Fail(transfer, reason, _ctx.NowMs, await FailedContentAsync(transfer).ConfigureAwait(false));
+            FailTransfer(transfer, reason, await FailedContentAsync(transfer).ConfigureAwait(false));
         }
         else
         {
@@ -450,10 +489,40 @@ internal sealed partial class MountEngine
                 _log.LogWarning(ex, "Transfer {Kind} for node {Node} failed; retrying in {Delay}.", transfer.Kind, transfer.NodeId, delay);
             }
 
-            Store.Retry(transfer, _ctx.NowMs + (long)delay.TotalMilliseconds, countAttempt: !retryable, reason);
+            RetryTransfer(transfer, _ctx.NowMs + (long)delay.TotalMilliseconds, countAttempt: !retryable, reason);
+        }
+    }
+
+    private void CompleteTransfer(TransferRow transfer)
+    {
+        Store.Complete(transfer);
+        ClearTransferPressure(transfer.Id);
+    }
+
+    private void RetryTransfer(TransferRow transfer, long notBeforeMs, bool countAttempt, string? error)
+    {
+        SettleWithIdleReset(transfer, () => Store.Retry(transfer, notBeforeMs, countAttempt, error));
+        ClearDiskPressure(new BlockedTransfer(transfer.Id, Replay: false));
+    }
+
+    private void FailTransfer(TransferRow transfer, string error, string? contentGeneration)
+    {
+        SettleWithIdleReset(transfer, () => Store.Fail(transfer, error, _ctx.NowMs, contentGeneration));
+        ClearTransferPressure(transfer.Id);
+    }
+
+    private void SettleWithIdleReset(TransferRow transfer, Action settle)
+    {
+        if (transfer.Kind == TransferKind.Upload)
+        {
+            BeforeIdleReset?.Invoke(transfer.NodeId);
         }
 
-        RestoreIdleState(transfer);
+        Store.InTransaction(() =>
+        {
+            settle();
+            RestoreIdleState(transfer);
+        });
     }
 
     /// <summary>A transfer that stopped without finishing leaves its file in a state the next run can pick up from.</summary>
@@ -463,9 +532,6 @@ internal sealed partial class MountEngine
         {
             return;
         }
-
-        // Tests use this to let the feed record a lost lease at the last moment before the reset.
-        BeforeIdleReset?.Invoke(transfer.NodeId);
 
         // The feed marks the lease as taken while an upload is being sent. That stays written on the row until the
         // upload's next turn, which gives the edit up as a conflict copy; turning the row back to dirty would forget it,
@@ -638,6 +704,92 @@ internal sealed partial class MountEngine
         }
     }
 
+    private Task<bool> ReplayPendingLeaseLossAsync(TransferRow transfer, CancellationToken ct) =>
+        WithTreeLockAsync(async () =>
+        {
+            if (Store.GetNode(MountId, transfer.NodeId) is not { } row)
+            {
+                return false;
+            }
+
+            if (row.State == NodeState.Conflict)
+            {
+                await ResumeConflictAsync(row, ct).ConfigureAwait(false);
+                return true;
+            }
+
+            var pending = Store.GetRemoteNewer(MountId, row.NodeId);
+            if (!HasPendingLeaseLoss(row, pending))
+            {
+                ClearStaleRemoteNewer(row, pending);
+                return false;
+            }
+
+            if (row.State == NodeState.Uploading)
+            {
+                // The commit might have reached the server before the store failed. Establish its version as the
+                // base before deciding whether the local copy has edits the server never saw.
+                if (LoadPlan(transfer.Id) is { Declared: true } plan)
+                {
+                    row = await SettlePriorSessionAsync(row, plan, ct).ConfigureAwait(false);
+                    if (!HasPendingLeaseLoss(row, pending))
+                    {
+                        ClearStaleRemoteNewer(row, pending);
+                        return false;
+                    }
+                }
+
+                Store.SetState(MountId, row.NodeId, NodeState.Dirty, LeaseLostMarker);
+                row = row with { State = NodeState.Dirty, Aux = LeaseLostMarker };
+            }
+
+            await ApplyPendingLeaseLossAsync(row, pending, ct).ConfigureAwait(false);
+            return true;
+        }, ct);
+
+    private static bool HasPendingLeaseLoss(NodeRow row, VersionInfo? pending) =>
+        row.Aux == LeaseLostMarker || pending is { } version && version.Number > row.VersionNumber;
+
+    // Older clients could leave remote_newer behind after the version had already been recorded.
+    private void ClearStaleRemoteNewer(NodeRow row, VersionInfo? pending)
+    {
+        if (pending is not null)
+        {
+            Store.SetRemoteNewer(MountId, row.NodeId, null);
+        }
+    }
+
+    private async Task ApplyPendingLeaseLossAsync(NodeRow row, VersionInfo? pending, CancellationToken ct)
+    {
+        var newer = pending is { } version && version.Number > row.VersionNumber ? version : null;
+        if (row.State is NodeState.Placeholder or NodeState.Collided)
+        {
+            if (newer is not null)
+            {
+                await ApplyVersionAsync(row, newer, fromThisDevice: false, ct).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            await HandleLeaseLostAsync(row, newer, ct).ConfigureAwait(false);
+        }
+
+        // On conflict the unfinished transition keeps both the destination and the pending version.
+        // Remove any remaining evidence only after the platform has settled the lost lease.
+        Store.InTransaction(() =>
+        {
+            if (Store.GetRemoteNewer(MountId, row.NodeId) is not null)
+            {
+                Store.SetRemoteNewer(MountId, row.NodeId, null);
+            }
+
+            if (Store.GetNode(MountId, row.NodeId) is { Aux: LeaseLostMarker } current)
+            {
+                Store.SetState(MountId, row.NodeId, current.State);
+            }
+        });
+    }
+
     /// <summary>
     /// Records a committed upload. The feed may have said, while the commit's answer was on its way, that another device
     /// has since taken the lease (at the generation the upload ran under) or committed a newer version; that was kept
@@ -661,7 +813,7 @@ internal sealed partial class MountEngine
                 ? Store.GetLeaseLost(MountId, nodeId) >= leaseGeneration
                 : row.Aux == LeaseLostMarker;
             var newer = Store.GetRemoteNewer(MountId, nodeId) is { } seen && seen.Number > version.Number ? seen : null;
-            Store.SetRemoteNewer(MountId, nodeId, null);
+            var needsLeaseLoss = lostMeanwhile || newer is not null;
 
             // Clean only if the file still is the content that was committed. The size and time catch a save that
             // landed before this look on any adapter; the adapter then checks the generation and records it in one
@@ -674,23 +826,32 @@ internal sealed partial class MountEngine
                 Store.SetContent(
                     MountId, nodeId, unchanged ? NodeState.Hot : NodeState.Dirty,
                     version.Id, version.Number, version.Hash, version.Size, _ctx.NowMs);
+                if (needsLeaseLoss)
+                {
+                    Store.SetState(MountId, nodeId, unchanged ? NodeState.Hot : NodeState.Dirty, LeaseLostMarker);
+                }
+                else
+                {
+                    Store.SetRemoteNewer(MountId, nodeId, null);
+                }
+
                 if (unchanged)
                 {
                     Store.ReplaceChunks(MountId, nodeId, ToRefs(chunks));
                 }
-                else if (!lostMeanwhile && newer is null)
+                else if (!needsLeaseLoss)
                 {
                     Store.Enqueue(
                         MountId, TransferKind.Upload, nodeId, 0, _ctx.NowMs + (long)_ctx.Options.QuietPeriod.TotalMilliseconds);
                 }
             });
 
-            if (lostMeanwhile || newer is not null)
+            if (needsLeaseLoss)
             {
                 _log.LogInformation("{Path} was taken by another device while its upload completed; giving up the local copy.", path);
                 if (Store.GetNode(MountId, nodeId) is { } recorded)
                 {
-                    await HandleLeaseLostAsync(recorded, newer, ct).ConfigureAwait(false);
+                    await ApplyPendingLeaseLossAsync(recorded, newer, ct).ConfigureAwait(false);
                 }
 
                 return false;

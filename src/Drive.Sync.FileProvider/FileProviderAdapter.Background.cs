@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
 using Drive.Contracts;
+using Drive.Sync.Engine;
 using Drive.Sync.FileProvider.Catalog;
 using Drive.Sync.FileProvider.Host;
 using Drive.Sync.FileProvider.Native;
 using Drive.Sync.Platform;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 
 namespace Drive.Sync.FileProvider;
@@ -232,6 +234,8 @@ public sealed partial class FileProviderAdapter
     /// </summary>
     private async Task PollLoopAsync(ILocalEventSink sink, CancellationToken ct)
     {
+        const string operation = "file provider scan";
+        var diskFull = false;
         try
         {
             while (!ct.IsCancellationRequested)
@@ -240,7 +244,23 @@ public sealed partial class FileProviderAdapter
                 var floor = _options.PollInterval.TotalSeconds;
                 var seconds = Math.Min(Math.Max(_tracked.Count / 5000.0, floor), Math.Max(10, floor));
                 await Task.Delay(TimeSpan.FromSeconds(seconds), _time, ct).ConfigureAwait(false);
-                await PollOnceAsync(sink, ct).ConfigureAwait(false);
+                try
+                {
+                    await PollOnceAsync(sink, ct).ConfigureAwait(false);
+                    if (diskFull)
+                    {
+                        diskFull = false;
+                        sink.ReportDiskPressure(operation, null);
+                    }
+                }
+                catch (Exception ex) when (DiskPressure.IsFull(ex))
+                {
+                    if (!diskFull)
+                    {
+                        diskFull = true;
+                        sink.ReportDiskPressure(operation, ex);
+                    }
+                }
             }
         }
         catch (OperationCanceledException)
@@ -263,7 +283,8 @@ public sealed partial class FileProviderAdapter
     }
 
     private async Task PollEditsAsync(string domainPath, ILocalEventSink sink, CancellationToken ct)
-    {        foreach (var (waiting, until) in _awaitingTrack)
+    {
+        foreach (var (waiting, until) in _awaitingTrack)
         {
             if (_fs.Stat(LocalFile(domainPath, waiting)) is { IsDirectory: false, IsDataless: false } here)
             {
@@ -309,13 +330,19 @@ public sealed partial class FileProviderAdapter
         {
             await OnWatchedPathAsync(path, ct).ConfigureAwait(false);
         }
-        catch (LocalContentUnreadableException ex)
+        catch (LocalContentUnreadableException ex) when (!DiskPressure.IsFull(ex))
         {
             // The system is refusing this folder for now. Nothing is known about the file, so it is not reported as edited;
             // it is looked at again on the next polls for as long as the refusal lasts.
             NoteUnreadable(path, ex);
             _tracked.TryRemove(path, out _);
             TrackSoon(path);
+        }
+        catch (Exception ex) when (DiskPressure.IsFull(ex))
+        {
+            _tracked.TryRemove(path, out _);
+            TrackSoon(path);
+            throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -381,7 +408,7 @@ public sealed partial class FileProviderAdapter
                 {
                     await RegisterFoundAsync(domainPath, folder, entry, childPath, found, sink, ct).ConfigureAwait(false);
                 }
-                catch (LocalContentUnreadableException ex)
+                catch (LocalContentUnreadableException ex) when (!DiskPressure.IsFull(ex))
                 {
                     // Not registered: a file that cannot be read cannot be told from a new one. The folder is read again.
                     NoteUnreadable(childPath, ex);
@@ -450,7 +477,6 @@ public sealed partial class FileProviderAdapter
     private async Task RegisterFoundAsync(
         string domainPath, ItemRow parent, string name, string path, DomainFileInfo info, ILocalEventSink sink, CancellationToken ct)
     {
-        _candidates.TryRemove(path, out _);
         var seq = _catalog.NextSeq();
         var row = new ItemRow
         {
@@ -481,12 +507,14 @@ public sealed partial class FileProviderAdapter
         {
             _catalog.Save(row);
         }
-        catch (Microsoft.Data.Sqlite.SqliteException)
+        catch (SqliteException ex) when (ItemCatalog.IsDuplicateName(ex))
         {
             // The system reported the same item between the look and the insert; its report wins.
+            _candidates.TryRemove(path, out _);
             return;
         }
 
+        _candidates.TryRemove(path, out _);
         if (!info.IsDirectory)
         {
             _tracked[path] = (info.Size, info.ModifiedTicks);
@@ -529,12 +557,12 @@ public sealed partial class FileProviderAdapter
                 continue;
             }
 
-            _vanished.TryRemove(row.Id, out _);
             foreach (var removed in _catalog.RemoveSubtree(row.Id, tombstone: false))
             {
                 DeleteStaged(removed);
             }
 
+            _vanished.TryRemove(row.Id, out _);
             _tracked.TryRemove(path, out _);
             await sink.ReportAsync(new LocalEvent(LocalEventKind.Deleted, path), ct).ConfigureAwait(false);
         }
@@ -656,12 +684,31 @@ public sealed partial class FileProviderAdapter
     /// <summary>Drops staged copies nobody came for, and leftovers of an earlier run.</summary>
     private async Task SweepLoopAsync(CancellationToken ct)
     {
+        const string operation = "file provider staged cleanup";
+        var diskFull = false;
         try
         {
+            var sink = await _sinkReady.Task.WaitAsync(ct).ConfigureAwait(false);
             while (!ct.IsCancellationRequested)
             {
                 await Task.Delay(TimeSpan.FromSeconds(30), _time, ct).ConfigureAwait(false);
-                SweepStaged();
+                try
+                {
+                    SweepStaged();
+                    if (diskFull)
+                    {
+                        diskFull = false;
+                        sink.ReportDiskPressure(operation, null);
+                    }
+                }
+                catch (Exception ex) when (DiskPressure.IsFull(ex))
+                {
+                    if (!diskFull)
+                    {
+                        diskFull = true;
+                        sink.ReportDiskPressure(operation, ex);
+                    }
+                }
             }
         }
         catch (OperationCanceledException)
@@ -723,6 +770,9 @@ public sealed partial class FileProviderAdapter
             }
         }
     }
+
+    /// <summary>Allows tests to limit or fault the adapter's own catalog connection.</summary>
+    internal ItemCatalog CatalogForTest => _catalog;
 
     /// <summary>Test seam: runs after a watched path's busy check and before the file is looked at.</summary>
     internal Func<string, Task>? BeforeWatchedLook { get; set; }

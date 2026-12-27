@@ -572,6 +572,9 @@ public sealed class SyncDaemon : IAsyncDisposable
     /// <summary>The engine of an attached mount, for tests that drive one step by step.</summary>
     internal MountEngine EngineFor(string mount) => FindEngine(mount);
 
+    /// <summary>The active store, for tests that inject failures on the daemon's connection.</summary>
+    internal StateStore StoreForTests => Context.Store;
+
     private MountEngine FindEngine(string mount)
     {
         lock (_engines)

@@ -170,42 +170,27 @@ internal sealed class ItemCatalog : IDisposable
                 WasCreated = true;
 
                 // One transaction, so a kill part way leaves no catalog that opens without its root or its meta rows.
-                Execute("BEGIN IMMEDIATE");
-                try
+                InTransaction(() =>
                 {
                     CreateSchemaAndRoot(duringCreation);
-                    Execute("COMMIT");
-                }
-                catch
-                {
-                    Execute("ROLLBACK");
-                    throw;
-                }
+                });
             }
 
             if (version == 1)
             {
                 // Version 1 had no index on a tombstone's id, which every saved row looks up to cancel a delete of the same id.
-                Execute("BEGIN IMMEDIATE");
-                try
+                InTransaction(() =>
                 {
                     Execute("CREATE INDEX IF NOT EXISTS ix_tombstones_id ON tombstones (id)");
                     Execute("PRAGMA user_version = 2");
-                    Execute("COMMIT");
-                }
-                catch
-                {
-                    Execute("ROLLBACK");
-                    throw;
-                }
+                });
             }
 
             if (version is 1 or 2)
             {
                 // Version 3 keeps each name in its composed spelling beside the stored one, so a name is found by either
                 // spelling with an index lookup, whatever mix of composed and decomposed characters it was stored with.
-                Execute("BEGIN IMMEDIATE");
-                try
+                InTransaction(() =>
                 {
                     if (ScalarLong("SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'name_form'") == 0)
                     {
@@ -215,13 +200,7 @@ internal sealed class ItemCatalog : IDisposable
                     BackfillNameForms();
                     Execute("CREATE INDEX IF NOT EXISTS ix_items_parent_form ON items (parent, name_form)");
                     Execute("PRAGMA user_version = 3");
-                    Execute("COMMIT");
-                }
-                catch
-                {
-                    Execute("ROLLBACK");
-                    throw;
-                }
+                });
             }
 
             Epoch = GetMeta("epoch") ?? throw new InvalidOperationException("The item catalog has no epoch.");
@@ -327,9 +306,21 @@ internal sealed class ItemCatalog : IDisposable
                 Execute("COMMIT");
                 return result;
             }
-            catch
+            catch (Exception error)
             {
-                Execute("ROLLBACK");
+                try
+                {
+                    // SQLite may already have rolled back the whole transaction.
+                    if (SQLitePCL.raw.sqlite3_get_autocommit(_db.Handle) == 0)
+                    {
+                        Execute("ROLLBACK");
+                    }
+                }
+                catch (Exception rollbackError)
+                {
+                    error.Data["SQLite rollback failure"] = rollbackError;
+                }
+
                 throw;
             }
             finally
@@ -684,7 +675,7 @@ internal sealed class ItemCatalog : IDisposable
     /// </summary>
     public void Save(ItemRow row)
     {
-        lock (_gate)
+        InTransaction(() =>
         {
             using var cmd = _db.CreateCommand();
             cmd.CommandText =
@@ -713,11 +704,12 @@ internal sealed class ItemCatalog : IDisposable
             cmd.Parameters.AddWithValue("$su", row.StagedUntilMs);
             cmd.Parameters.AddWithValue("$cs", row.ChangeSeq);
             cmd.Parameters.AddWithValue("$eid", (object?)row.EngineId ?? DBNull.Value);
+            BeforeWrite?.Invoke(cmd.CommandText);
             cmd.ExecuteNonQuery();
 
             // An id that is saved again exists again; a delete reported after the update would remove the new item.
             Execute("DELETE FROM tombstones WHERE id = $a", row.Id);
-        }
+        });
     }
 
     /// <summary>
@@ -839,8 +831,35 @@ internal sealed class ItemCatalog : IDisposable
         }
     }
 
+    internal long GetPageCount()
+    {
+        lock (_gate)
+        {
+            return ScalarLong("PRAGMA page_count");
+        }
+    }
+
+    internal long SetMaxPageCount(long pages)
+    {
+        lock (_gate)
+        {
+            return ScalarLong("PRAGMA max_page_count = " + pages.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
+    // All catalog writes with a unique conflict use the parent/name index; item IDs are upserted.
+    internal static bool IsDuplicateName(SqliteException error) => error.SqliteExtendedErrorCode == 2067; // SQLITE_CONSTRAINT_UNIQUE
+
+    /// <summary>Test seam for failing a write on this connection, without filling the host disk.</summary>
+    internal Action<string>? BeforeWrite { get; set; }
+
     private void Execute(string sql, params object[] args)
     {
+        if (BeforeWrite is { } beforeWrite && sql is not ("BEGIN IMMEDIATE" or "ROLLBACK"))
+        {
+            beforeWrite(sql);
+        }
+
         using var cmd = _db.CreateCommand();
         cmd.CommandText = sql;
         Bind(cmd, args);
