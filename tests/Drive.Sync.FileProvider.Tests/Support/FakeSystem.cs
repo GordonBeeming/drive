@@ -18,6 +18,7 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
     private int _signals;
     private int _resolvedErrors;
     private int _addDomainAttempts;
+    private int _removeDomainAttempts;
     private int _addDomainFailuresRemaining;
     private readonly object _gate = new();
     private readonly string _stagingDirectory;
@@ -45,6 +46,8 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
     public List<string> DomainsRemoved { get; } = [];
 
     public List<string> DisplayNames { get; } = [];
+
+    public int RemoveDomainAttempts => Volatile.Read(ref _removeDomainAttempts);
 
     public int AddDomainAttempts => Volatile.Read(ref _addDomainAttempts);
 
@@ -167,6 +170,7 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
     public async Task<string?> RemoveDomainAsync(string domain, CancellationToken cancellationToken)
     {
+        Interlocked.Increment(ref _removeDomainAttempts);
         if (RemoveDomainFailure is { } failure)
         {
             throw failure;

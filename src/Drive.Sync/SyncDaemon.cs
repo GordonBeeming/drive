@@ -370,28 +370,43 @@ public sealed class SyncDaemon : IAsyncDisposable
         lock (_engines)
         {
             _engines.Remove(engine.MountId);
+            _detaching.Add(engine.MountId);
         }
 
-        await engine.StopAsync().ConfigureAwait(false);
-        if (engine.Adapter is IDetachableAdapter detachable)
+        try
         {
+            await engine.StopAsync().ConfigureAwait(false);
             using var rollbackTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             try
             {
-                await detachable.DetachAsync(rollbackTimeout.Token).ConfigureAwait(false);
+                if (engine.Adapter is IAttachRollbackAdapter rollback)
+                {
+                    await rollback.RollbackAttachAsync(rollbackTimeout.Token).ConfigureAwait(false);
+                }
+                else if (engine.Adapter is IDetachableAdapter detachable)
+                {
+                    await detachable.DetachAsync(rollbackTimeout.Token).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (rollbackTimeout.IsCancellationRequested)
             {
-                _log.LogWarning("Could not finish the platform cleanup for attaching '{Mount}' within the rollback limit.", engine.MountName);
+                _log.LogWarning("Platform cleanup for attaching '{Mount}' reached its time limit.", engine.MountName);
             }
             catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
             {
                 _log.LogWarning(ex, "Could not undo what attaching '{Mount}' had made.", engine.MountName);
             }
-        }
 
-        await engine.DisposeAsync().ConfigureAwait(false);
-        Context.Store.DeleteAttachment(engine.MountId);
+            await engine.DisposeAsync().ConfigureAwait(false);
+            Context.Store.DeleteAttachment(engine.MountId);
+        }
+        finally
+        {
+            lock (_engines)
+            {
+                _detaching.Remove(engine.MountId);
+            }
+        }
     }
 
     /// <summary>
@@ -463,7 +478,7 @@ public sealed class SyncDaemon : IAsyncDisposable
     }
 
     /// <summary>Drops a mount's local state and rebuilds it from the server, adopting files that already match.</summary>
-    public async Task ResetAsync(string mount, CancellationToken cancellationToken)
+    public async Task<string?> ResetAsync(string mount, CancellationToken cancellationToken)
     {
         MountEngine engine;
         MountEngine replacement;
@@ -509,13 +524,13 @@ public sealed class SyncDaemon : IAsyncDisposable
             }
             catch (TimeoutException)
             {
-                var message = replacement.Error ??
-                    $"Mount '{replacement.MountName}' is still starting. Check 'drive status' for progress.";
-                throw new SyncRequestException(ControlErrors.Internal, message);
+                // The reset is committed. Report its progress without aborting a multi-mount reset.
+                return replacement.Error ?? "Check 'drive status' for progress.";
             }
         }
 
         await replacement.Ready.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return null;
     }
 
     /// <summary>Pulls a path, absolute or relative to <paramref name="mount"/>.</summary>
@@ -720,8 +735,8 @@ public sealed class SyncDaemon : IAsyncDisposable
                         true, Rules: SetRules(Required(request.Mount, "mount"), request.Rules ?? throw new SyncRequestException(ControlErrors.BadRequest, "rules is required.")));
 
                 case ControlOps.Reset:
-                    await ResetAsync(Required(request.Mount, "mount"), ct).ConfigureAwait(false);
-                    return new ControlResponse(true);
+                    return new ControlResponse(true,
+                        Message: await ResetAsync(Required(request.Mount, "mount"), ct).ConfigureAwait(false));
 
                 case ControlOps.Retry:
                     RetryFailed(Required(request.Mount, "mount"));

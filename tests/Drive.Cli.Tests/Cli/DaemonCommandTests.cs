@@ -329,6 +329,19 @@ public sealed class DaemonCommandTests
     }
 
     [Fact]
+    public async Task Reset_reports_a_pending_mount_and_continues_to_the_next()
+    {
+        using var cli = new CliHarness();
+        var first = Mount("first");
+        var second = Mount("second");
+        cli.Daemon.Status = new DaemonStatus("t", null, [first, second], null);
+        cli.Daemon.ResetProgress[first.MountId.ToString()] = "Waiting for File Provider.";
+        Assert.Equal(0, await cli.RunAsync("service", "reset", "--yes"));
+        Assert.Contains("Waiting for File Provider.", cli.Console.StdOut);
+        Assert.Contains($"reset:{second.MountId}", cli.Daemon.Calls);
+    }
+
+    [Fact]
     public async Task Service_reset_prompts_at_a_terminal_and_does_nothing_on_no()
     {
         using var cli = new CliHarness();

@@ -125,8 +125,8 @@ public sealed class DaemonControlClient : IAsyncDisposable
             ?? throw new IOException("The daemon sent no rules.");
 
     /// <summary>Drops a mount's local state and rebuilds it from the server.</summary>
-    public Task ResetAsync(string mount, CancellationToken cancellationToken) =>
-        SendAsync(new ControlRequest(ControlOps.Reset, mount), cancellationToken);
+    public async Task<string?> ResetAsync(string mount, CancellationToken cancellationToken) =>
+        (await SendAsync(new ControlRequest(ControlOps.Reset, mount), cancellationToken).ConfigureAwait(false)).Message;
 
     /// <summary>Re-queues the failed transfers of a mount.</summary>
     public Task RetryFailedAsync(string mount, CancellationToken cancellationToken) =>

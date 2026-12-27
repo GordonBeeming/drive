@@ -51,10 +51,26 @@ case "$tool" in
   pluginkit)
     case "$1" in
       -m)
-        [[ "$*" == "-m -A -D -vv -i dev.drivesync.Drive.FileProvider" ]] || exit 1
-        for entry in "$TEST_ROOT/stale" "$TEST_ROOT/registered"; do
-          if [[ -f "$entry" ]]; then printf '    Path = %s\n' "$(< "$entry")"; fi
-        done
+        case "$*" in
+          "-m -A -D -vv -i dev.drivesync.Drive.FileProvider")
+            for entry in "$TEST_ROOT/stale" "$TEST_ROOT/registered"; do
+              if [[ -f "$entry" ]]; then printf '    Path = %s\n' "$(< "$entry")"; fi
+            done
+            ;;
+          "-m -vv -i dev.drivesync.Drive.FileProvider")
+            if [[ -f "$TEST_ROOT/revoke-handoff" ]]; then
+              rm -f "$HOME/Library/Application Support/drive/.homebrew-handoff"
+            fi
+            entry="$TEST_ROOT/registered"
+            election=+
+            if [[ -f "$TEST_ROOT/provider-disabled" ]]; then election=-; fi
+            if [[ -f "$TEST_ROOT/active-elsewhere" ]]; then entry="$TEST_ROOT/active-elsewhere"; fi
+            if [[ -f "$entry" ]]; then
+              printf '%s    dev.drivesync.Drive.FileProvider(1.0)\n    Path = %s\n' "$election" "$(< "$entry")"
+            fi
+            ;;
+          *) exit 1 ;;
+        esac
         ;;
       -r)
         [[ "$2" == "$(< "$TEST_ROOT/stale")" ]]
@@ -62,8 +78,12 @@ case "$tool" in
         rm "$TEST_ROOT/stale"
         ;;
       -a)
-        [[ ! -e "$TEST_ROOT/fail-register" && -d "$2" ]] || exit 1
-        printf '%s\n' "$2" > "$TEST_ROOT/registered"
+        if [[ "$2" == "$TEST_ROOT/Applications & tools/"* ]]; then
+          [[ ! -e "$TEST_ROOT/fail-register" && -d "$2" ]] || exit 1
+          printf '%s\n' "$2" > "$TEST_ROOT/registered"
+        else
+          printf '%s\n' "$2" > "$TEST_ROOT/stale"
+        fi
         ;;
       -e) [[ "$*" == "-e use -i dev.drivesync.Drive.FileProvider" ]] ;;
       *) exit 1 ;;
@@ -119,10 +139,14 @@ cat > "$fake/drive" <<'FAKE'
 #!/bin/bash
 set -euo pipefail
 [[ $# -eq 4 && "$1 $2 $3" == 'service install --binary' && "$4" == "$0" ]]
+record="$HOME/Library/Application Support/drive/.homebrew-handoff"
+[[ -z "${DRIVE_SERVICE_LABEL+x}" && -n "${DRIVE_HOMEBREW_HANDOFF:-}" &&
+   "$(sed -n '3p' "$record")" == "$DRIVE_HOMEBREW_HANDOFF" ]]
 printf 'drive|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" >> "$TEST_ROOT/calls"
 if [[ -e "$TEST_ROOT/fail-service" ]]; then exit 1; fi
 printf '%s\n' "${DRIVE_STATE_DIR:-}" > "$TEST_ROOT/override"
 printf '%s\n' "$HOME/Library/LaunchAgents/dev.drivesync.service.plist" > "$TEST_ROOT/loaded"
+rm "$record"
 FAKE
 chmod +x "$fake/drive"
 
@@ -180,11 +204,14 @@ scenario fresh
 stale="$TEST_ROOT/old app/Contents/PlugIns/DriveFileProvider.appex"
 printf '%s\n' "$stale" > "$TEST_ROOT/stale"
 export DRIVE_STATE_DIR=/unused
+export DRIVE_SERVICE_LABEL=unrelated
 assert_eq "fresh: installer runs" 0 "$(prepare >/dev/null; echo $?)"
+assert_eq "fresh: records present service intent before setup" present "$(sed -n '4p' "$state/.homebrew-handoff")"
 assert_not_contains "fresh: placement handshake precedes provider registration" "$(calls)" "pluginkit"
 place
 assert_eq "fresh: setup succeeds" 0 "$(postflight >/dev/null; echo $?)"
 unset DRIVE_STATE_DIR
+unset DRIVE_SERVICE_LABEL
 assert_contains "fresh: scans the staged bundle" "$(calls)" "gktool|scan|$staged/Drive.app"
 assert_contains "fresh: registers the installed bundle" "$(calls)" "lsregister|-f|$app"
 assert_contains "fresh: removes the stale provider registration" "$(calls)" "pluginkit|-r|$stale"
@@ -311,16 +338,42 @@ assert_eq "failed stale removal: setup still succeeds" 0 "$(postflight >/dev/nul
 assert_contains "failed stale removal: installs the current extension" "$(calls)" "pluginkit|-a|$app/Contents/PlugIns/DriveFileProvider.appex"
 assert_contains "failed stale removal: enables the current extension" "$(calls)" "pluginkit|-e|use|-i|$provider"
 
+scenario disabled-provider
+touch "$TEST_ROOT/provider-disabled"
+stale="$TEST_ROOT/old app/Contents/PlugIns/DriveFileProvider.appex"
+printf '%s\n' "$stale" > "$TEST_ROOT/stale"
+prepare >/dev/null
+place
+assert_eq "disabled provider: presence alone does not pass verification" 1 "$(postflight 2>/dev/null; echo $?)"
+assert_contains "disabled provider: service starts despite provider failure" "$(calls)" 'drive|service|install'
+assert_eq "disabled provider: restores the removed registration" "$stale" "$(cat "$TEST_ROOT/stale")"
+
+scenario active-elsewhere
+printf '%s\n' "$TEST_ROOT/other build/DriveFileProvider.appex" > "$TEST_ROOT/active-elsewhere"
+prepare >/dev/null
+place
+assert_eq "wrong active path: provider verification fails" 1 "$(postflight 2>/dev/null; echo $?)"
+assert_contains "wrong active path: service still starts" "$(calls)" 'drive|service|install'
+
+scenario revoked-during-registration
+touch "$TEST_ROOT/revoke-handoff"
+prepare >/dev/null
+place
+assert_contains "revoked handoff: service startup is cancelled" "$(postflight 2>&1)" "settings were removed or changed"
+assert_not_contains "revoked handoff: no service install invoked" "$(calls)" 'drive|service|install'
+
 scenario failed-setup
 fixture_bundle "$previous"
 fixture_plist "$app/Contents/Helpers/drive" "$TEST_ROOT/custom state"
 remove_old >/dev/null
 mv "$previous" "$previous.upgrading"
 touch "$TEST_ROOT/fail-register"
+printf '%s\n' "$TEST_ROOT/old build/DriveFileProvider.appex" > "$TEST_ROOT/stale"
 prepare >/dev/null
 place
 assert_eq "failed registration: setup reports failure" 1 "$(postflight 2>/dev/null; echo $?)"
 assert_contains "failed registration: still starts the service" "$(calls)" "drive|service|install"
+assert_not_contains "failed registration: keeps the previous registration" "$(calls)" 'pluginkit|-r'
 assert_eq "failed registration: restored service retains the override" "$TEST_ROOT/custom state" "$(cat "$TEST_ROOT/override")"
 assert_eq "failed registration: clears the restored service handoff" no "$([[ -f "$staged/.drive-service-intent" ]] && echo yes || echo no)"
 

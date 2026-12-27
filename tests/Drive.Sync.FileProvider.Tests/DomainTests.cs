@@ -118,7 +118,7 @@ public sealed class DomainTests(Xunit.Abstractions.ITestOutputHelper output) : I
     }
 
     [Fact]
-    public async Task A_new_attach_bounds_provider_recovery_and_rolls_back_even_if_helper_detach_fails()
+    public async Task A_timed_out_add_does_not_remove_an_unconfirmed_domain()
     {
         _system.HangOnAddDomain = true;
         _system.HangOnRemoveDomain = true;
@@ -134,12 +134,18 @@ public sealed class DomainTests(Xunit.Abstractions.ITestOutputHelper output) : I
 
         var elapsed = Stopwatch.StartNew();
         var attach = _daemon.AttachAsync(mount.Id.ToString(), Path.Combine(_root, "first"), null, CancellationToken.None);
-        var failure = await Assert.ThrowsAsync<SyncRequestException>(() => attach);
+        var failure = await Assert.ThrowsAsync<SyncRequestException>(() => attach.WaitAsync(TimeSpan.FromSeconds(15)));
 
         Assert.Contains("run 'drive mount attach' again", failure.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("retry automatically", failure.Message, StringComparison.Ordinal);
         Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(6), $"Attach rollback took {elapsed.Elapsed}.");
         Assert.Empty(_daemon.GetStatus(null, null).Mounts);
+        Assert.Equal(0, _system.RemoveDomainAttempts);
+        _system.HangOnAddDomain = false;
+        _system.HangOnRemoveDomain = false;
+        await _daemon.AttachAsync(mount.Id.ToString(), Path.Combine(_root, "first"), null, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal("ready", Assert.Single(_daemon.GetStatus(null, null).Mounts).State);
     }
 
     [Fact]
@@ -184,10 +190,10 @@ public sealed class DomainTests(Xunit.Abstractions.ITestOutputHelper output) : I
             InitialAttachTimeout = TimeSpan.FromMilliseconds(80),
         });
 
-        var failure = await Assert.ThrowsAsync<SyncRequestException>(() =>
-            _daemon.ResetAsync(mount.Id.ToString(), CancellationToken.None));
+        var progress = await _daemon.ResetAsync(mount.Id.ToString(), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(15));
 
-        Assert.Contains("automatically", failure.Message, StringComparison.Ordinal);
+        Assert.Contains("automatically", progress, StringComparison.Ordinal);
         Assert.Equal("starting", Assert.Single(_daemon.GetStatus(null, null).Mounts).State);
     }
 

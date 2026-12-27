@@ -233,7 +233,6 @@ remove_service() {
 choose_intent() {
   local predecessor candidate receipt
   handoff_stage=
-  legacy_upgrade=no
   if exists "$stage/$marker_name"; then
     handoff_stage=$stage
   else
@@ -248,7 +247,6 @@ choose_intent() {
       elif exists "$predecessor/$helper"; then
         return 1
       else
-        legacy_upgrade=yes
         service_intent || return 1
         if [[ "$intent" == absent ]] && safe_dir "$state/logs" && public_file "$state/logs/service.log"; then
           intent=present
@@ -314,7 +312,7 @@ retire_attempt() {
     private_file "$attempt/identity" && /bin/rm -f "$attempt/identity" || return 1
   fi
   local name path
-  for name in placed result result.tmp; do
+  for name in handoff placed result result.tmp; do
     path="$attempt/$name"
     if exists "$path"; then
       private_file "$path" && /bin/rm -f "$path" || return 1
@@ -367,8 +365,12 @@ prepare() {
       write_result "could not preserve the previous service settings"
       return 0
     fi
-  elif [[ "$legacy_upgrade" == yes ]] && ! capture_intent; then
-    write_result "could not preserve the legacy service settings"
+  elif [[ -z "$handoff_stage" ]] && ! capture_intent; then
+    write_result "could not save the service settings"
+    return 0
+  fi
+  if ! (set -C; printf '%s\n' "$token" > "$attempt/handoff"); then
+    write_result "could not bind background setup to the saved service settings"
     return 0
   fi
   if ! /bin/mkdir -p "$agents" || ! safe_dir "$agents"; then
@@ -394,38 +396,44 @@ prepare() {
   return 0
 }
 
-consume_handoff() {
-  if [[ -n "$handoff_stage" ]]; then
-    private_file "$handoff_stage/$marker_name" && private_file "$record" &&
-      /bin/rm -f "$handoff_stage/$marker_name" "$record"
-  fi
+matches_handoff() {
+  read_marker "$stage" && [[ "$token" == "$1" ]] && read_record && [[ "$intent" == present ]]
 }
 
-# Match only this provider, including disabled and superseded registrations.
-# -v gives a literal path field and does not require parsing the human summary.
 register_provider() {
   local extension="$app/Contents/PlugIns/DriveFileProvider.appex" paths path
+  local removed=()
   local cleanup_deadline
   [[ -d "$extension" && ! -L "$extension" ]] &&
     [[ "$(plist_string CFBundleIdentifier "$extension/Contents/Info.plist")" == "$provider_id" ]] || return 1
   bounded 5 "$lsregister" -f "$app" || printf 'Drive automatic setup: could not refresh Launch Services.\n' >&2
+  # Keep the existing registrations until PlugInKit has accepted the replacement.
+  bounded 5 /usr/bin/pluginkit -a "$extension" &&
+    bounded 5 /usr/bin/pluginkit -e use -i "$provider_id" || return 1
   cleanup_deadline=$((SECONDS + 5))
   paths=$(setup_deadline="$cleanup_deadline" provider_paths) || paths=
   while IFS= read -r path; do
     [[ -n "$path" && "$path" != "$extension" ]] || continue
     absolute_path "$path" && [[ "$path" == */DriveFileProvider.appex ]] || continue
     if (( SECONDS >= cleanup_deadline )); then break; fi
-    if ! setup_deadline="$cleanup_deadline" bounded 3 /usr/bin/pluginkit -r "$path"; then
+    if setup_deadline="$cleanup_deadline" bounded 3 /usr/bin/pluginkit -r "$path"; then
+      removed+=("$path")
+    else
       printf 'Drive automatic setup: could not remove a stale File Provider registration.\n' >&2
     fi
   done <<< "$paths"
-  bounded 5 /usr/bin/pluginkit -a "$extension" &&
-    bounded 5 /usr/bin/pluginkit -e use -i "$provider_id" || return 1
   local retry
   for retry in 1 2 3; do
-    paths=$(provider_paths) || return 1
-    if /usr/bin/grep -Fxq "$extension" <<< "$paths"; then return 0; fi
+    if active_provider "$extension"; then return 0; fi
     if (( retry < 3 )); then /bin/sleep 1; fi
+  done
+  # Verification can fail after stale paths were removed. Restore whatever
+  # we removed, using a separate bounded window even if verification timed out.
+  local rollback_deadline=$((SECONDS + 8))
+  for path in ${removed[@]+"${removed[@]}"}; do
+    if ! setup_deadline="$rollback_deadline" bounded 3 /usr/bin/pluginkit -a "$path"; then
+      printf 'Drive automatic setup: could not restore a previous File Provider registration.\n' >&2
+    fi
   done
   return 1
 }
@@ -433,6 +441,21 @@ register_provider() {
 provider_paths() {
   bounded 5 /usr/bin/pluginkit -m -A -D -vv -i "$provider_id" |
     /usr/bin/sed -n 's/^[[:space:]]*Path = //p'
+}
+
+active_provider() {
+  # Without -A or -D, PlugInKit returns its selected match. Pair the
+  # enabled election on the summary line with that same entry's path.
+  local extension="$1" paths
+  paths=$(bounded 5 /usr/bin/pluginkit -m -vv -i "$provider_id" |
+    /usr/bin/awk -v id="$provider_id" '
+      $1 ~ /^[+=?!-]$/ { enabled = ($1 == "+" && index($2, id "(") == 1) }
+      /^[[:space:]]*Path = / {
+        sub(/^[[:space:]]*Path = /, "")
+        if (enabled) print
+        enabled = 0
+      }') || return 1
+  [[ "$paths" == "$extension" ]]
 }
 
 job_cleanup() {
@@ -455,15 +478,17 @@ service_running() {
 }
 
 run_job() (
-  local expected_hash="$1" job_uuid="$2" job_label job_plist existing_override binary setup_deadline
+  local expected_hash="$1" job_uuid="$2" expected_token job_label job_plist existing_override binary setup_deadline
   local registration_failed=0
   [[ "$job_uuid" =~ $uuid_pattern && "$expected_hash" =~ ^[a-fA-F0-9]{40}$ ]] || return 1
   job_label="dev.drivesync.homebrew.$job_uuid"
   job_plist="$HOME/Library/LaunchAgents/$job_label.plist"
   trap 'job_cleanup "$job_plist" "$job_label"' EXIT
   trap 'exit 1' HUP INT TERM
-  if ! current_attempt || ! user_paths || ! choose_intent || [[ "$intent" != present ]]; then
-    write_result "could not verify the upgrade handoff"
+  if ! current_attempt || ! private_file "$attempt/handoff" ||
+     ! IFS= read -r expected_token < "$attempt/handoff" || [[ ! "$expected_token" =~ $uuid_pattern ]] ||
+     ! user_paths || ! matches_handoff "$expected_token"; then
+    write_result service-cancelled
     return 1
   fi
   existing_override=$override
@@ -497,26 +522,47 @@ run_job() (
     write_result "the installed CLI is missing or unsafe"
     return 1
   fi
-  unset DRIVE_STATE_DIR DRIVE_HOST_APP
+  if ! service_intent || [[ "$intent" == present && "$override" != "$existing_override" ]] ||
+     ! matches_handoff "$expected_token" || [[ "$override" != "$existing_override" ]]; then
+    write_result service-cancelled
+    return 1
+  fi
+  unset DRIVE_STATE_DIR DRIVE_HOST_APP DRIVE_SERVICE_LABEL DRIVE_HOMEBREW_HANDOFF
   if [[ -n "$existing_override" ]]; then export DRIVE_STATE_DIR="$existing_override"; fi
-  if ! bounded 15 "$binary" service install --binary "$binary" || ! service_running; then
-    write_result "could not start the per-user service"
+  if ! DRIVE_HOMEBREW_HANDOFF="$expected_token" bounded 15 "$binary" service install --binary "$binary"; then
+    if ! matches_handoff "$expected_token"; then
+      write_result service-cancelled
+    elif [[ "$registration_failed" == 1 ]]; then
+      write_result provider-and-service-failed
+    else
+      write_result "could not start the per-user service"
+    fi
+    return 1
+  fi
+  if ! service_running; then
+    if [[ "$registration_failed" == 1 ]]; then
+      write_result provider-and-service-failed
+    else
+      write_result "could not start the per-user service"
+    fi
     return 1
   fi
   current_attempt || return 1
-  if ! consume_handoff; then
-    write_result "the service started but its upgrade handoff could not be cleared"
-    return 1
+  # The CLI consumes the private record under the service lifecycle lock.
+  if read_marker "$stage" && [[ "$token" == "$expected_token" ]]; then
+    if ! /bin/rm -f "$stage/$marker_name"; then
+      repair "the service started but the staged marker could not be cleared"
+    fi
   fi
   if [[ "$registration_failed" == 1 ]]; then
-    write_result "the service started, but the installed File Provider extension could not be registered"
+    write_result provider-failed
     return 1
   fi
   write_result ok
 )
 
 finish_setup() {
-  local result job_uuid wait_until=$((SECONDS + 75))
+  local result job_uuid wait_until=$((SECONDS + 85))
   if ! private_dir "$attempt" || ! private_file "$attempt/identity" ||
      ! IFS= read -r job_uuid < "$attempt/identity" || [[ ! "$job_uuid" =~ $uuid_pattern ]] ||
      ! (set -C; printf '%s\n' "$job_uuid" > "$attempt/placed"); then
@@ -534,10 +580,21 @@ finish_setup() {
   if ! retire_attempt; then
     repair "could not clear the completed setup attempt"
   fi
-  if [[ "$result" != ok ]]; then
-    repair "$result"
-    return 1
-  fi
+  case "$result" in
+    ok) return 0 ;;
+    service-cancelled)
+      printf 'Drive did not start the service because the saved service settings were removed or changed.\n' >&2
+      ;;
+    provider-failed)
+      printf 'Drive started the service but could not activate the installed File Provider. Enable Drive under File Providers in System Settings. If Finder still cannot see Drive, run brew reinstall --cask gordonbeeming/tap/drive to retry registration.\n' >&2
+      ;;
+    provider-and-service-failed)
+      repair "could not activate the installed File Provider or start the per-user service"
+      printf 'Run brew reinstall --cask gordonbeeming/tap/drive to retry File Provider registration.\n' >&2
+      ;;
+    *) repair "$result" ;;
+  esac
+  return 1
 }
 
 main() {

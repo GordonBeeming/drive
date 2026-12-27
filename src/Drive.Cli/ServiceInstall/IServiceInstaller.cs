@@ -20,7 +20,8 @@ internal interface IServiceInstaller
 
 /// <param name="BinaryPath">Absolute path of the <c>drive</c> binary the service runs.</param>
 /// <param name="StateDirectoryOverride">The <c>DRIVE_STATE_DIR</c> in effect at install time, so the service uses the same state as the shell that installed it.</param>
-internal sealed record ServiceInstallRequest(string BinaryPath, string? StateDirectoryOverride);
+/// <param name="HomebrewHandoff">The pending setup identifier. A manual install has none.</param>
+internal sealed record ServiceInstallRequest(string BinaryPath, string? StateDirectoryOverride, string? HomebrewHandoff = null);
 
 /// <summary>What the service manager says about the service, for <c>drive service status</c>.</summary>
 internal sealed record ServiceStatusReport(

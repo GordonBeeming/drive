@@ -65,6 +65,7 @@ EOF_LS
 cat >"$work/bin/pluginkit" <<EOF_PK
 #!/bin/bash
 if [[ \$1 == -m ]]; then
+  printf '+    %s(1.0)\\n' '$bundle_id.FileProvider'
   printf '    Path = %s\\n' '$app/Contents/PlugIns/DriveFileProvider.appex'
 fi
 echo "plugin \$1" >>"$log"
@@ -92,6 +93,8 @@ EOF_INFO
 set -eu
 case "\$*" in
   "service install"*)
+    handoff="$HOME/Library/Application Support/$bundle_id/.homebrew-handoff"
+    [[ -n "\${DRIVE_HOMEBREW_HANDOFF:-}" && "\$(sed -n '3p' "\$handoff")" == "\$DRIVE_HOMEBREW_HANDOFF" ]]
     echo 'installed $version' >>"$log"
     /usr/bin/plutil -create xml1 "$plist"
     /usr/bin/plutil -insert Label -string "$label" "$plist"
@@ -103,6 +106,7 @@ case "\$*" in
     fi
     /usr/bin/plutil -convert xml1 "$plist"
     /bin/launchctl bootstrap "gui/\$(id -u)" "$plist"
+    mv "\$handoff" "$work/consumed-$version"
     ;;
   "service run") exec /bin/sleep 300 ;;
   "service status"*) echo 'Installed: yes'; echo 'State:     running (pid 123)' ;;

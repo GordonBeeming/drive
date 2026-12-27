@@ -75,6 +75,9 @@ enum Helper {
         log.info("helper connected to \(socketPath, privacy: .public)")
 
         let reader = Thread {
+            // A caller can stop waiting while macOS is still removing a domain. Chain domain
+            // mutations in socket order, without delaying other domains or ordinary file requests.
+            var lastMutation: [String: Task<Void, Never>] = [:]
             while true {
                 let request: HelperRequest
                 do {
@@ -84,7 +87,10 @@ enum Helper {
                     log.info("helper exiting: \(String(describing: error), privacy: .public)")
                     exit(0)
                 }
-                Task {
+                let domain = request.op == "add-domain" || request.op == "remove-domain" ? request.domain : nil
+                let previous = domain.flatMap { lastMutation[$0] }
+                let task = Task<Void, Never> {
+                    await previous?.value
                     let reply = await handle(request)
                     do {
                         try connection.write(reply)
@@ -92,6 +98,9 @@ enum Helper {
                         log.error("could not answer \(request.op, privacy: .public): \(String(describing: error), privacy: .public)")
                         exit(1)
                     }
+                }
+                if let domain {
+                    lastMutation[domain] = task
                 }
             }
         }

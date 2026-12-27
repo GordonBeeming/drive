@@ -28,8 +28,37 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
     private const string Launchctl = "launchctl";
     private const int BootstrapAttempts = 3;
 
+    private string SetupDirectory => Path.Combine(options.HomeDirectory, "Library", "Application Support", "drive");
+    private string HandoffPath => Path.Combine(SetupDirectory, ".homebrew-handoff");
+
+    // Install and explicit removal must agree on the last user decision, including across CLI processes.
+    private ValueTask<IAsyncDisposable> LockServiceAsync(CancellationToken ct) =>
+        AtomicFile.LockAsync(Path.Combine(SetupDirectory, ".service.lock"), TimeSpan.FromSeconds(10), ct);
+
+    private bool HasMatchingHandoff(ServiceInstallRequest request)
+    {
+        if (options.Label != ServiceDefaults.Label || !Guid.TryParseExact(request.HomebrewHandoff, "D", out _)
+            || !File.Exists(HandoffPath) || new FileInfo(HandoffPath).LinkTarget is not null
+            || new DirectoryInfo(SetupDirectory).LinkTarget is not null)
+        {
+            return false;
+        }
+
+        // The installer writes uid, version, attempt id, decision, state folder and reinstall receipt.
+        var fields = File.ReadAllLines(HandoffPath);
+        return fields.Length == 6 && fields[0] == options.UserId.ToString(CultureInfo.InvariantCulture)
+            && fields[2] == request.HomebrewHandoff && fields[3] == "present"
+            && fields[4] == (request.StateDirectoryOverride ?? string.Empty);
+    }
+
     public async Task InstallAsync(ServiceInstallRequest request, CancellationToken cancellationToken)
     {
+        await using var serviceLock = await LockServiceAsync(cancellationToken).ConfigureAwait(false);
+        if (request.HomebrewHandoff is not null && !HasMatchingHandoff(request))
+        {
+            throw new ServiceInstallException("The Homebrew setup request was withdrawn or replaced. The service was left unchanged.");
+        }
+
         Directory.CreateDirectory(options.LaunchAgentsDirectory);
         PrepareLog(rotate: true);
 
@@ -59,10 +88,15 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
         }
 
         await BootstrapAsync(cancellationToken).ConfigureAwait(false);
+        if (request.HomebrewHandoff is not null && HasMatchingHandoff(request))
+        {
+            File.Delete(HandoffPath);
+        }
     }
 
     public async Task<bool> UninstallAsync(CancellationToken cancellationToken)
     {
+        await using var serviceLock = await LockServiceAsync(cancellationToken).ConfigureAwait(false);
         var removedAnything = false;
         if (await IsLoadedAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -80,11 +114,9 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
         // The cask keeps its handoff under the default home regardless of DRIVE_STATE_DIR.
         if (options.Label == ServiceDefaults.Label)
         {
-            var directory = Path.Combine(options.HomeDirectory, "Library", "Application Support", "drive");
-            var handoff = Path.Combine(directory, ".homebrew-handoff");
-            if (File.Exists(handoff) && new DirectoryInfo(directory).LinkTarget is null)
+            if (File.Exists(HandoffPath) && new DirectoryInfo(SetupDirectory).LinkTarget is null)
             {
-                File.Delete(handoff);
+                File.Delete(HandoffPath);
             }
         }
 

@@ -232,6 +232,31 @@ public sealed class LaunchAgentTests
     }
 
     [Fact]
+    public async Task Automatic_install_cannot_replay_a_consumed_or_revoked_handoff()
+    {
+        using var home = new TempDirectory();
+        var runner = new ScriptedRunner().Script("print", NotLoaded, Loaded).Script("bootstrap", Ok).Script("bootout", Ok);
+        var (_, options) = Create(home, runner);
+        options = options with { Label = ServiceDefaults.Label };
+        var installer = new MacOsServiceInstaller(options, runner);
+        var directory = home.Combine("Library", "Application Support", "drive");
+        Directory.CreateDirectory(directory);
+        var record = Path.Combine(directory, ".homebrew-handoff");
+        var token = Guid.NewGuid().ToString("D");
+        var request = new ServiceInstallRequest("/opt/drive", home.Combine("state"), token);
+        var data = $"501\n1.0.0\n{token}\npresent\n{request.StateDirectoryOverride}\n\n";
+        await File.WriteAllTextAsync(record, data);
+        await installer.InstallAsync(request, CancellationToken.None);
+        Assert.False(File.Exists(record));
+        await Assert.ThrowsAsync<ServiceInstallException>(() => installer.InstallAsync(request, CancellationToken.None));
+        await File.WriteAllTextAsync(record, data);
+        Assert.True(await installer.UninstallAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<ServiceInstallException>(() => installer.InstallAsync(request, CancellationToken.None));
+        Assert.False(File.Exists(options.PlistPath));
+        Assert.Single(runner.Calls, call => call.StartsWith("bootstrap", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Uninstall_boots_out_and_deletes_the_plist_and_is_safe_to_repeat()
     {
         using var home = new TempDirectory();

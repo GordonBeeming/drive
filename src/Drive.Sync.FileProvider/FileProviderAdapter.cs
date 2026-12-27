@@ -24,7 +24,7 @@ namespace Drive.Sync.FileProvider;
 /// bytes the extension hands over for upload are staged until the engine has uploaded them; edits made straight to
 /// a file in the domain folder are read from there.
 /// </remarks>
-public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAdapterStartupRecovery, IDetachableAdapter, IDomainRequestHandler
+public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAdapterStartupRecovery, IDetachableAdapter, IAttachRollbackAdapter, IDomainRequestHandler
 {
     private static readonly string[] SplitSeparator = ["/"];
 
@@ -390,18 +390,46 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
             return DetachResult.None;
         }
 
-        string? preserved;
         try
         {
             var domainPath = _domainPath ?? await _host.GetDomainPathAsync(_domain, cancellationToken).ConfigureAwait(false);
-            RemoveLink(domainPath);
-            preserved = await _host.RemoveDomainAsync(_domain, cancellationToken).ConfigureAwait(false);
+            var preserved = await RemoveDomainAsync(domainPath, cancellationToken).ConfigureAwait(false);
+            return CompleteDetach(preserved);
         }
         catch (HostUnavailableException ex)
         {
             throw new IOException($"The File Provider helper could not detach domain '{_domain}'.", ex);
         }
+    }
 
+    /// <summary>Rolls back only a domain whose add operation returned successfully for this adapter.</summary>
+    public async Task RollbackAttachAsync(CancellationToken cancellationToken)
+    {
+        _detached = true;
+        if (!_runtime.IsStarted || _domainPath is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var preserved = await RemoveDomainAsync(_domainPath, cancellationToken).ConfigureAwait(false);
+            CompleteDetach(preserved);
+        }
+        catch (HostUnavailableException ex)
+        {
+            throw new IOException($"The File Provider helper could not roll back domain '{_domain}'.", ex);
+        }
+    }
+
+    private async Task<string?> RemoveDomainAsync(string? domainPath, CancellationToken cancellationToken)
+    {
+        RemoveLink(domainPath);
+        return await _host.RemoveDomainAsync(_domain, cancellationToken).ConfigureAwait(false);
+    }
+
+    private DetachResult CompleteDetach(string? preserved)
+    {
         _log.LogInformation("Removed domain {Domain}.", _domain);
         if (preserved is not null)
         {

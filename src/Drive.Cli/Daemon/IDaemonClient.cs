@@ -22,7 +22,7 @@ internal interface IDaemonClient : IAsyncDisposable
 
     Task<RuleSet> AddRulesAsync(string mount, RuleSet rules, CancellationToken cancellationToken);
 
-    Task ResetAsync(string mount, CancellationToken cancellationToken);
+    Task<string?> ResetAsync(string mount, CancellationToken cancellationToken);
 
     Task RetryFailedAsync(string mount, CancellationToken cancellationToken);
 
@@ -104,7 +104,7 @@ internal sealed class SocketDaemonClient(DaemonControlClient inner) : IDaemonCli
     public Task<RuleSet> AddRulesAsync(string mount, RuleSet rules, CancellationToken cancellationToken) =>
         inner.AddRulesAsync(mount, rules, cancellationToken);
 
-    public Task ResetAsync(string mount, CancellationToken cancellationToken) => inner.ResetAsync(mount, cancellationToken);
+    public Task<string?> ResetAsync(string mount, CancellationToken cancellationToken) => inner.ResetAsync(mount, cancellationToken);
 
     public Task RetryFailedAsync(string mount, CancellationToken cancellationToken) => inner.RetryFailedAsync(mount, cancellationToken);
 

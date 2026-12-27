@@ -207,9 +207,18 @@ Work down this list:
 
    There should be one line, starting with `+`, whose path is under `/Applications/Drive.app`.
 
-### The extension is listed from another path
+### The extension is missing or listed from another path
 
-This happens on a machine that has built Drive from source: macOS keeps the extension of every build it has seen, and may pick an old Debug build over the installed app. Remove the others and enable the installed one:
+Installing the service alone does not register the extension. If automatic setup reports a registration problem, register the installed copy and check which path macOS selected.
+
+```sh
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/Drive.app
+pluginkit -a /Applications/Drive.app/Contents/PlugIns/DriveFileProvider.appex
+pluginkit -e use -i dev.drivesync.Drive.FileProvider
+pluginkit -m -vv -i dev.drivesync.Drive.FileProvider
+```
+
+On a machine that has built Drive from source, macOS keeps the extension of every build it has seen, and may pick an old Debug build over the installed app. Remove the others and enable the installed one:
 
 ```sh
 pluginkit -r "<path to the other Drive.app>/Contents/PlugIns/DriveFileProvider.appex"

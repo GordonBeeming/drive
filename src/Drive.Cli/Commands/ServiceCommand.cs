@@ -111,7 +111,10 @@ internal static class ServiceCommand
         var mounts = await DaemonCommands.MountNamesAsync(daemon, mount, cancellationToken).ConfigureAwait(false);
         foreach (var name in mounts)
         {
-            await daemon.ResetAsync(name, cancellationToken).ConfigureAwait(false);
+            if (await daemon.ResetAsync(name, cancellationToken).ConfigureAwait(false) is { } progress)
+            {
+                context.Console.Out.WriteLine($"Reset accepted for {name}. Still starting. {progress}");
+            }
         }
 
         context.Console.Out.WriteLine(mounts.Count == 0 ? "No mounts are attached." : $"Reset {string.Join(", ", mounts)}.");
@@ -209,7 +212,8 @@ internal static class ServiceCommand
         var binary = BinaryLocator.Resolve(binaryOption, Environment.ProcessPath);
         var installer = context.CreateServiceInstaller();
         await installer.InstallAsync(
-            new ServiceInstallRequest(binary, context.Paths.StateDirectoryOverridden ? context.Paths.StateDirectory : null),
+            new ServiceInstallRequest(binary, context.Paths.StateDirectoryOverridden ? context.Paths.StateDirectory : null,
+                Environment.GetEnvironmentVariable("DRIVE_HOMEBREW_HANDOFF")),
             cancellationToken).ConfigureAwait(false);
 
         context.Console.Out.WriteLine($"Installed and started the service, running {binary}.");

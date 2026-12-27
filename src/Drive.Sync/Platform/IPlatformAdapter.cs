@@ -382,6 +382,13 @@ public interface IDetachableAdapter
     Task<IReadOnlyList<string>> FindUnsyncedAsync(CancellationToken cancellationToken);
 }
 
+/// <summary>Adapter cleanup specific to an attach that never became ready.</summary>
+public interface IAttachRollbackAdapter
+{
+    /// <summary>Undoes only domain state this adapter confirmed creating during the failed attach.</summary>
+    Task RollbackAttachAsync(CancellationToken cancellationToken);
+}
+
 /// <summary>
 /// Thrown by <see cref="IPlatformAdapter.HydrateAsync"/>, <see cref="IPlatformAdapter.EvictAsync"/>,
 /// <see cref="IPlatformAdapter.RemoveAsync"/> and <see cref="IPlatformAdapter.MaterializePlaceholderAsync"/> when the
