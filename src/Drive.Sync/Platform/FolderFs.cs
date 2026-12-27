@@ -534,7 +534,7 @@ internal sealed partial class FolderFs
             if (!removed)
             {
                 var errno = Marshal.GetLastPInvokeError();
-                if (errno != Native.ENOTEMPTY && errno != Native.EEXIST && errno != Native.ENOENT)
+                if (errno != native.ENOTEMPTY && errno != Native.EEXIST && errno != Native.ENOENT)
                 {
                     throw native.Error("delete ignored entry", targetRel, errno);
                 }
