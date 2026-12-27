@@ -15,6 +15,28 @@ public sealed class LeaseEvidenceTests
     private static long Cursor(TestDevice device) => device.Daemon.GetStatus(null, null).Mounts[0].Cursor;
 
     [Fact]
+    public async Task Losing_a_lease_after_a_metadata_change_does_not_copy_unchanged_bytes()
+    {
+        var server = new FakeDriveServer();
+        var mount = server.CreateMount("touch");
+        const string path = "report.txt";
+        await server.SeedFileAsync(mount.Id, path, TestDevice.Random(2000, seed: 11));
+        await using var device = await TestDevice.StartAsync(server, "a", adapterTweak: options =>
+        {
+            options.UseWatcher = false;
+            options.ScanInterval = TimeSpan.FromHours(1);
+        });
+        await device.AttachAsync(mount);
+        await device.Daemon.PullAsync(null, device.PathOf(path), true, CancellationToken.None);
+        File.SetLastWriteTimeUtc(device.PathOf(path), DateTime.UtcNow.AddMinutes(-1));
+        var node = server.Find(mount.Id, path) ?? throw new InvalidOperationException("Missing server node.");
+        await server.CreateClient(DeviceId.New()).RequestLeaseAsync(node.Id, CancellationToken.None);
+        await device.EventuallyStateAsync(path, "placeholder");
+        Assert.Empty(Directory.GetFiles(device.Root, "report (conflict*"));
+        Assert.DoesNotContain(server.AllPaths(mount.Id), p => p.Contains("conflict", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task A_renewal_that_takes_the_lease_back_does_not_make_an_edit_made_meanwhile_a_version()
     {
         var server = new FakeDriveServer { LeaseLength = TimeSpan.FromDays(1) };

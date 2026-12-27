@@ -786,7 +786,10 @@ internal sealed partial class MountEngine
                 return;
             }
 
-            dirty = row.VersionNumber == 0 || chunks.Hash != row.Hash;
+            // Eviction checks the adapter's clean record. Refresh it for a touch only if the exact
+            // generation we hashed is still there. A later save must survive as a conflict copy.
+            dirty = row.VersionNumber == 0 || chunks.Hash != row.Hash
+                || !await _adapter.MarkCleanAsync(path, chunks.Hash, generation, ct).ConfigureAwait(false);
         }
 
         if (!dirty)
