@@ -39,6 +39,11 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
             environment[DriveEnvironment.StateDirectory] = request.StateDirectoryOverride;
         }
 
+        if (BinaryLocator.HostAppFor(request.BinaryPath) is { } hostApp)
+        {
+            environment[Drive.Sync.FileProvider.FileProviderOptions.HostAppVariable] = hostApp;
+        }
+
         var plist = LaunchAgentPlist.Render(
             options.Label,
             [request.BinaryPath, "service", "run"],
@@ -69,6 +74,18 @@ internal sealed partial class MacOsServiceInstaller(MacOsServiceOptions options,
         {
             File.Delete(options.PlistPath);
             removedAnything = true;
+        }
+
+        // Explicit removal supersedes a failed Homebrew upgrade, even if it left no plist.
+        // The cask keeps its handoff under the default home regardless of DRIVE_STATE_DIR.
+        if (options.Label == ServiceDefaults.Label)
+        {
+            var directory = Path.Combine(options.HomeDirectory, "Library", "Application Support", "drive");
+            var handoff = Path.Combine(directory, ".homebrew-handoff");
+            if (File.Exists(handoff) && new DirectoryInfo(directory).LinkTarget is null)
+            {
+                File.Delete(handoff);
+            }
         }
 
         return removedAnything;

@@ -272,7 +272,7 @@ public sealed class SyncDaemon : IAsyncDisposable
 
     private SyncContext Context => _ctx ?? throw new InvalidOperationException("The daemon is not started.");
 
-    private MountEngine StartEngine(AttachmentRow attachment)
+    private MountEngine StartEngine(AttachmentRow attachment, bool initialAttach = false)
     {
         var context = Context;
         var adapterState = Path.Combine(
@@ -280,7 +280,7 @@ public sealed class SyncDaemon : IAsyncDisposable
         Directory.CreateDirectory(adapterState);
         var adapter = _adapters.Create(new PlatformAdapterContext(
             attachment.MountId, attachment.MountName, attachment.LocalPath, adapterState));
-        var engine = new MountEngine(context, attachment, adapter) { Steps = EngineSteps };
+        var engine = new MountEngine(context, attachment, adapter, initialAttach) { Steps = EngineSteps };
         lock (_engines)
         {
             _engines[attachment.MountId] = engine;
@@ -335,7 +335,7 @@ public sealed class SyncDaemon : IAsyncDisposable
             context.Store.UpsertAttachment(row);
             try
             {
-                engine = StartEngine(row);
+                engine = StartEngine(row, initialAttach: true);
             }
             catch
             {
@@ -375,9 +375,14 @@ public sealed class SyncDaemon : IAsyncDisposable
         await engine.StopAsync().ConfigureAwait(false);
         if (engine.Adapter is IDetachableAdapter detachable)
         {
+            using var rollbackTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             try
             {
-                await detachable.DetachAsync(CancellationToken.None).ConfigureAwait(false);
+                await detachable.DetachAsync(rollbackTimeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (rollbackTimeout.IsCancellationRequested)
+            {
+                _log.LogWarning("Could not finish the platform cleanup for attaching '{Mount}' within the rollback limit.", engine.MountName);
             }
             catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
             {
@@ -489,6 +494,25 @@ public sealed class SyncDaemon : IAsyncDisposable
         finally
         {
             _mountsGate.Release();
+        }
+
+        if (replacement.Adapter is IPlatformAdapterStartupRecovery)
+        {
+            // Rebuilding a large mount can take longer than the provider timeout. Only bound the
+            // wait for platform startup, leaving the engine running if macOS still needs consent.
+            await Task.WhenAny(replacement.AdapterStarting, replacement.Ready)
+                .WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await Task.WhenAny(replacement.AdapterStarted, replacement.Ready)
+                    .WaitAsync(_options.InitialAttachTimeout, _options.TimeProvider, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                var message = replacement.Error ??
+                    $"Mount '{replacement.MountName}' is still starting. Check 'drive status' for progress.";
+                throw new SyncRequestException(ControlErrors.Internal, message);
+            }
         }
 
         await replacement.Ready.WaitAsync(cancellationToken).ConfigureAwait(false);

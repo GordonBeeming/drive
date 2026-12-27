@@ -185,11 +185,29 @@ public sealed class HostHelperBridge : IHostBridge
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            throw new HostUnavailableException($"The helper did not answer '{request.Op}' in time.");
+            throw new HostTransportException($"The helper did not answer '{request.Op}' in time.");
         }
 
         if (!reply.Ok)
         {
+            var helperError = reply.Error;
+            if (request.Op == HelperOps.AddDomain && helperError is not null &&
+                HostHelperFailure.TryFileProviderCode(helperError, out var code))
+            {
+                throw new HostFileProviderException(code);
+            }
+
+            if (request.Op == HelperOps.AddDomain && request.Domain is { } domain && helperError is not null &&
+                string.Equals(helperError, $"the folder of domain {domain} did not appear: not created", StringComparison.Ordinal))
+            {
+                throw new HostDomainFolderUnavailableException();
+            }
+
+            if (request.Op == HelperOps.AddDomain)
+            {
+                throw new HostUnavailableException("The helper could not add the File Provider domain.");
+            }
+
             throw new HostUnavailableException(reply.Error ?? $"The helper refused '{request.Op}'.");
         }
 
@@ -215,7 +233,7 @@ public sealed class HostHelperBridge : IHostBridge
         }
         catch (TimeoutException ex)
         {
-            throw new HostUnavailableException("The host app helper is not connected.", ex);
+            throw new HostTransportException("The host app helper is not connected.", ex);
         }
     }
 
@@ -491,7 +509,7 @@ public sealed class HostHelperBridge : IHostBridge
             {
                 if (_closed)
                 {
-                    throw new HostUnavailableException("The host app helper disconnected.");
+                    throw new HostTransportException("The host app helper disconnected.");
                 }
 
                 _pending[request.Id] = waiter;
@@ -514,7 +532,7 @@ public sealed class HostHelperBridge : IHostBridge
             }
             catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
             {
-                throw new HostUnavailableException("The host app helper disconnected.", ex);
+                throw new HostTransportException("The host app helper disconnected.", ex);
             }
             finally
             {
@@ -562,7 +580,7 @@ public sealed class HostHelperBridge : IHostBridge
 
             foreach (var waiter in waiting)
             {
-                waiter.TrySetException(new HostUnavailableException($"The host app helper is gone: {reason}."));
+                waiter.TrySetException(new HostTransportException($"The host app helper is gone: {reason}."));
             }
 
             try
@@ -574,5 +592,59 @@ public sealed class HostHelperBridge : IHostBridge
                 // Already closed by the peer.
             }
         }
+    }
+}
+
+internal static class HostHelperFailure
+{
+    private static readonly int[] RetryableFileProviderCodes = [-2001, -2003, -2011, -2012, -2014];
+    private static readonly int[] KnownFileProviderCodes = [.. RetryableFileProviderCodes, -2004];
+
+    public static bool TryFileProviderCode(string message, out int code)
+    {
+        code = 0;
+        if (!message.Contains("NSFileProviderErrorDomain", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        foreach (var candidate in KnownFileProviderCodes)
+        {
+            var token = $"Code={candidate}";
+            var index = message.IndexOf(token, StringComparison.Ordinal);
+            if (index < 0)
+            {
+                continue;
+            }
+
+            var end = index + token.Length;
+            if (end < message.Length && (char.IsLetterOrDigit(message[end]) || message[end] is '-' or '.'))
+            {
+                continue;
+            }
+
+            code = candidate;
+            return true;
+        }
+
+        return false;
+    }
+
+    public static int? FindFileProviderCode(Exception exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is HostFileProviderException providerFailure)
+            {
+                return providerFailure.Code;
+            }
+
+            if (TryFileProviderCode(current.Message, out var code))
+            {
+                return code;
+            }
+        }
+
+        return null;
     }
 }

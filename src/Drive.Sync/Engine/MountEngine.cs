@@ -6,6 +6,7 @@ using Drive.Contracts.Mounts;
 using Drive.Contracts.Nodes;
 using Drive.Contracts.Sync;
 using Drive.Sync.Chunking;
+using Drive.Sync.Control;
 using Drive.Sync.Platform;
 using Drive.Sync.Rules;
 using Drive.Sync.State;
@@ -26,6 +27,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private readonly IPlatformAdapter _adapter;
     private readonly ILogger _log;
     private readonly bool _wasBootstrapped;
+    private readonly bool _isInitialAttach;
     private readonly FastCdcChunker _chunker = new();
     private readonly SemaphoreSlim _treeLock = new(1, 1);
     private readonly SemaphoreSlim _slots;
@@ -50,6 +52,8 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private readonly ConcurrentDictionary<NodeId, long> _grants = new();
     private readonly ConcurrentDictionary<ContentHash, Task> _sending = new();
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _adapterStarting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _adapterStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ChunkDownloader _downloader;
 
     private CancellationTokenSource? _cts;
@@ -73,11 +77,12 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     // Set while the adapter's view of the mount was reset: missing paths are put back, never deleted.
     private bool _viewReset;
 
-    public MountEngine(SyncContext ctx, AttachmentRow attachment, IPlatformAdapter adapter)
+    public MountEngine(SyncContext ctx, AttachmentRow attachment, IPlatformAdapter adapter, bool isInitialAttach = false)
     {
         _ctx = ctx;
         _adapter = adapter;
         _wasBootstrapped = attachment.Bootstrapped;
+        _isInitialAttach = isInitialAttach;
         MountId = attachment.MountId;
         MountName = attachment.MountName;
         LocalPath = attachment.LocalPath;
@@ -101,6 +106,12 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
 
     /// <summary>Completes once the mount has caught up with the server and scanned the local tree.</summary>
     public Task Ready => _ready.Task;
+
+    /// <summary>Signals the end of server catch-up, when the provider startup budget can begin.</summary>
+    public Task AdapterStarting => _adapterStarting.Task;
+
+    /// <summary>Completes when the platform adapter has started successfully.</summary>
+    public Task AdapterStarted => _adapterStarted.Task;
 
     /// <summary>The adapter this mount drives.</summary>
     public IPlatformAdapter Adapter => _adapter;
@@ -221,7 +232,8 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             // Interrupted transitions are finished before anything interprets a missing path.
             await RetryForeverAsync("resume conflicts", ResumeConflictsAsync, ct).ConfigureAwait(false);
             await RetryForeverAsync("catch up", EnsureBootstrappedAsync, ct).ConfigureAwait(false);
-            await _adapter.StartAsync(this, ct).ConfigureAwait(false);
+            _adapterStarting.TrySetResult();
+            await RetryAdapterStartAsync(ct).ConfigureAwait(false);
             await RetryForeverAsync("show files no longer ignored", ShowUnshownAsync, ct).ConfigureAwait(false);
 
             if (_wasBootstrapped && !_viewReset)
@@ -261,6 +273,86 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             _error = Failure.Describe(ex);
             _log.LogError(ex, "The mount stopped working.");
             _ready.TrySetException(ex);
+        }
+    }
+
+    private async Task RetryAdapterStartAsync(CancellationToken ct)
+    {
+        var attempt = 0;
+        var started = _ctx.Options.TimeProvider.GetTimestamp();
+        string? lastRecoveryMessage = null;
+        while (true)
+        {
+            var recovery = _adapter as IPlatformAdapterStartupRecovery;
+            CancellationTokenSource? attemptCancellation = null;
+            var startupToken = ct;
+            if (_isInitialAttach && recovery is not null)
+            {
+                var remaining = _ctx.Options.InitialAttachTimeout - _ctx.Options.TimeProvider.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero)
+                {
+                    throw new SyncRequestException(
+                        ControlErrors.Internal,
+                        lastRecoveryMessage ?? recovery.StartupTimeoutMessage(initialAttach: true));
+                }
+
+                attemptCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                attemptCancellation.CancelAfter(remaining);
+                startupToken = attemptCancellation.Token;
+            }
+
+            try
+            {
+                await _adapter.StartAsync(this, startupToken).ConfigureAwait(false);
+                _adapterStarted.TrySetResult();
+                return;
+            }
+            catch (OperationCanceledException) when (
+                attemptCancellation is { IsCancellationRequested: true } && !ct.IsCancellationRequested && recovery is not null)
+            {
+                throw new SyncRequestException(
+                    ControlErrors.Internal,
+                    lastRecoveryMessage ?? recovery.StartupTimeoutMessage(initialAttach: true));
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && recovery is not null && recovery.IsKnownStartupFailure(ex))
+            {
+                var message = recovery.StartupFailureMessage(ex, _isInitialAttach);
+                lastRecoveryMessage = message;
+                if (!recovery.IsRetryableStartupFailure(ex))
+                {
+                    throw new SyncRequestException(ControlErrors.Internal, message);
+                }
+
+                var remaining = _isInitialAttach
+                    ? _ctx.Options.InitialAttachTimeout - _ctx.Options.TimeProvider.GetElapsedTime(started)
+                    : Timeout.InfiniteTimeSpan;
+                if (_isInitialAttach && remaining <= TimeSpan.Zero)
+                {
+                    throw new SyncRequestException(ControlErrors.Internal, message);
+                }
+
+                _error = message;
+                if (recovery.IsUserActionRequired(ex))
+                {
+                    _state = "error";
+                }
+                if (attempt == 0)
+                {
+                    _log.LogWarning(ex, "{Message}", message);
+                }
+
+                var delay = Backoff.Delay(attempt++, _ctx.Options.BackoffInitial, _ctx.Options.BackoffCap);
+                if (_isInitialAttach)
+                {
+                    delay = delay < remaining ? delay : remaining;
+                }
+
+                await Task.Delay(delay, _ctx.Options.TimeProvider, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                attemptCancellation?.Dispose();
+            }
         }
     }
 

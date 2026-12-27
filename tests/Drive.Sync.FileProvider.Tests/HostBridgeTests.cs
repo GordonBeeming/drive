@@ -177,6 +177,32 @@ public sealed class HostBridgeTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_domain_folder_that_has_not_appeared_is_returned_as_a_safe_retryable_failure()
+    {
+        await using var helper = await ConnectHelperAsync(_ => new HelperReply
+        {
+            Ok = false,
+            Error = "the folder of domain m did not appear: not created",
+        });
+
+        var error = await Assert.ThrowsAsync<HostDomainFolderUnavailableException>(() =>
+            _bridge.AddDomainAsync("m", "Mount", CancellationToken.None));
+
+        Assert.DoesNotContain("not created", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task An_unclassified_domain_add_failure_does_not_forward_helper_text()
+    {
+        await using var helper = await ConnectHelperAsync(_ => new HelperReply { Ok = false, Error = "private helper detail" });
+
+        var error = await Assert.ThrowsAsync<HostUnavailableException>(() =>
+            _bridge.AddDomainAsync("m", "Mount", CancellationToken.None));
+
+        Assert.DoesNotContain("private helper detail", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task With_no_helper_connected_a_request_fails_after_the_connect_timeout()
     {
         await using var impatient = new HostHelperBridge(new HostHelperOptions
@@ -185,7 +211,7 @@ public sealed class HostBridgeTests : IAsyncLifetime
         });
         impatient.Start();
 
-        await Assert.ThrowsAsync<HostUnavailableException>(() => impatient.SignalWorkingSetAsync("m", CancellationToken.None));
+        await Assert.ThrowsAsync<HostTransportException>(() => impatient.SignalWorkingSetAsync("m", CancellationToken.None));
     }
 
     [Fact]
@@ -207,7 +233,7 @@ public sealed class HostBridgeTests : IAsyncLifetime
 
         await first.DisposeAsync();
 
-        await Assert.ThrowsAsync<HostUnavailableException>(() => held);
+        await Assert.ThrowsAsync<HostTransportException>(() => held);
         await using var second = await ConnectHelperAsync(_ => new HelperReply { Path = "/again" });
         Assert.Equal("/again", await _bridge.AddDomainAsync("m", "M", CancellationToken.None));
     }
