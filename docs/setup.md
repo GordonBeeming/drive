@@ -138,6 +138,8 @@ With this setting, creating a file in `src` keeps the project's ignored `node_mo
 
 Drive skips indexed paths and leaves cloud content alone. It also leaves a folder alone if it contains a hard-linked file, which can happen when a package manager shares dependencies across projects. The age you choose for ignored items is independent of `--cold-after`.
 
+If cleanup stops during a save, look for a file or folder starting with `drive-cleanup-recovered-` beside the original. Drive keeps these recovery copies out of sync and leaves them alone during future cleanup. Rename a copy to restore it after checking its contents. Filesystems without atomic no-replace renames cannot run ignored cleanup.
+
 Use `drive rule set artifacts --delete-ignored-after 0` to turn cleanup off.
 
 ## Stop syncing a mount here

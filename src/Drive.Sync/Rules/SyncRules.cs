@@ -1,4 +1,5 @@
 using Drive.Contracts;
+using Drive.Sync.Folder;
 
 namespace Drive.Sync.Rules;
 
@@ -162,10 +163,17 @@ public sealed class RuleMatcher
         // Patterns are held composed, so a path is compared composed: the system names files decomposed while a rule is typed either way.
         path = NameForms.Composed(path);
 
-        if (_segmentIgnores.Length > 0)
+        // An interrupted cleanup can leave a local-only recovery copy outside its original ignore
+        // pattern. Never adopt it or its descendants, even if the mount has no ignore rules left.
+        if (_segmentIgnores.Length > 0 || path.Contains(FolderFs.IgnoredRecoveryPrefix, StringComparison.Ordinal))
         {
             foreach (var segment in path.Split('/'))
             {
+                if (segment.StartsWith(FolderFs.IgnoredRecoveryPrefix, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+
                 foreach (var glob in _segmentIgnores)
                 {
                     if (GlobMatches(glob, segment))

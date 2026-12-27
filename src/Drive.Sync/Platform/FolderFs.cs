@@ -515,6 +515,11 @@ internal sealed partial class FolderFs
         BeforeChange?.Invoke(targetRel);
         if (!native.TryRenameWithoutReplacement(fd, leaf, fd, recovery, out var renameError))
         {
+            if (native.ExclusiveRenameUnsupported(renameError))
+            {
+                throw new NotSupportedException("This filesystem does not support an atomic rename without replacement.");
+            }
+
             return renameError == Native.ENOENT ? false : throw native.Error("move aside ignored entry", targetRel, renameError);
         }
 
@@ -929,6 +934,8 @@ internal sealed partial class FolderFs
             return result == 0;
         }
 
+        public bool ExclusiveRenameUnsupported(int errno) => errno == EINVAL || errno == ENOTSUP || errno == ENOSYS;
+
         public bool TryRenameExclusive(int fromFd, string from, int toFd, string to, out int errno, Func<bool> destinationExists)
         {
             if (TryRenameWithoutReplacement(fromFd, from, toFd, to, out errno))
@@ -936,7 +943,7 @@ internal sealed partial class FolderFs
                 return true;
             }
 
-            if (errno != EINVAL && errno != ENOTSUP && errno != ENOSYS)
+            if (!ExclusiveRenameUnsupported(errno))
             {
                 return false;
             }

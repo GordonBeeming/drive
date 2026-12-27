@@ -44,6 +44,11 @@ internal sealed partial class MountEngine
                     removed++;
                 }
             }
+            catch (NotSupportedException ex)
+            {
+                _log.LogWarning(ex, "Stopping ignored cleanup for {Mount} because safe removal is unavailable.", MountName);
+                break;
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 _log.LogWarning(ex, "Could not clean ignored item {Mount}/{Path}.", MountName, candidate.Path);

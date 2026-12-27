@@ -4,6 +4,16 @@ namespace Drive.Sync.Tests;
 
 public sealed class RulesTests
 {
+    [Fact]
+    public void Interrupted_cleanup_recovery_copies_never_sync_even_after_rules_change()
+    {
+        var rules = Matcher(new RuleSet(IgnoreGlobs: []));
+        var recovered = Drive.Sync.Folder.FolderFs.IgnoredRecoveryName(".env");
+        Assert.True(rules.IsIgnored(recovered));
+        Assert.True(rules.IsIgnored($"app/{recovered}/secrets"));
+        Assert.False(rules.IsIgnored($"app/other-{recovered}"));
+    }
+
     private static RuleMatcher Matcher(RuleSet? rules = null) => new((rules ?? new RuleSet()).WithDefaults());
 
     [Theory]
