@@ -48,6 +48,24 @@ public sealed class ScriptedAdapter(IPlatformAdapter inner) : IPlatformAdapter
 
     public bool ReportsAccess => ReportsAccessOverride ?? inner.ReportsAccess;
 
+    public bool AccessProbeUnavailable { get; set; }
+
+    public bool? MaintenanceAccessTimes => AccessProbeUnavailable ? null : ReportsAccessOverride ?? inner.MaintenanceAccessTimes;
+
+    public Action<string>? OnMaintenanceInspection { get; set; }
+
+    public bool? CanInspectMaintenanceEntry(string fullPath)
+    {
+        OnMaintenanceInspection?.Invoke(fullPath);
+        return inner.CanInspectMaintenanceEntry(fullPath);
+    }
+
+    public Task<LocalState> GetMaintenanceFileStateAsync(string path, CancellationToken cancellationToken) =>
+        inner.GetMaintenanceFileStateAsync(path, cancellationToken);
+
+    /// <inheritdoc />
+    public string? IgnoredCleanupRoot => inner.IgnoredCleanupRoot;
+
     public async Task UpdatePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken)
     {
         await BeforeAsync(nameof(UpdatePlaceholderAsync), spec.Path, cancellationToken);
@@ -64,6 +82,12 @@ public sealed class ScriptedAdapter(IPlatformAdapter inner) : IPlatformAdapter
     {
         await BeforeAsync(nameof(HydrateAsync), path, cancellationToken);
         await inner.HydrateAsync(path, content, version, cancellationToken);
+    }
+
+    public async Task EvictForMaintenanceAsync(PlaceholderSpec placeholder, (string Path, long Device, long Inode)? rootIdentity, CancellationToken ct)
+    {
+        await BeforeAsync(nameof(EvictAsync), placeholder.Path, ct);
+        await inner.EvictForMaintenanceAsync(placeholder, rootIdentity, ct);
     }
 
     public async Task EvictAsync(PlaceholderSpec placeholder, CancellationToken cancellationToken)
@@ -150,6 +174,7 @@ public sealed class ScriptedAdapter(IPlatformAdapter inner) : IPlatformAdapter
 
     public async Task<LocalState> GetStateAsync(string path, CancellationToken cancellationToken)
     {
+        await BeforeAsync(nameof(GetStateAsync), path, cancellationToken);
         var state = await inner.GetStateAsync(path, cancellationToken);
         OnState?.Invoke(path, state);
         return state;

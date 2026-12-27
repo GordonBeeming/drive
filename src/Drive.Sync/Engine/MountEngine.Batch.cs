@@ -289,6 +289,8 @@ internal sealed partial class MountEngine
 
                 // The session id is written down before the server hears of it, so a crash resumes the same session.
                 SavePlan(item.Transfer.Id, item.Plan);
+                // The upload snapshot may predate a newer edit observed while another file was hashing.
+                Store.FillMissingLocalSize(MountId, item.Node.NodeId, item.Plan.Size);
                 Store.SetState(MountId, item.Node.NodeId, NodeState.Uploading, current.Aux);
             }
         });

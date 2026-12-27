@@ -131,7 +131,7 @@ internal sealed partial class MountEngine
         if (Store.GetNode(MountId, RootId) is null)
         {
             Store.UpsertNode(new NodeRow(
-                MountId, RootId, null, string.Empty, NodeKind.Folder, null, 0, default, 0, NodeState.Hot, true, _ctx.NowMs, epoch, null));
+                MountId, RootId, null, string.Empty, NodeKind.Folder, null, 0, default, 0, NodeState.Hot, true, 0, epoch, null));
         }
     }
 
@@ -245,7 +245,7 @@ internal sealed partial class MountEngine
             {
                 Store.SetCursor(MountId, page.NextSeq);
             }
-        }, ct);
+        }, ct, invalidatesRetention: page.Changes.Count > 0);
 
     private async Task ApplyChangeAsync(Change change, CancellationToken ct)
     {
@@ -254,6 +254,11 @@ internal sealed partial class MountEngine
             case ChangeKind.NodeCreated:
                 if (change.NodeId is { } created && change.Name is { } createdName && change.NodeKind is { } createdKind)
                 {
+                    if (_activeRetention is not null && change.ParentId is { } parent && Store.GetPath(MountId, parent) is { } parentPath)
+                    {
+                        NoteRetentionChange(RelPath.Combine(parentPath, createdName));
+                    }
+
                     await ApplyServerNodeAsync(new ServerNode(created, change.ParentId, createdName, createdKind, change.Version), null, ct)
                         .ConfigureAwait(false);
                 }
@@ -274,6 +279,12 @@ internal sealed partial class MountEngine
 
                     if (row.ParentId != parentId || row.Name != name)
                     {
+                        NoteIndexedRetentionChange(updated);
+                        if (_activeRetention is not null && Store.GetPath(MountId, parentId) is { } parentPath)
+                        {
+                            NoteRetentionChange(RelPath.Combine(parentPath, name));
+                        }
+
                         await ApplyServerPlaceAsync(row, parentId, name, ct).ConfigureAwait(false);
                     }
                 }
@@ -285,6 +296,7 @@ internal sealed partial class MountEngine
                 {
                     var row = Store.GetNode(MountId, versioned)
                         ?? throw new FeedGapException($"Node {versioned} got a version before it was ever seen.");
+                    NoteIndexedRetentionChange(versioned);
                     await ApplyVersionAsync(row, version, change.OriginDeviceId == _ctx.DeviceId, ct).ConfigureAwait(false);
                 }
 
@@ -293,6 +305,7 @@ internal sealed partial class MountEngine
             case ChangeKind.NodeDeleted:
                 if (change.NodeId is { } deleted)
                 {
+                    NoteIndexedRetentionChange(deleted);
                     await ApplyRemoteDeleteKeepingMovedAsync(deleted, ct).ConfigureAwait(false);
                 }
 
@@ -327,6 +340,7 @@ internal sealed partial class MountEngine
                     }
                     else
                     {
+                        NoteIndexedRetentionChange(revoked);
                         await HandleLeaseLostAsync(revokedRow, null, ct).ConfigureAwait(false);
                     }
                 }
@@ -477,7 +491,7 @@ internal sealed partial class MountEngine
             MountId, server.Id, parent, server.Name, server.Kind, version2?.Id, version2?.Number ?? 0,
             version2?.Hash ?? default, version2?.Size ?? 0,
             server.Kind == NodeKind.Folder ? NodeState.Hot : NodeState.Placeholder,
-            true, _ctx.NowMs, epoch ?? 0, null);
+            true, 0, epoch ?? 0, null);
         IReadOnlyList<ChunkRef>? adoptedChunks = null;
 
         if (parentRow.State == NodeState.Collided)
@@ -513,7 +527,7 @@ internal sealed partial class MountEngine
                 var adopted = await MaterializeServerFileAsync(path, row, ct).ConfigureAwait(false);
                 if (adopted is not null)
                 {
-                    row = row with { State = NodeState.Hot };
+                    row = row with { State = NodeState.Hot, LastAccessMs = _ctx.NowMs };
                     adoptedChunks = ToRefs(adopted);
                 }
             }

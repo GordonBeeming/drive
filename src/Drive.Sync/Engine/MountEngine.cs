@@ -162,6 +162,12 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
 
     public async Task ReportAsync(LocalEvent localEvent, CancellationToken cancellationToken)
     {
+        NoteRetentionChange(localEvent.Path);
+        if (localEvent.OldPath is { } oldPath)
+        {
+            NoteRetentionChange(oldPath);
+        }
+
         switch (localEvent.Kind)
         {
             case LocalEventKind.OpenedCold:
@@ -403,7 +409,17 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
 
     public RuleSet GetRules() => _ruleSet;
 
-    public RuleSet SetRules(RuleSet update)
+    private readonly Lock _ruleLock = new();
+
+    public RuleSet SetRules(RuleSet update, bool append = false)
+    {
+        lock (_ruleLock)
+        {
+            return UpdateRules(update, append);
+        }
+    }
+
+    private RuleSet UpdateRules(RuleSet update, bool append)
     {
         try
         {
@@ -414,7 +430,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
             throw new SyncRequestException(Drive.Sync.Control.ControlErrors.BadRequest, ex.Message);
         }
 
-        var merged = _ruleSet.Merge(update);
+        var merged = append ? _ruleSet.Add(update) : _ruleSet.Merge(update);
         Store.SetRules(MountId, merged);
         _ruleSet = merged;
         _rules = new RuleMatcher(merged);
@@ -455,11 +471,16 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
     private static IReadOnlyList<ChunkRef> ToRefs(FileChunks chunks) =>
         chunks.Chunks.Select(c => new ChunkRef(c.Hash, c.Length)).ToList();
 
-    private async Task<T> WithTreeLockAsync<T>(Func<Task<T>> work, CancellationToken ct)
+    private async Task<T> WithTreeLockAsync<T>(Func<Task<T>> work, CancellationToken ct, bool invalidatesRetention = true)
     {
         await _treeLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (invalidatesRetention)
+            {
+                Interlocked.Increment(ref _retentionRevision);
+            }
+
             return await work().ConfigureAwait(false);
         }
         finally
@@ -468,12 +489,12 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
         }
     }
 
-    private Task WithTreeLockAsync(Func<Task> work, CancellationToken ct) =>
+    private Task WithTreeLockAsync(Func<Task> work, CancellationToken ct, bool invalidatesRetention = true) =>
         WithTreeLockAsync(async () =>
         {
             await work().ConfigureAwait(false);
             return 0;
-        }, ct);
+        }, ct, invalidatesRetention);
 
     private static DriveApiException ApiError(string code) => new(ApiProblem.For(code));
 

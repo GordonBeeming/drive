@@ -556,7 +556,7 @@ internal sealed class StateStore : IDisposable
         {
             Execute(
                 """
-                UPDATE nodes SET state = @s, version_id = @vi, version_number = @vn, hash = @h, size = @sz, last_access = @la, aux = NULL
+                UPDATE nodes SET state = @s, version_id = @vi, version_number = @vn, hash = @h, size = @sz, local_size = NULL, last_access = @la, aux = NULL
                 WHERE mount_id = @m AND node_id = @n
                 """,
                 ("s", (long)state), ("vi", versionId), ("vn", versionNumber), ("h", hash), ("sz", size), ("la", lastAccessMs),
@@ -761,28 +761,71 @@ internal sealed class StateStore : IDisposable
         }
     }
 
-    public IReadOnlyList<NodeRow> ListHotFilesOlderThan(MountId mountId, long cutoffMs, int limit)
+    public bool HasColdCandidates(MountId mountId, long cutoffMs)
     {
         lock (_gate)
         {
-            using var cmd = Command(
-                $"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m AND kind = 0 AND state = 2 AND last_access < @t ORDER BY last_access LIMIT @l",
-                ("m", mountId), ("t", cutoffMs), ("l", (long)limit));
-            return ReadNodes(cmd);
+            using var cmd = Command("SELECT EXISTS (SELECT 1 FROM nodes WHERE mount_id = @m AND kind = 0 AND state = 2 AND last_access < @t)",
+                ("m", mountId), ("t", cutoffMs));
+            return cmd.ExecuteScalar() is long exists && exists != 0;
         }
     }
 
-    public IReadOnlyDictionary<NodeState, long> CountByState(MountId mountId)
+    public (IReadOnlyList<NodeRow> Nodes, HashSet<NodeId> Pending) RetentionInventory(MountId mountId)
+    {
+        lock (_gate)
+        {
+            using var nodes = Command($"SELECT {NodeColumns} FROM nodes WHERE mount_id = @m", ("m", mountId));
+            var rows = ReadNodes(nodes);
+            using var transfers = Command(
+                "SELECT DISTINCT node_id FROM transfers WHERE mount_id = @m AND (kind <> @download OR state <> @failed)",
+                ("m", mountId), ("download", (long)TransferKind.Download), ("failed", (long)TransferState.Failed));
+            using var reader = transfers.ExecuteReader();
+            var pending = new HashSet<NodeId>();
+            while (reader.Read())
+            {
+                pending.Add(NodeId.From(Guid.Parse(reader.GetString(0))));
+            }
+
+            return (rows, pending);
+        }
+    }
+
+    public void FillMissingLocalSize(MountId mountId, NodeId nodeId, long size)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE nodes SET local_size = @size WHERE mount_id = @m AND node_id = @n AND local_size IS NULL",
+                ("size", size), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    public void ObserveLocalSize(MountId mountId, NodeId nodeId, long size)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE nodes SET local_size = @size WHERE mount_id = @m AND node_id = @n AND local_size IS NOT @size",
+                ("size", size), ("m", mountId), ("n", nodeId));
+        }
+    }
+
+    public IReadOnlyDictionary<NodeState, (long Count, long? Bytes)> FileTotals(MountId mountId)
     {
         lock (_gate)
         {
             using var cmd = Command(
-                "SELECT state, COUNT(*) FROM nodes WHERE mount_id = @m AND kind = 0 GROUP BY state", ("m", mountId));
+                """
+                SELECT state, COUNT(*),
+                    CASE WHEN state IN (@dirty, @uploading) THEN
+                        CASE WHEN COUNT(local_size) = COUNT(*) THEN SUM(local_size) END
+                    ELSE SUM(size) END
+                FROM nodes WHERE mount_id = @m AND kind = 0 GROUP BY state
+                """, ("m", mountId), ("dirty", (long)NodeState.Dirty), ("uploading", (long)NodeState.Uploading));
             using var reader = cmd.ExecuteReader();
-            var counts = new Dictionary<NodeState, long>();
+            var counts = new Dictionary<NodeState, (long Count, long? Bytes)>();
             while (reader.Read())
             {
-                counts[(NodeState)reader.GetInt64(0)] = reader.GetInt64(1);
+                counts[(NodeState)reader.GetInt64(0)] = (reader.GetInt64(1), reader.IsDBNull(2) ? null : reader.GetInt64(2));
             }
 
             return counts;

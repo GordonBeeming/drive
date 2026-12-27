@@ -24,7 +24,7 @@ internal static class DaemonCommands
     {
         var path = new Argument<string?>("path") { Description = "A file or folder: <mount>, <mount>/path or a local path. A mount is looked for first; ./name means a local folder, :name always a mount.", Arity = ArgumentArity.ZeroOrOne };
         var json = CommandHelpers.JsonOption();
-        var status = new Command("status", "Show whether you are signed in, what the sync service is doing and how each mount is doing.") { path, json };
+        var status = new Command("status", "Show sign-in and sync status, file counts and local and cloud-only sizes for each mount.") { path, json };
         status.SetHandler(context, (parse, ct) => StatusAsync(context, parse.GetValue(path), parse.GetValue(json), ct));
         return status;
     }
@@ -74,24 +74,42 @@ internal static class DaemonCommands
         var list = new Command("list", "Show a mount's rules.") { listMount, listJson };
         list.SetHandler(context, (parse, ct) => RuleListAsync(context, parse.GetRequiredValue(listMount), parse.GetValue(listJson), ct));
 
+        rule.Subcommands.Add(list);
+        rule.Subcommands.Add(CreateRuleUpdate(context, append: false));
+        rule.Subcommands.Add(CreateRuleUpdate(context, append: true));
+        return rule;
+    }
+
+    private static Command CreateRuleUpdate(CliContext context, bool append)
+    {
+        var action = append ? "Appends to the list." : "Replaces the list.";
         var setMount = new Argument<string>("mount") { Description = "Mount name or id." };
-        var marker = new Option<string[]>("--marker") { Description = "A file or folder name that marks a project root, such as .git. Repeat for several; replaces the current list." };
-        var ignore = new Option<string[]>("--ignore") { Description = "A pattern for paths that are never synced, such as node_modules. Repeat for several; replaces the current list." };
-        var cold = new Option<int?>("--cold-after") { Description = "Days without use before an uploaded file goes back to a placeholder." };
-        var noPull = new Option<string[]>("--no-pull-marker") { Description = "A file or folder name that marks a folder as never a project root, such as .drive-no-pull: opening a file in it brings down that file alone, and folders below it never pull it. Repeat for several; replaces the current list." };
-        var set = new Command("set", "Change a mount's rules. Anything you leave out stays as it is.") { setMount, marker, ignore, cold, noPull };
+        var marker = new Option<string[]>("--marker") { Description = $"A file or folder name that marks a project root, such as .git. Repeat for several. {action}" };
+        var ignore = new Option<string[]>("--ignore") { Description = $"A pattern for paths that are never synced, such as node_modules. Repeat for several. {action}" };
+        var cold = new Option<int?>("--cold-after") { Description = "Days of project inactivity before clean local files become placeholders. 0 makes them eligible immediately." };
+        var noPull = new Option<string[]>("--no-pull-marker") { Description = $"A file or folder name that marks a folder as never a project root, such as .drive-no-pull: opening a file in it brings down that file alone, and folders below it never pull it. Repeat for several. {action}" };
+        var delete = new Option<int?>("--delete-ignored-after") { Description = "Permanently delete ignored items, even without a cloud copy, after this many days without writes or project activity. 0 disables cleanup." };
+        var set = new Command(append ? "add" : "set", append
+            ? "Append patterns to a mount's lists, skipping duplicates."
+            : "Change a mount's rules. Anything you leave out stays as it is.") { setMount, marker, ignore, noPull };
+        if (!append)
+        {
+            set.Options.Add(cold);
+            set.Options.Add(delete);
+        }
+
         set.SetHandler(context, (parse, ct) => RuleSetAsync(
             context,
             parse.GetRequiredValue(setMount),
             parse.GetValue(marker),
             parse.GetValue(ignore),
-            parse.GetValue(cold),
+            append ? null : parse.GetValue(cold),
             parse.GetValue(noPull),
+            append ? null : parse.GetValue(delete),
+            append,
             ct));
 
-        rule.Subcommands.Add(list);
-        rule.Subcommands.Add(set);
-        return rule;
+        return set;
     }
 
     /// <summary>
@@ -193,6 +211,14 @@ internal static class DaemonCommands
                 .Select(m => (IReadOnlyList<string>)[m.Name, m.State, m.QueueDepth.ToString(System.Globalization.CultureInfo.InvariantCulture), FileCounts(m), m.LocalPath])
                 .ToList();
             text.Append('\n').Append(Formatting.Table(["MOUNT", "STATE", "QUEUE", "FILES", "PATH"], rows));
+            var storage = daemon.Mounts.Where(m => m.CloudOnlyBytes.HasValue)
+                .OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(StorageRow).ToList();
+            if (storage.Count > 0)
+            {
+                text.Append('\n').Append(Formatting.Table(["MOUNT", "LOCAL", "CLOUD ONLY", "TOTAL"], storage));
+            }
+
             foreach (var mount in daemon.Mounts)
             {
                 if (mount.StartupScan is { } scan)
@@ -246,6 +272,35 @@ internal static class DaemonCommands
         }
 
         return text.ToString();
+    }
+
+    private static IReadOnlyList<string> StorageRow(MountStatus mount)
+    {
+        var cloud = mount.CloudOnlyBytes.GetValueOrDefault();
+        if (mount.LocalBytes is not { } local)
+        {
+            return [mount.Name, "pending", Formatting.Size(cloud), "pending"];
+        }
+
+        var total = checked(local + cloud);
+        string Share(long bytes)
+        {
+            var size = Formatting.Size(bytes);
+            if (total == 0)
+            {
+                return size;
+            }
+
+            var percent = Math.Round(100m * bytes / total, 1);
+            return percent switch
+            {
+                0 when bytes > 0 => $"{size} (<0.1%)",
+                100 when bytes < total => $"{size} (>99.9%)",
+                _ => FormattableString.Invariant($"{size} ({percent:0.#}%)"),
+            };
+        }
+
+        return [mount.Name, Share(local), Share(cloud), Formatting.Size(total)];
     }
 
     private static string FileCounts(MountStatus mount) =>
@@ -316,7 +371,7 @@ internal static class DaemonCommands
         return ExitCodes.Success;
     }
 
-    private const int MaxColdAfterDays = 36_500;
+    private const int MaxColdAfterDays = RuleSet.MaxColdAfterDays;
 
     internal static async Task<int> RuleSetAsync(
         CliContext context,
@@ -325,11 +380,20 @@ internal static class DaemonCommands
         string[]? ignores,
         int? coldAfterDays,
         string[]? noPullMarkers,
+        int? deleteIgnoredAfterDays,
+        bool append,
         CancellationToken cancellationToken)
     {
-        if (markers is not { Length: > 0 } && ignores is not { Length: > 0 } && coldAfterDays is null && noPullMarkers is not { Length: > 0 })
+        if (markers is not { Length: > 0 } && ignores is not { Length: > 0 } && coldAfterDays is null && deleteIgnoredAfterDays is null && noPullMarkers is not { Length: > 0 })
         {
-            throw new UsageException("Nothing to change. Pass --marker, --ignore, --cold-after or --no-pull-marker.");
+            throw new UsageException(append
+                ? "Nothing to add. Pass --marker, --ignore or --no-pull-marker."
+                : "Nothing to change. Pass --marker, --ignore, --cold-after, --delete-ignored-after or --no-pull-marker.");
+        }
+
+        if (deleteIgnoredAfterDays is < 0 or > MaxColdAfterDays)
+        {
+            throw new UsageException($"--delete-ignored-after must be between 0 and {MaxColdAfterDays} days.");
         }
 
         // Large enough to mean "never", small enough that the service can turn it into a time span.
@@ -347,10 +411,18 @@ internal static class DaemonCommands
             markers is { Length: > 0 } ? markers : null,
             ignores is { Length: > 0 } ? ignores : null,
             coldAfterDays,
-            noPullMarkers is { Length: > 0 } ? noPullMarkers : null);
+            noPullMarkers is { Length: > 0 } ? noPullMarkers : null,
+            deleteIgnoredAfterDays);
 
         await using var daemon = await context.ConnectDaemon(context.Paths.StateDirectory, cancellationToken).ConfigureAwait(false);
-        var now = await daemon.SetRulesAsync(mount, update, cancellationToken).ConfigureAwait(false);
+        var now = append
+            ? await daemon.AddRulesAsync(mount, update, cancellationToken).ConfigureAwait(false)
+            : await daemon.SetRulesAsync(mount, update, cancellationToken).ConfigureAwait(false);
+        if (deleteIgnoredAfterDays.HasValue && now.DeleteIgnoredAfterDays != deleteIgnoredAfterDays)
+        {
+            throw new UsageException("The running service did not apply --delete-ignored-after. Update the service and try again.");
+        }
+
         context.Console.Out.Write(RenderRules(now));
         return ExitCodes.Success;
     }
@@ -359,7 +431,8 @@ internal static class DaemonCommands
         $"markers:    {string.Join(", ", rules.RootMarkers ?? [])}\n"
         + $"ignore:     {string.Join(", ", rules.IgnoreGlobs ?? [])}\n"
         + $"cold after: {rules.ColdAfterDays?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "never"} days\n"
-        + $"no pull:    {(rules.NoPullMarkers is { Count: > 0 } none ? string.Join(", ", none) : "-")}\n";
+        + $"no pull:    {(rules.NoPullMarkers is { Count: > 0 } none ? string.Join(", ", none) : "-")}\n"
+        + $"delete ignored after: {(rules.DeleteIgnoredAfterDays is > 0 ? $"{rules.DeleteIgnoredAfterDays} days (permanent)" : "off")}\n";
 
     /// <summary>The named mount, or every attached mount when none is named.</summary>
     internal static async Task<IReadOnlyList<string>> MountNamesAsync(IDaemonClient daemon, string? mount, CancellationToken cancellationToken)

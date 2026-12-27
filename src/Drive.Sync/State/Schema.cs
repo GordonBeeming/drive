@@ -124,5 +124,9 @@ internal static class Schema
         ALTER TABLE nodes ADD COLUMN name_form TEXT NOT NULL DEFAULT '';
         CREATE INDEX ix_nodes_name_form ON nodes (mount_id, parent_id, name_form);
         """,
+        // 9: pending edits can differ in length from the server version. A scan fills older pending rows.
+        """
+        ALTER TABLE nodes ADD COLUMN local_size INTEGER NULL;
+        """,
     ];
 }

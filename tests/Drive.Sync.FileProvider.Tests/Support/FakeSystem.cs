@@ -118,6 +118,14 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
         }
     }
 
+    public void MarkDataless(string path)
+    {
+        lock (_gate)
+        {
+            _dataless.Add(path);
+        }
+    }
+
     public string FullPath(string path) => Path.Combine(DomainPath, path.Replace('/', Path.DirectorySeparatorChar));
 
     // ---- IHostBridge ----
@@ -422,7 +430,7 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
                 return null;
             }
 
-            return found with { IsDataless = !found.IsDirectory && _dataless.Contains(relative) };
+            return found with { IsDataless = _dataless.Contains(relative) };
         }
     }
 }

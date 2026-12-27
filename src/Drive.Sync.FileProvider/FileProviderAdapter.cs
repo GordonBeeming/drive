@@ -178,7 +178,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         _loops.Add(Task.Run(() => PollLoopAsync(sink, _cts.Token), CancellationToken.None));
         if (_options.WatchDomainFolder)
         {
-            _watcher = new DomainWatcher(path, _options.WatchQuiet, OnWatchedPathAsync, sink.IsIgnored, _log);
+            _watcher = new DomainWatcher(path, _options.WatchQuiet, OnWatchedPathAsync, sink.IsIgnored, _log, sink.NoteRetentionChange, sink.RetentionEventsLost);
             _watcher.Start();
         }
 
@@ -750,9 +750,30 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     /// <summary>
     /// The system tells the extension when the user opens a file in an app that registers the use, and not when a program
     /// reads one (a build, a script), and the access time on the volume only moves while it is older than the
-    /// modification time. A file in daily use by a program would look unused, so the engine must not age-evict this mount.
+    /// modification time. The engine uses recorded device activity for marked projects on this platform.
     /// </summary>
     public bool ReportsAccess => false;
+
+    /// <inheritdoc />
+    public string? IgnoredCleanupRoot => DomainPath;
+
+    /// <inheritdoc />
+    public bool? CanInspectMaintenanceEntry(string fullPath) => _fs.Stat(fullPath) is { } entry ? !entry.IsDataless : null;
+
+    /// <inheritdoc />
+    public Task<LocalState> GetMaintenanceFileStateAsync(string path, CancellationToken cancellationToken)
+    {
+        if (_catalog.FindByPath(path) is not { IsDirectory: false } row)
+        {
+            return Task.FromResult(LocalState.Missing with { Unavailable = true });
+        }
+
+        var source = SourceOf(row, path);
+        var dirty = row.StagedKind == StagedKind.Pending || source is { } present
+            && (row.CleanHash is null || !string.Equals(row.CleanHash, row.CurrentHash, StringComparison.Ordinal)
+                || row.HashedSize != present.Size || row.HashedTicks != present.Ticks);
+        return Task.FromResult(new LocalState(true, NodeKind.File, source is not null, dirty, source?.Size ?? row.Size, default));
+    }
 
     /// <inheritdoc />
     public Task MaterializePlaceholderAsync(PlaceholderSpec spec, CancellationToken cancellationToken)
@@ -973,7 +994,14 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     }
 
     /// <inheritdoc />
-    public async Task EvictAsync(PlaceholderSpec placeholder, CancellationToken cancellationToken)
+    public Task EvictAsync(PlaceholderSpec placeholder, CancellationToken cancellationToken) =>
+        EvictCoreAsync(placeholder, maintenance: false, cancellationToken);
+
+    /// <inheritdoc />
+    public Task EvictForMaintenanceAsync(PlaceholderSpec placeholder, (string Path, long Device, long Inode)? rootIdentity,
+        CancellationToken cancellationToken) => EvictCoreAsync(placeholder, maintenance: true, cancellationToken);
+
+    private async Task EvictCoreAsync(PlaceholderSpec placeholder, bool maintenance, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(placeholder);
         var row = _catalog.FindByPath(placeholder.Path);
@@ -1006,6 +1034,13 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         var announce = IsUnconfirmed(row);
         if (announce)
         {
+            // Automatic maintenance must go through macOS. Until the item is announced a path-only
+            // deletion could race with an editor replacing the file after the hash check.
+            if (maintenance)
+            {
+                throw new ConcurrentEditException(placeholder.Path);
+            }
+
             // The system has not heard of this file yet, so it cannot be asked to evict it. The engine only evicts
             // clean files, so the bytes are on the server: removing them here and announcing the item as a
             // placeholder gives the same result.

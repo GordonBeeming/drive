@@ -291,6 +291,21 @@ public sealed class StateStoreTests : IDisposable
     private const string ComposedName = "caf\u00E9.txt";
     private const string DecomposedName = "cafe\u0301.txt";
 
+    [Fact]
+    public void Late_upload_preparation_only_fills_missing_lengths()
+    {
+        using var store = StateStore.Open(DbPath);
+        var (mount, root) = SeedRoot(store);
+        var id = NodeId.New();
+        store.UpsertNode(new NodeRow(mount, id, root, "edit", NodeKind.File, null, 0, default, 0, NodeState.Dirty, false, 0, 0, null));
+        store.FillMissingLocalSize(mount, id, 10);
+        Assert.Equal(10, store.FileTotals(mount)[NodeState.Dirty].Bytes);
+        store.ObserveLocalSize(mount, id, 20);
+        store.FillMissingLocalSize(mount, id, 10);
+        store.SetState(mount, id, NodeState.Uploading);
+        Assert.Equal(20, store.FileTotals(mount)[NodeState.Uploading].Bytes);
+    }
+
     private static (MountId Mount, NodeId Root) SeedRoot(StateStore store)
     {
         var mount = MountId.New();
@@ -418,7 +433,7 @@ public sealed class StateStoreTests : IDisposable
         using var raw = new SqliteConnection($"Data Source={DbPath};Pooling=False");
         raw.Open();
         using var cmd = raw.CreateCommand();
-        cmd.CommandText = "DROP INDEX ix_nodes_name_form; ALTER TABLE nodes DROP COLUMN name_form; PRAGMA user_version = 7;";
+        cmd.CommandText = "ALTER TABLE nodes DROP COLUMN local_size; DROP INDEX ix_nodes_name_form; ALTER TABLE nodes DROP COLUMN name_form; PRAGMA user_version = 7;";
         cmd.ExecuteNonQuery();
     }
 

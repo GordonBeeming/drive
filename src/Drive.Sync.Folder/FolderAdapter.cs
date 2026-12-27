@@ -70,6 +70,9 @@ public sealed class FolderAdapterFactory : IPlatformAdapterFactory
 /// </remarks>
 public sealed class FolderAdapter : IPlatformAdapter
 {
+    /// <inheritdoc />
+    public string? IgnoredCleanupRoot => _root;
+
     private const string TempPrefix = ".drive-tmp-";
     private const string MarkerName = ".drive-mount-id";
     private const string MountMetaKey = "mount";
@@ -84,7 +87,6 @@ public sealed class FolderAdapter : IPlatformAdapter
     private readonly Channel<LocalEvent> _events = Channel.CreateUnbounded<LocalEvent>(
         new UnboundedChannelOptions { SingleReader = true });
     private readonly CancellationTokenSource _cts = new();
-
 
     private Dictionary<string, Entry> _snapshot = new(StringComparer.Ordinal);
     private ILocalEventSink? _sink;
@@ -293,9 +295,12 @@ public sealed class FolderAdapter : IPlatformAdapter
     /// True when the file system moves a file's access time on a read that comes long after the last one. Linux's
     /// default (relatime) does, at most once a day, which is fine against an age counted in days. APFS by default moves
     /// it only while it is older than the last modification, so a file read every day still shows the first read after
-    /// its last change; there, and under noatime, this is false and nothing is evicted for age.
+    /// its last change. There and under noatime, age-based eviction uses local activity in marked projects.
     /// </remarks>
-    public bool ReportsAccess
+    public bool ReportsAccess => MaintenanceAccessTimes == true;
+
+    /// <inheritdoc />
+    public bool? MaintenanceAccessTimes
     {
         get
         {
@@ -311,7 +316,7 @@ public sealed class FolderAdapter : IPlatformAdapter
                 _accessTimes = answer;
             }
 
-            return probed ?? false;
+            return probed;
         }
     }
 
@@ -348,7 +353,7 @@ public sealed class FolderAdapter : IPlatformAdapter
                 _ = RandomAccess.Read(handle, buffer, 0);
             }
 
-            return _fs.Stat(probe) is { ATimeTicks: var accessed } && accessed > (now - TimeSpan.FromDays(1)).Ticks;
+            return _fs.Stat(probe) is { ATimeTicks: > 0 } found ? found.ATimeTicks > (now - TimeSpan.FromDays(1)).Ticks : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -391,6 +396,7 @@ public sealed class FolderAdapter : IPlatformAdapter
             watcher.Renamed += (_, e) => Guard(() => OnRenamed(e.OldFullPath, e.FullPath), e.FullPath);
             watcher.Error += (_, e) =>
             {
+                sink.RetentionEventsLost();
                 _log.LogWarning(e.GetException(), "The file watcher dropped events; scanning the folder.");
                 _ = RunScanAsync();
             };
@@ -513,7 +519,7 @@ public sealed class FolderAdapter : IPlatformAdapter
 
     private void OnWatcher(LocalEventKind kind, string fullPath)
     {
-        if (!TryRelative(fullPath, out var rel) || IsInternalPath(rel) || _sink?.IsIgnored(rel) == true)
+        if (!TryRelative(fullPath, out var rel) || IsInternalPath(rel))
         {
             return;
         }
@@ -523,18 +529,28 @@ public sealed class FolderAdapter : IPlatformAdapter
             return;
         }
 
-        Post(kind, rel);
+        _sink?.NoteRetentionChange(rel);
+        if (_sink?.IsIgnored(rel) != true)
+        {
+            Post(kind, rel);
+        }
     }
 
     internal void OnRenamed(string oldFullPath, string newFullPath)
     {
         var haveOld = TryRelative(oldFullPath, out var oldRel);
         var haveNew = TryRelative(newFullPath, out var newRel);
+        if (haveOld && !IsInternalPath(oldRel))
+        {
+            _sink?.NoteRetentionChange(oldRel);
+        }
+
         if (!haveNew || IsInternalPath(newRel))
         {
             return;
         }
 
+        _sink?.NoteRetentionChange(newRel);
         if (!haveOld || IsInternalPath(oldRel))
         {
             Post(LocalEventKind.Created, newRel);
@@ -752,9 +768,9 @@ public sealed class FolderAdapter : IPlatformAdapter
     }
 
     /// <summary>Adds which file object is at <paramref name="path"/> to its clean record, when it is still the recorded content.</summary>
-    private void RecordIdentity(string path)
+    private void RecordIdentity(string path, FolderFs? guardedFs = null)
     {
-        if (_fs.Stat(path) is { IsFolder: false } entry && _index.GetClean(path) is { } clean
+        if ((guardedFs ?? _fs).Stat(path) is { IsFolder: false } entry && _index.GetClean(path) is { } clean
             && clean.Size == entry.Length && clean.MTimeTicks == entry.MTimeTicks
             && (clean.Ino == 0 || clean.Ino == entry.Ino))
         {
@@ -784,25 +800,26 @@ public sealed class FolderAdapter : IPlatformAdapter
     /// Swaps <paramref name="staging"/> in for <paramref name="path"/> through <see cref="FolderFs.ReplaceChecked"/>,
     /// with the aside name journalled first so a crash between its steps is finished by <see cref="RecoverAsides"/>.
     /// </summary>
-    private ReplaceOutcome ReplaceContent(string staging, string path, FsEntry? expected, Func<FsEntry?, Func<Stream>, bool> displacedIsExpected)
+    private ReplaceOutcome ReplaceContent(string staging, string path, FsEntry? expected, Func<FsEntry?, Func<Stream>, bool> displacedIsExpected, FolderFs? guardedFs = null)
     {
+        var fs = guardedFs ?? _fs;
         var aside = AsideBeside(path);
         _index.AddAside(aside, path, expected?.Length ?? -1, expected?.MTimeTicks ?? -1, ino: expected?.Ino ?? 0);
         try
         {
             Step?.Invoke("replace:journalled");
-            return _fs.ReplaceChecked(staging, path, aside, displacedIsExpected);
+            return fs.ReplaceChecked(staging, path, aside, displacedIsExpected);
         }
         catch
         {
             // Failed part way and put back: the clean copy was moved twice, which moved its change time, and nothing
             // judged its content. The record follows it when it is still the same object, length and time.
-            RecordIdentity(path);
+            RecordIdentity(path, fs);
             throw;
         }
         finally
         {
-            if (_fs.Stat(aside) is null)
+            if (fs.Stat(aside) is null)
             {
                 _index.RemoveAside(aside);
             }
@@ -886,10 +903,20 @@ public sealed class FolderAdapter : IPlatformAdapter
 
     /// <inheritdoc />
     public Task EvictAsync(PlaceholderSpec placeholder, CancellationToken cancellationToken)
+        => EvictCore(placeholder, _fs, cancellationToken);
+
+    /// <inheritdoc />
+    public Task EvictForMaintenanceAsync(PlaceholderSpec placeholder, (string Path, long Device, long Inode)? rootIdentity,
+        CancellationToken cancellationToken)
+        => EvictCore(placeholder, rootIdentity is { } root
+            ? new FolderFs(root.Path, followRootLink: false, expectedRoot: (root.Device, root.Inode))
+            : _fs, cancellationToken);
+
+    private Task EvictCore(PlaceholderSpec placeholder, FolderFs fs, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(placeholder);
         var path = placeholder.Path;
-        var entry = _fs.Stat(path);
+        var entry = fs.Stat(path);
         if (entry is null)
         {
             // The user deleted or moved it after the engine looked; a placeholder made here would bring it back.
@@ -899,6 +926,11 @@ public sealed class FolderAdapter : IPlatformAdapter
         if (entry is { IsFolder: false, Length: 0 } && _index.GetPlaceholder(path) is not null)
         {
             // Already a placeholder: evicting again is making sure it is current.
+            if (fs != _fs)
+            {
+                return Task.CompletedTask;
+            }
+
             return MaterializePlaceholderAsync(placeholder, cancellationToken);
         }
 
@@ -917,7 +949,7 @@ public sealed class FolderAdapter : IPlatformAdapter
         try
         {
             long stamp;
-            using (var handle = _fs.CreateNew(staging))
+            using (var handle = fs.CreateNew(staging, createParents: false))
             {
                 stamp = StampPlaceholder(handle);
             }
@@ -930,7 +962,7 @@ public sealed class FolderAdapter : IPlatformAdapter
             Step?.Invoke("evict:marked");
 
             // The last look before the content goes: a write since the engine checked is kept.
-            if (_fs.Stat(path) is not { IsFolder: false } now || !MatchesClean(path, now))
+            if (fs.Stat(path) is not { IsFolder: false } now || !MatchesClean(path, now))
             {
                 throw new ConcurrentEditException(path);
             }
@@ -938,7 +970,7 @@ public sealed class FolderAdapter : IPlatformAdapter
             // And the swap itself checks again what it displaces, so a save that replaces the file after that look
             // (an editor's atomic rename) goes back where it was instead of being overwritten.
             var clean = _index.GetClean(path);
-            var outcome = ReplaceContent(staging, path, now, (displaced, open) => DisplacedIsClean(clean, displaced, open));
+            var outcome = ReplaceContent(staging, path, now, (displaced, open) => DisplacedIsClean(clean, displaced, open), fs);
             if (outcome == ReplaceOutcome.Refused)
             {
                 throw new ConcurrentEditException(path);
@@ -946,7 +978,7 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
         catch
         {
-            TryUnlink(staging);
+            TryUnlink(staging, fs);
             if (marked)
             {
                 _index.RemovePlaceholder(path);
@@ -957,7 +989,7 @@ public sealed class FolderAdapter : IPlatformAdapter
 
         Step?.Invoke("evict:swapped");
         _index.RemoveClean(path);
-        Remember(path);
+        Remember(path, fs);
         return Task.CompletedTask;
     }
 
@@ -1140,6 +1172,19 @@ public sealed class FolderAdapter : IPlatformAdapter
     /// <inheritdoc />
     public Task<LocalState> GetStateAsync(string path, CancellationToken cancellationToken) =>
         Task.FromResult(StateOf(path, _fs.Stat(path)));
+
+    /// <inheritdoc />
+    public Task<LocalState> GetMaintenanceFileStateAsync(string path, CancellationToken cancellationToken)
+    {
+        var found = _fs.Stat(path);
+        if (found is null)
+        {
+            // Looking for the missing inode could scan the whole mount for each file.
+            return Task.FromResult(LocalState.Missing with { Unavailable = _fs.Access(path.Contains('/') ? path[..path.LastIndexOf('/')] : string.Empty) == FolderAccess.Unavailable });
+        }
+
+        return Task.FromResult(StateOf(path, found, listing: true));
+    }
 
     private LocalState StateOf(string path, FsEntry? found, bool listing = false)
     {
@@ -1393,9 +1438,9 @@ public sealed class FolderAdapter : IPlatformAdapter
     }
 
     /// <summary>Records the adapter's own change, so the next scan does not report it as one made by the user.</summary>
-    private void Remember(string path)
+    private void Remember(string path, FolderFs? guardedFs = null)
     {
-        if (_fs.Stat(path) is not { } entry)
+        if ((guardedFs ?? _fs).Stat(path) is not { } entry)
         {
             return;
         }
@@ -1495,11 +1540,11 @@ public sealed class FolderAdapter : IPlatformAdapter
         }
     }
 
-    private void TryUnlink(string rel)
+    private void TryUnlink(string rel, FolderFs? guardedFs = null)
     {
         try
         {
-            _fs.Unlink(rel);
+            (guardedFs ?? _fs).Unlink(rel);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

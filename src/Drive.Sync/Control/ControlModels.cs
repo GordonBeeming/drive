@@ -27,6 +27,12 @@ public static class ControlOps
     /// <summary>Change a mount's rules.</summary>
     public const string SetRules = "rules.set";
 
+    /// <summary>Use a distinct operation so an older service rejects the entire update before writing.</summary>
+    public const string SetCleanupRules = "rules.setWithCleanup";
+
+    /// <summary>Append patterns without replacing the current lists.</summary>
+    public const string AddRules = "rules.add";
+
     /// <summary>Drop a mount's local state and rebuild it from the server.</summary>
     public const string Reset = "reset";
 
@@ -133,6 +139,12 @@ public sealed record MountStatus(
     IReadOnlyDictionary<string, long> FileStates,
     IReadOnlyList<FailedItem> Failed)
 {
+    /// <summary>Logical bytes held locally, including pending edits. Null until their sizes are known.</summary>
+    public long? LocalBytes { get; init; }
+
+    /// <summary>Logical bytes without complete local content. Older daemons omit both byte fields.</summary>
+    public long? CloudOnlyBytes { get; init; }
+
     /// <summary>Progress while the startup scan is looking for changes made while the daemon was stopped.</summary>
     public LocalScanProgress? StartupScan { get; init; }
 }

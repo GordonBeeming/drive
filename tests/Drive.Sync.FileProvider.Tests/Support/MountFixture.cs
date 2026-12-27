@@ -17,6 +17,8 @@ public sealed class MountFixture : IAsyncLifetime
     private SyncDaemon? _daemon;
     private FileProviderAdapterFactory? _factory;
 
+    public SkewedTimeProvider Clock { get; } = new();
+
     public FakeDriveServer Server { get; } = new();
 
     public MountInfo Mount { get; private set; } = null!;
@@ -69,6 +71,7 @@ public sealed class MountFixture : IAsyncLifetime
             new DriveSyncOptions
             {
                 StateDirectory = Path.Combine(_root, "s"),
+                TimeProvider = Clock,
                 DeviceName = "mac",
                 DeviceId = OurDevice,
                 QuietPeriod = TimeSpan.FromMilliseconds(150),

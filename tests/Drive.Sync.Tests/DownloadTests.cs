@@ -227,13 +227,14 @@ public sealed class DownloadTests : IAsyncLifetime
             () => StateOf("old.txt") == "hot" && StateOf("used.txt") == "hot" && StateOf("edited.txt") == "hot"
                 && _b.Daemon.GetStatus(null, null).Mounts[0].QueueDepth == 0,
             "every pull to finish");
-        _server.Offline = true;
+        // Keep the edited file in its quiet period across the clock jump. Reconnecting the server
+        // just before the sweep could let an unrelated upload commit and invalidate the snapshot.
         File.WriteAllBytes(_b.PathOf("edited.txt"), TestDevice.Random(1100));
+        File.SetLastWriteTimeUtc(_b.PathOf("edited.txt"), _b.Clock.GetUtcNow().UtcDateTime.AddDays(32));
         await TestDevice.EventuallyAsync(() => StateOf("edited.txt") != "hot", "the edit to be noticed");
 
         _b.Clock.Advance(TimeSpan.FromDays(31));
         await PullAsync("used.txt");
-        _server.Offline = false;
         var evicted = await _b.Daemon.RunColdSweepAsync(_mount.Id.ToString(), CancellationToken.None);
 
         Assert.Equal("placeholder", StateOf("old.txt"));
