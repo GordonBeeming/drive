@@ -788,6 +788,11 @@ internal sealed partial class MountEngine
                 }
                 catch (LocalContentUnreadableException ex)
                 {
+                    if (candidate?.Project is { } project)
+                    {
+                        project.Blocked = true;
+                    }
+
                     // Cannot be compared with what the server has while the platform refuses the read: not an edit, so
                     // nothing is evicted and no conflict copy is made. It is looked at again later.
                     QueuePath(path, DeferUnreadable(path, ex));
@@ -795,6 +800,11 @@ internal sealed partial class MountEngine
                 }
                 catch (IOException ex)
                 {
+                    if (candidate?.Project is { } project)
+                    {
+                        project.Blocked = true;
+                    }
+
                     // Not evictable now: written to after the look above (ConcurrentEditException), or the adapter has
                     // edits of its own it has not handed over. Nothing changed; the file stays as it is and is looked
                     // at again, which uploads an edit if there is one.

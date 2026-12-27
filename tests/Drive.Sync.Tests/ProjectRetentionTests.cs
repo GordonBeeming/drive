@@ -194,6 +194,75 @@ public sealed class ProjectRetentionTests
     }
 
     [Fact]
+    public async Task A_guarded_eviction_refusing_a_save_blocks_siblings_and_cleanup()
+    {
+        var server = new FakeDriveServer();
+        var mount = server.CreateMount("projects");
+        await server.SeedFileAsync(mount.Id, "a/package.json", [1]);
+        await server.SeedFileAsync(mount.Id, "a/code.cs", [2]);
+        await using var device = await TestDevice.StartAsync(server, "a", adapterTweak: NoAccess);
+        await device.AttachAsync(mount, new RuleSet(ColdAfterDays: 7, DeleteIgnoredAfterDays: 7));
+        await PullAsync(device, "a");
+        await WaitForIdleAsync(device);
+        device.Write("a/node_modules/old.js", [3]);
+        device.Clock.Advance(TimeSpan.FromDays(8));
+        var refused = false;
+        device.BeforeAdapterCall = (method, path, _) =>
+        {
+            if (method == nameof(IPlatformAdapter.EvictAsync) && path == "a/code.cs")
+            {
+                refused = true;
+                throw new ConcurrentEditException(path);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        Assert.Equal(0, await SweepAsync(device));
+        Assert.True(refused);
+        Assert.Equal("hot", device.StateOf("a/package.json"));
+        Assert.True(device.Exists("a/node_modules/old.js"));
+    }
+
+    [Fact]
+    public async Task A_write_into_a_placeholder_protects_its_project_before_watcher_delivery()
+    {
+        var server = new FakeDriveServer();
+        var mount = server.CreateMount("projects");
+        await server.SeedFileAsync(mount.Id, "a/package.json", [1]);
+        await server.SeedFileAsync(mount.Id, "a/src/code.cs", [2]);
+        await using var device = await TestDevice.StartAsync(server, "a", adapterTweak: NoAccess);
+        await device.AttachAsync(mount, new RuleSet(ColdAfterDays: 7, DeleteIgnoredAfterDays: 7));
+        await PullAsync(device, "a/src");
+        await WaitForIdleAsync(device);
+        device.Write("a/node_modules/old.js", [3]);
+        device.Clock.Advance(TimeSpan.FromDays(8));
+        Assert.Equal("placeholder", device.StateOf("a/package.json"));
+        device.Write("a/package.json", [4, 5]);
+        Assert.Equal(0, await SweepAsync(device));
+        Assert.Equal("hot", device.StateOf("a/src/code.cs"));
+        Assert.True(device.Exists("a/node_modules/old.js"));
+    }
+
+    [Fact]
+    public async Task Unignoring_identical_local_content_starts_a_fresh_project_interval()
+    {
+        var server = new FakeDriveServer();
+        var mount = server.CreateMount("projects");
+        await server.SeedFileAsync(mount.Id, "a/package.json", [1]);
+        await server.SeedFileAsync(mount.Id, "a/code.cs", [2]);
+        await using var device = await TestDevice.StartAsync(server, "a", adapterTweak: NoAccess);
+        await device.AttachAsync(mount, new RuleSet(IgnoreGlobs: ["code.cs"], ColdAfterDays: 7));
+        device.Write("a/code.cs", [2]);
+        device.Clock.Advance(TimeSpan.FromDays(8));
+        device.Daemon.SetRules("projects", new RuleSet(IgnoreGlobs: []));
+        await device.EventuallyStateAsync("a/code.cs", "hot");
+        await WaitForIdleAsync(device);
+        Assert.Equal(0, await SweepAsync(device));
+        Assert.Equal("hot", device.StateOf("a/code.cs"));
+    }
+
+    [Fact]
     public async Task Startup_scanning_defers_automatic_eviction_and_ignored_cleanup()
     {
         var server = new FakeDriveServer();

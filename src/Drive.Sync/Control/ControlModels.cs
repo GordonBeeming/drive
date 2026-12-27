@@ -27,6 +27,9 @@ public static class ControlOps
     /// <summary>Change a mount's rules.</summary>
     public const string SetRules = "rules.set";
 
+    /// <summary>Use a distinct operation so an older service rejects the entire update before writing.</summary>
+    public const string SetCleanupRules = "rules.setWithCleanup";
+
     /// <summary>Append patterns without replacing the current lists.</summary>
     public const string AddRules = "rules.add";
 

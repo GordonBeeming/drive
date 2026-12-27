@@ -631,6 +631,7 @@ internal sealed partial class MountEngine
                 Store.InTransaction(() =>
                 {
                     Store.SetState(MountId, row.NodeId, NodeState.Hot);
+                    Store.Touch(MountId, row.NodeId, _ctx.NowMs);
                     Store.ReplaceChunks(MountId, row.NodeId, ToRefs(adopted));
                 });
                 AskForAdoptedLease(row.NodeId);

@@ -25,7 +25,7 @@ internal sealed partial class MountEngine
     {
         public long LastActivity { get; set; }
         public bool Blocked { get; set; }
-        public List<string> HotPaths { get; } = [];
+        public List<string> PathsToVerify { get; } = [];
 
         public bool Eligible(long cutoff) => !Blocked && LastActivity < cutoff;
     }
@@ -214,8 +214,9 @@ internal sealed partial class MountEngine
             var pass = new RetentionPass(rules, reliableReads, Interlocked.Read(ref _retentionRevision), now, fs, rootLink, root, coldCutoff,
                 rules.DeleteIgnoredAfter is { } age ? now - (long)age.TotalMilliseconds : long.MinValue, RetentionNoticeLimit);
             _activeRetention = pass;
-            if (rootLink is not null && ((await _adapter.CheckRootAsync(ct).ConfigureAwait(false)).Status != LocalRootStatus.Ready
-                || !RetentionCurrent(pass)))
+            // Check ownership again after pinning the root. A normal directory can be replaced too.
+            if ((await _adapter.CheckRootAsync(ct).ConfigureAwait(false)).Status != LocalRootStatus.Ready
+                || !RetentionCurrent(pass))
             {
                 return 0;
             }
@@ -330,9 +331,12 @@ internal sealed partial class MountEngine
                 if (project is not null && child.Name != ".DS_Store")
                 {
                     RecordProjectActivity(project, child, pending, pass.Now);
-                    if (!ignored && child.State == NodeState.Hot)
+                    // A write into a placeholder can arrive before the watcher reports it. Only inspect
+                    // placeholders with a real local entry so this check never fetches cloud content.
+                    if (!ignored && (child.State == NodeState.Hot
+                        || (child.State == NodeState.Placeholder && disk is { Inspectable: true, Identity.IsRegular: true })))
                     {
-                        project.HotPaths.Add(path);
+                        project.PathsToVerify.Add(path);
                     }
                 }
 
@@ -467,7 +471,7 @@ internal sealed partial class MountEngine
         var cutoff = Math.Max(pass.ColdCutoff, pass.CleanupCutoff);
         foreach (var project in scopes)
         {
-            foreach (var path in project.HotPaths)
+            foreach (var path in project.PathsToVerify)
             {
                 ct.ThrowIfCancellationRequested();
                 if (!project.Eligible(cutoff) || !RetentionCurrent(pass) || !RetentionCandidateCurrent(pass, path, project))

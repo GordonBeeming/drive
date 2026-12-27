@@ -78,35 +78,20 @@ public sealed class IgnoredCleanupTests
 
         var engine = device.Daemon.EngineFor("cleanup");
         device.Clock.Advance(TimeSpan.FromDays(8));
-        using var stop = new CancellationTokenSource();
-        var watcher = Task.Run(async () =>
+        var unseen = paths.ToHashSet(StringComparer.Ordinal);
+        engine.Steps = async (step, ct) =>
         {
-            var unseen = paths.ToHashSet(StringComparer.Ordinal);
-            while (!stop.IsCancellationRequested && unseen.Count > 0)
+            if (step == "cleanup:removed-batch")
             {
-                foreach (var path in unseen.Where(path => !device.Exists(path)).ToArray())
-                {
-                    engine.NoteRetentionChange(path);
-                    unseen.Remove(path);
-                }
-
-                await Task.Yield();
+                var removed = unseen.Where(path => !device.Exists(path)).ToArray();
+                await Task.WhenAll(removed.Select(path => Task.Run(() => engine.NoteRetentionChange(path), ct)));
+                unseen.ExceptWith(removed);
             }
+        };
 
-            return unseen.Count;
-        });
-
-        try
-        {
-            await device.Daemon.RunColdSweepAsync("cleanup", CancellationToken.None);
-            Assert.False(device.Exists("node_modules"));
-            Assert.Equal(0, await watcher.WaitAsync(TimeSpan.FromSeconds(10)));
-        }
-        finally
-        {
-            await stop.CancelAsync();
-            await watcher;
-        }
+        await device.Daemon.RunColdSweepAsync("cleanup", CancellationToken.None);
+        Assert.False(device.Exists("node_modules"));
+        Assert.Empty(unseen);
     }
 
     [Fact]
@@ -269,6 +254,102 @@ public sealed class IgnoredCleanupTests
         Assert.False(Directory.Exists(Path.Combine(original, "small", "node_modules")));
         Assert.Equal(32, Directory.GetFiles(Path.Combine(original, "z", "node_modules")).Length);
         Assert.Equal("alternate", await File.ReadAllTextAsync(Path.Combine(other, "node_modules", "keep")));
+    }
+
+    [Theory]
+    [InlineData("file")]
+    [InlineData("directory")]
+    [InlineData("symlink")]
+    public void Checked_removal_restores_a_replacement(string kind)
+    {
+        using var local = new CleanupDirectory();
+        var fs = new Drive.Sync.Folder.FolderFs(local.Root);
+        var path = fs.FullPath("item");
+        var expected = CreateEntry(path, kind, "original");
+        fs.BeforeChange = _ =>
+        {
+            MoveEntry(path, fs.FullPath("kept"), kind);
+            CreateEntry(path, kind, "replacement");
+        };
+
+        Assert.False(fs.RemoveIgnoredChecked("item", Drive.Sync.Folder.FolderFs.IgnoredRecoveryName("item"), expected));
+        Assert.Equal("replacement", ReadEntry(path, kind));
+        Assert.Equal("original", ReadEntry(fs.FullPath("kept"), kind));
+    }
+
+    [Fact]
+    public async Task A_visible_recovery_copy_survives_future_ignored_cleanup()
+    {
+        var server = new FakeDriveServer();
+        var mount = server.CreateMount("cleanup");
+        await using var device = await TestDevice.StartAsync(server, "a", adapterTweak: DisableWatcher);
+        await device.AttachAsync(mount, new RuleSet(DeleteIgnoredAfterDays: 7));
+        device.Write("node_modules/item", [1]);
+        var fs = new Drive.Sync.Folder.FolderFs(device.Root);
+        var original = "node_modules/item";
+        var recoveryName = Drive.Sync.Folder.FolderFs.IgnoredRecoveryName("item");
+        var recovery = $"node_modules/{recoveryName}";
+        var expected = Assert.IsType<Drive.Sync.Folder.FsIdentity>(Drive.Sync.Folder.FolderFs.EntryId(fs.FullPath(original)));
+        fs.BeforeChange = _ =>
+        {
+            File.Move(fs.FullPath(original), fs.FullPath("kept"));
+            device.Write(original, [2]);
+        };
+        fs.AfterDisplace = _ => device.Write(original, [3]);
+
+        Assert.False(fs.RemoveIgnoredChecked(original, recovery, expected));
+        device.Clock.Advance(TimeSpan.FromDays(8));
+        await device.Daemon.RunColdSweepAsync("cleanup", CancellationToken.None);
+        Assert.Equal(new byte[] { 2 }, device.Read(recovery));
+        Assert.Equal(new byte[] { 3 }, device.Read(original));
+    }
+
+    private static Drive.Sync.Folder.FsIdentity CreateEntry(string path, string kind, string content)
+    {
+        switch (kind)
+        {
+            case "file":
+                File.WriteAllText(path, content);
+                break;
+            case "directory":
+                Directory.CreateDirectory(path);
+                File.WriteAllText(Path.Combine(path, "content"), content);
+                break;
+            case "symlink":
+                File.CreateSymbolicLink(path, content);
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(kind));
+        }
+
+        return Assert.IsType<Drive.Sync.Folder.FsIdentity>(Drive.Sync.Folder.FolderFs.EntryId(path));
+    }
+
+    private static void MoveEntry(string source, string destination, string kind)
+    {
+        if (kind == "directory")
+        {
+            Directory.Move(source, destination);
+        }
+        else
+        {
+            File.Move(source, destination);
+        }
+    }
+
+    private static string? ReadEntry(string path, string kind) => kind switch
+    {
+        "file" => File.ReadAllText(path),
+        "directory" => File.ReadAllText(Path.Combine(path, "content")),
+        "symlink" => new FileInfo(path).LinkTarget,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+    };
+
+    private sealed class CleanupDirectory : IDisposable
+    {
+        public string Root { get; } = Directory.CreateTempSubdirectory("drive-cleanup-").FullName;
+
+        public void Dispose() => Directory.Delete(Root, recursive: true);
     }
 
     private static void DisableWatcher(Drive.Sync.Folder.FolderAdapterOptions options)

@@ -42,6 +42,10 @@ Drive does not appear in Finder's sidebar until a mount is attached. With no mou
 
 On macOS the files of an attached mount live in `~/Library/CloudStorage/Drive-<mount>`, and the `--at` path is a link to that folder. Use either path.
 
+## Upgrading the sync service
+
+Update the CLI and the service together. On first start the service upgrades the local state database from version 8 to 9 to record the sizes of pending edits. Older services cannot open the upgraded database. If you need to recover, use a compatible service and keep the current database so you preserve pending work.
+
 ## How much is local?
 
 `drive status` shows file counts and a storage table for each mount. The percentages use the sizes of files Drive tracks. They exclude untracked files such as ignored build outputs. A file counts as local while it waits to upload and as cloud only until a download finishes. The sizes can differ from the space Finder reports because the filesystem allocates space in blocks.

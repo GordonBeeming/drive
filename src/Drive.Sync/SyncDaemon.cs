@@ -690,6 +690,7 @@ public sealed class SyncDaemon : IAsyncDisposable
                     return new ControlResponse(true, Rules: FindEngine(Required(request.Mount, "mount")).SetRules(
                         request.Rules ?? throw new SyncRequestException(ControlErrors.BadRequest, "rules is required."), append: true));
 
+                case ControlOps.SetCleanupRules:
                 case ControlOps.SetRules:
                     return new ControlResponse(
                         true, Rules: SetRules(Required(request.Mount, "mount"), request.Rules ?? throw new SyncRequestException(ControlErrors.BadRequest, "rules is required.")));

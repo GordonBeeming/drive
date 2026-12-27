@@ -86,6 +86,9 @@ public sealed class ControlTests : IAsyncLifetime
         Assert.Equal(RuleSet.Defaults.RootMarkers, changed.RootMarkers);
         Assert.Equal(3, (await _client.GetRulesAsync("proj", CancellationToken.None)).ColdAfterDays);
 
+        var cleanup = await _client.SetRulesAsync("proj", new RuleSet(IgnoreGlobs: ["cache"], DeleteIgnoredAfterDays: 7), CancellationToken.None);
+        Assert.Equal(7, cleanup.DeleteIgnoredAfterDays);
+        Assert.Equal(["cache"], cleanup.IgnoreGlobs);
         await _client.DetachAsync("proj", CancellationToken.None);
         Assert.Empty((await _client.StatusAsync(null, null, CancellationToken.None)).Mounts);
     }

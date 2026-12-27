@@ -16,7 +16,7 @@ namespace Drive.Sync.Folder;
 internal readonly record struct FsEntry(
     bool IsFolder, long Length, long MTimeTicks, bool IsOther = false, long ATimeTicks = 0, long Ino = 0, long CTimeTicks = 0);
 
-internal readonly record struct FsIdentity(long Device, long Inode, long Changed, long Modified, int Type, long LinkCount)
+internal readonly record struct FsIdentity(long Device, long Inode, long Changed, long Modified, int Type, long LinkCount, long Size)
 {
     public bool IsDirectory => Type == 0x4000;
     public bool IsRegular => Type == 0x8000;
@@ -486,6 +486,73 @@ internal sealed partial class FolderFs
         }
     }
 
+    public const string IgnoredRecoveryPrefix = "drive-cleanup-recovered-";
+
+    public static string IgnoredRecoveryName(string leaf) => IgnoredRecoveryPrefix + RecoveredName(leaf);
+
+    /// <summary>Removes one verified ignored entry, without following symlinks or opening its contents.</summary>
+    public bool RemoveIgnoredChecked(string targetRel, string recoveryRel, FsIdentity expected)
+    {
+        Validate(targetRel);
+        Validate(recoveryRel);
+        if (!recoveryRel.AsSpan(0, recoveryRel.Length - Leaf(recoveryRel).Length).SequenceEqual(
+                targetRel.AsSpan(0, targetRel.Length - Leaf(targetRel).Length)))
+        {
+            throw new ArgumentException("An ignored entry's recovery name must be in the same directory.", nameof(recoveryRel));
+        }
+
+        var native = Required;
+        using var parent = OpenParent(native, targetRel, create: false, out var leaf);
+        var fd = Fd(parent);
+        var recovery = Leaf(recoveryRel);
+        if (native.EntryIdentityAt(fd, leaf) != expected)
+        {
+            return false;
+        }
+
+        // The aside name is visible and unique. If the process stops after the rename, the only copy is already
+        // recoverable under that name and cannot be mistaken for disposable adapter staging on restart.
+        BeforeChange?.Invoke(targetRel);
+        if (!native.TryRenameWithoutReplacement(fd, leaf, fd, recovery, out var renameError))
+        {
+            return renameError == Native.ENOENT ? false : throw native.Error("move aside ignored entry", targetRel, renameError);
+        }
+
+        var removed = false;
+        try
+        {
+            AfterDisplace?.Invoke(targetRel);
+            if (native.EntryIdentityAt(fd, recovery) is not { } displaced
+                || (displaced with { Changed = expected.Changed }) != expected)
+            {
+                return false;
+            }
+
+            // The rename advances ctime. The descriptor-relative precheck covered its original value, and
+            // the displaced check still compares the device, inode, type, link count, size and write time.
+            removed = native.UnlinkAt(fd, recovery, expected.IsDirectory ? native.RemoveDir : 0) == 0;
+            if (!removed)
+            {
+                var errno = Marshal.GetLastPInvokeError();
+                if (errno != Native.ENOTEMPTY && errno != Native.EEXIST && errno != Native.ENOENT)
+                {
+                    throw native.Error("delete ignored entry", targetRel, errno);
+                }
+            }
+
+            return removed;
+        }
+        finally
+        {
+            // A new entry at the original name wins. The displaced entry remains visible at the recovery name.
+            if (!removed && !native.TryRenameWithoutReplacement(fd, recovery, fd, leaf, out var restoreError)
+                && restoreError != Native.EEXIST && restoreError != Native.ENOENT)
+            {
+                throw native.Error($"restore ignored entry from '{recovery}'", targetRel, restoreError);
+            }
+        }
+    }
+
     /// <summary>Opens <paramref name="leaf"/> inside an open folder for reading, through the folder's descriptor.</summary>
     private static FileStream OpenAt(Native native, SafeFileHandle folder, string leaf)
     {
@@ -853,18 +920,22 @@ internal sealed partial class FolderFs
         /// Renames unless something is at the destination, atomically where the file system supports it. False with the
         /// errno when it did not rename (EEXIST when something is there, ENOENT when the source is not).
         /// </summary>
-        public bool TryRenameExclusive(int fromFd, string from, int toFd, string to, out int errno, Func<bool> destinationExists)
+        public bool TryRenameWithoutReplacement(int fromFd, string from, int toFd, string to, out int errno)
         {
             var result = _mac
                 ? RenameAtXNp(fromFd, from, toFd, to, 0x4 /* RENAME_EXCL */)
                 : RenameAt2(fromFd, from, toFd, to, 0x1 /* RENAME_NOREPLACE */);
-            if (result == 0)
+            errno = result == 0 ? 0 : Marshal.GetLastPInvokeError();
+            return result == 0;
+        }
+
+        public bool TryRenameExclusive(int fromFd, string from, int toFd, string to, out int errno, Func<bool> destinationExists)
+        {
+            if (TryRenameWithoutReplacement(fromFd, from, toFd, to, out errno))
             {
-                errno = 0;
                 return true;
             }
 
-            errno = Marshal.GetLastPInvokeError();
             if (errno != EINVAL && errno != ENOTSUP && errno != ENOSYS)
             {
                 return false;
@@ -960,6 +1031,21 @@ internal sealed partial class FolderFs
         private int StatHandle(SafeFileHandle handle, Span<byte> buffer) =>
             _mac ? (_appleArm64 ? FStatApple(Fd(handle), buffer) : FStatAppleX64(Fd(handle), buffer)) : FStatLinux(Fd(handle), buffer);
 
+        public FsIdentity? EntryIdentityAt(int parent, string name)
+        {
+            Span<byte> buffer = stackalloc byte[StatBufferBytes];
+            var result = _mac
+                ? (_appleArm64 ? FStatAtApple(parent, name, buffer, 0x20) : FStatAtAppleX64(parent, name, buffer, 0x20))
+                : FStatAtLinux(parent, name, buffer, 0x100);
+            if (result == 0)
+            {
+                return ReadEntry(buffer);
+            }
+
+            var errno = Marshal.GetLastPInvokeError();
+            return errno == ENOENT ? null : throw Error("inspect", name, errno);
+        }
+
         public FsIdentity? EntryId(string full)
         {
             Span<byte> buffer = stackalloc byte[StatBufferBytes];
@@ -981,7 +1067,8 @@ internal sealed partial class FolderFs
             var links = _mac ? BitConverter.ToUInt16(buffer[6..])
                 : linuxX64 ? BitConverter.ToInt64(buffer[16..]) : BitConverter.ToUInt32(buffer[20..]);
             return new FsIdentity(_mac ? BitConverter.ToInt32(buffer) : BitConverter.ToInt64(buffer),
-                inode, changed, ReadTime(buffer, _mac ? 48 : 88), (int)(mode & 0xF000), links);
+                inode, changed, ReadTime(buffer, _mac ? 48 : 88), (int)(mode & 0xF000), links,
+                BitConverter.ToInt64(buffer[(_mac ? 96 : 48)..]));
         }
 
         // struct stat: st_ino is at 8 on both. The change time is st_ctimespec at 64 on Darwin (64-bit inode layout) and
@@ -1044,6 +1131,15 @@ internal sealed partial class FolderFs
 
     [LibraryImport(Libc, EntryPoint = "fstat", SetLastError = true)]
     private static partial int FStatLinux(int fd, Span<byte> buffer);
+
+    [LibraryImport(Libc, EntryPoint = "fstatat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int FStatAtApple(int fd, string path, Span<byte> buffer, int flags);
+
+    [LibraryImport(Libc, EntryPoint = "fstatat$INODE64", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int FStatAtAppleX64(int fd, string path, Span<byte> buffer, int flags);
+
+    [LibraryImport(Libc, EntryPoint = "fstatat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int FStatAtLinux(int fd, string path, Span<byte> buffer, int flags);
 
     [LibraryImport(Libc, EntryPoint = "lstat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int LStatApple(string path, Span<byte> buffer);

@@ -949,7 +949,7 @@ public sealed class FolderAdapter : IPlatformAdapter
         try
         {
             long stamp;
-            using (var handle = fs.CreateNew(staging))
+            using (var handle = fs.CreateNew(staging, createParents: false))
             {
                 stamp = StampPlaceholder(handle);
             }

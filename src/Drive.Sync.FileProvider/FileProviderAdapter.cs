@@ -994,7 +994,14 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
     }
 
     /// <inheritdoc />
-    public async Task EvictAsync(PlaceholderSpec placeholder, CancellationToken cancellationToken)
+    public Task EvictAsync(PlaceholderSpec placeholder, CancellationToken cancellationToken) =>
+        EvictCoreAsync(placeholder, maintenance: false, cancellationToken);
+
+    /// <inheritdoc />
+    public Task EvictForMaintenanceAsync(PlaceholderSpec placeholder, (string Path, long Device, long Inode)? rootIdentity,
+        CancellationToken cancellationToken) => EvictCoreAsync(placeholder, maintenance: true, cancellationToken);
+
+    private async Task EvictCoreAsync(PlaceholderSpec placeholder, bool maintenance, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(placeholder);
         var row = _catalog.FindByPath(placeholder.Path);
@@ -1027,6 +1034,13 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IDetachableA
         var announce = IsUnconfirmed(row);
         if (announce)
         {
+            // Automatic maintenance must go through macOS. Until the item is announced a path-only
+            // deletion could race with an editor replacing the file after the hash check.
+            if (maintenance)
+            {
+                throw new ConcurrentEditException(placeholder.Path);
+            }
+
             // The system has not heard of this file yet, so it cannot be asked to evict it. The engine only evicts
             // clean files, so the bytes are on the server: removing them here and announcing the item as a
             // placeholder gives the same result.

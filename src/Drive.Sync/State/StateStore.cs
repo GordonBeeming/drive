@@ -556,7 +556,7 @@ internal sealed class StateStore : IDisposable
         {
             Execute(
                 """
-                UPDATE nodes SET state = @s, version_id = @vi, version_number = @vn, hash = @h, size = @sz, last_access = @la, aux = NULL
+                UPDATE nodes SET state = @s, version_id = @vi, version_number = @vn, hash = @h, size = @sz, local_size = NULL, last_access = @la, aux = NULL
                 WHERE mount_id = @m AND node_id = @n
                 """,
                 ("s", (long)state), ("vi", versionId), ("vn", versionNumber), ("h", hash), ("sz", size), ("la", lastAccessMs),
@@ -788,6 +788,15 @@ internal sealed class StateStore : IDisposable
             }
 
             return (rows, pending);
+        }
+    }
+
+    public void FillMissingLocalSize(MountId mountId, NodeId nodeId, long size)
+    {
+        lock (_gate)
+        {
+            Execute("UPDATE nodes SET local_size = @size WHERE mount_id = @m AND node_id = @n AND local_size IS NULL",
+                ("size", size), ("m", mountId), ("n", nodeId));
         }
     }
 

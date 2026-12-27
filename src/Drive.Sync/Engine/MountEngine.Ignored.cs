@@ -159,11 +159,12 @@ internal sealed partial class MountEngine
                 return false;
             }
 
-            var removed = entry.Identity.IsDirectory ? fs.RemoveEmptyDirectory(entry.Path) : fs.Unlink(entry.Path);
+            var parent = RelPath.Parent(entry.Path);
+            var recovery = RelPath.Combine(parent, FolderFs.IgnoredRecoveryName(RelPath.Name(entry.Path)));
+            var removed = fs.RemoveIgnoredChecked(entry.Path, recovery, current);
             if (removed)
             {
                 pass.EvictionEchoes[RetentionPathKey(entry.Path)] = null;
-                var parent = RelPath.Parent(entry.Path);
                 if (parent.Length > 0 && FolderFs.EntryId(fs.FullPath(parent)) is { IsDirectory: true } parentIdentity)
                 {
                     pass.EvictionEchoes[RetentionPathKey(parent)] = parentIdentity;
@@ -175,7 +176,8 @@ internal sealed partial class MountEngine
     }
 
     private static bool IsPrivateEntry(string name) =>
-        name == ".drive-mount-id" || name.StartsWith(".drive-tmp-", StringComparison.Ordinal);
+        name == ".drive-mount-id" || name.StartsWith(".drive-tmp-", StringComparison.Ordinal)
+        || name.StartsWith(FolderFs.IgnoredRecoveryPrefix, StringComparison.Ordinal);
 
     private List<IgnoredEntry>? InspectIgnoredTree(FolderFs fs, string path, long device, DateTime cutoff, CancellationToken ct)
     {
