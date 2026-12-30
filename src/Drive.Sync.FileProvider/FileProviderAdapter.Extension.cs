@@ -224,6 +224,17 @@ public sealed partial class FileProviderAdapter
         }
 
         var batch = _catalog.ChangesSince(since, _options.ChangesPageSize, request.WorkingSet == true);
+        if (request.WorkingSet == true && !_policyReplies.IsEmpty)
+        {
+            foreach (var item in batch.Updated)
+            {
+                if (!item.KeepDownloaded && _policyReplies.TryGetValue(item.ChangeSeq, out var served))
+                {
+                    served.TrySetResult();
+                }
+            }
+        }
+
         return ExtensionReply.Of(new WireReply
         {
             Id = request.Id,

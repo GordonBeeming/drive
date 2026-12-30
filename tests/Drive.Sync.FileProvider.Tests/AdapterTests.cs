@@ -580,6 +580,8 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
         await mount.WaitForPlaceholderAsync(name);
         var id = mount.ItemId(name);
         await mount.System.DownloadAsync(id);
+        var anchor = await Extension.AnchorAsync();
+        var released = false;
         var calls = 0;
         mount.System.EvictFailure = item =>
         {
@@ -594,12 +596,21 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
                 mount.System.MarkDataless(name);
             }
 
-            return mode == "retry" && calls > 1 ? null : "busy";
+            return mode == "retry" && Volatile.Read(ref released) ? null : "busy";
         };
 
         try
         {
             var eviction = mount.Ours.EvictAsync(null, Path.Combine(mount.LinkPath, name), CancellationToken.None);
+            if (mode != "late")
+            {
+                await Wait.UntilAsync(() => Volatile.Read(ref calls) > 0, "first refusal");
+                await Task.Delay(100);
+                var page = await Extension.ChangesAsync(anchor, workingSet: true);
+                Assert.Contains(page.Items ?? [], i => i.Id == id && i.KeepDownloaded is null);
+                Volatile.Write(ref released, true);
+            }
+
             if (evicted)
             {
                 Assert.Equal(1, (await eviction).Evicted);

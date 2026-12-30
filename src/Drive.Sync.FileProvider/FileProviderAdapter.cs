@@ -1241,13 +1241,17 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
         }
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, TaskCompletionSource> _policyReplies = new();
+
     private async Task EvictLocalAsync(ItemRow row, string domainPath, string path, CancellationToken ct)
     {
         var full = LocalFile(domainPath, path);
         var release = row.KeepDownloaded;
+        var served = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (release)
         {
             row = SetRetention(row, false) ?? throw new ConcurrentEditException(path);
+            _policyReplies[row.ChangeSeq] = served;
         }
 
         try
@@ -1288,17 +1292,37 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
                     throw new IOException($"The system would not evict '{path}': {failures[0].Message}");
                 }
 
-                await _host.SignalWorkingSetAsync(_domain, ct).ConfigureAwait(false);
+                // A signal only schedules enumeration. On refusal, allow the extension to collect the
+                // released item and macOS to process the reply. Never wait indefinitely for a lost page.
+                try
+                {
+                    await served.Task.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    _log.LogDebug("Working set did not request the policy for {Path} before retry.", path);
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(75), ct).ConfigureAwait(false);
             }
         }
         catch
         {
-            if (release && _fs.Stat(full) is { IsDirectory: false, IsDataless: false })
+            if (release && _fs.Stat(full) is { IsDirectory: false, IsDataless: false }
+                && _catalog.Get(row.Id) is { } current && current.ChangeSeq == row.ChangeSeq
+                && current.CurrentHash == row.CurrentHash)
             {
-                SetRetention(row, true);
+                SetRetention(current, true);
             }
 
             throw;
+        }
+        finally
+        {
+            if (release)
+            {
+                _policyReplies.TryRemove(row.ChangeSeq, out _);
+            }
         }
     }
 
