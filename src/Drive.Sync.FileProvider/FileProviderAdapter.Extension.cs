@@ -138,6 +138,7 @@ public sealed partial class FileProviderAdapter
         Mtime = row.Mtime,
         ContentVersion = row.ContentVersion,
         MetaVersion = "m" + row.MetaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        KeepDownloaded = !row.IsDirectory && row.KeepDownloaded ? true : null,
         Uploaded = IsUploaded(row) ? null : false,
     };
 
@@ -465,6 +466,7 @@ public sealed partial class FileProviderAdapter
                     HashedSize = length,
                     HashedTicks = (info.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks,
                     StagedPath = staged,
+                    KeepDownloaded = true,
                     StagedKind = StagedKind.Pending,
                     ChangeSeq = seq,
                 };
@@ -647,6 +649,7 @@ public sealed partial class FileProviderAdapter
                 HashedSize = length,
                 HashedTicks = (new FileInfo(staged).LastWriteTimeUtc - DateTime.UnixEpoch).Ticks,
                 StagedPath = staged,
+                KeepDownloaded = true,
                 StagedKind = StagedKind.Pending,
                 ChangeSeq = seq,
             };
@@ -892,6 +895,7 @@ public sealed partial class FileProviderAdapter
                 // new as its arrival, so a folder copy that was already there does not look like a newer save.
                 Mtime = prepared.ContentMtime ?? NowMs / 1000.0,
                 StagedPath = final,
+                KeepDownloaded = true,
                 StagedKind = StagedKind.Pending,
             };
         });

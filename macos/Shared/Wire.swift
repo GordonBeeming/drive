@@ -28,6 +28,7 @@ public struct WireItem: Codable, Sendable, Equatable {
     public var metaVersion: String
     /// False while the daemon holds content of this item that the server does not have yet. Absent means uploaded.
     public var uploaded: Bool?
+    public var keepDownloaded: Bool?
 
     public enum Kind: String, Codable, Sendable {
         case file

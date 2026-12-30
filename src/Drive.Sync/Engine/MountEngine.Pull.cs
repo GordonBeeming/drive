@@ -356,7 +356,7 @@ internal sealed partial class MountEngine
     /// this returns (and fails with <see cref="Platform.PendingUploadException"/> while another device is uploading
     /// it); the rest of its project, up to the nearest root marker, is queued for download behind it.
     /// </summary>
-    public async Task<PullResult> PullAsync(string path, bool wait, CancellationToken ct)
+    public async Task<PullResult> PullAsync(string path, bool wait, CancellationToken ct, bool fromPlatform = false)
     {
         // A placeholder appears on disk a moment before its node is stored (in that order on purpose: a crash in
         // between leaves a placeholder nothing owns, never a stored node whose path is missing, which would read as a
@@ -400,7 +400,7 @@ internal sealed partial class MountEngine
                     throw new SyncRequestException(ControlErrors.PathNotFound, $"'{path}' is no longer there.");
                 }
 
-                if (onDisk.Exists && !onDisk.IsMaterialized)
+                if (onDisk.Exists && (!onDisk.IsMaterialized || (!fromPlatform && _adapter.PrepareLocalPull(path))))
                 {
                     // The platform dropped the content by itself (the user, or low disk space); what the engine
                     // calls hot is a placeholder again, so it is downloaded like one.
@@ -619,6 +619,24 @@ internal sealed partial class MountEngine
         while (folders.TryPop(out var folder))
         {
             var children = Store.ListChildren(MountId, folder.Row.NodeId);
+            // Avoid probing a whole project on every File Provider fetch. Only explicit folder pulls
+            // recheck hot children, outside the store transaction and without opening file contents.
+            var dropped = new HashSet<NodeId>();
+            if (renew)
+            {
+                foreach (var file in children)
+                {
+                    if (file.Kind == NodeKind.File && file.State == NodeState.Hot)
+                    {
+                        var path = RelPath.Combine(folder.Path, file.Name);
+                        if (!_rules.IsIgnored(path) && _adapter.PrepareLocalPull(path))
+                        {
+                            dropped.Add(file.NodeId);
+                        }
+                    }
+                }
+            }
+
             Store.InTransaction(() =>
             {
                 var now = _ctx.NowMs;
@@ -647,6 +665,15 @@ internal sealed partial class MountEngine
                     {
                         // A file still waiting for its first version is not on disk, and has nothing to download.
                         continue;
+                    }
+                    else if (dropped.Contains(child.NodeId) && Store.GetNode(MountId, child.NodeId) == child
+                        && Store.GetPath(MountId, child.NodeId) == childPath
+                        && !Store.ListTransfersForNode(MountId, child.NodeId).Any(t => t.Kind != TransferKind.Download))
+                    {
+                        Store.SetState(MountId, child.NodeId, NodeState.Placeholder);
+                        Store.ReplaceChunks(MountId, child.NodeId, []);
+                        Store.Enqueue(MountId, TransferKind.Download, child.NodeId, 0, now);
+                        queued++;
                     }
                     else if (child.State == NodeState.Placeholder)
                     {

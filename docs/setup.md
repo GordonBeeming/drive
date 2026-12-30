@@ -123,13 +123,15 @@ A no-pull marker is for a large folder you never want brought down whole. Put a 
 | A file further down, in a folder with a marker of its own | That folder and everything under it |
 | A file further down, with no marker between it and the marked folder | The files beside it |
 
-Use `drive rule add` to keep the current list and skip duplicates. For example, `drive rule add artifacts --ignore .cache` adds `.cache` to the patterns this mount ignores. With `drive rule set`, each of `--marker`, `--ignore` and `--no-pull-marker` replaces its whole list. Both commands leave other settings alone.
+Use `drive rule add` to keep the current list and skip duplicates. For example, `drive rule add artifacts --ignore .cache` adds `.cache` to the patterns this mount ignores. With `drive rule set`, each of `--marker`, `--ignore` and `--no-pull-marker` replaces its whole list. Both commands leave other settings alone. Repeat the flag for each marker, as in `--marker .git --marker package.json`. A comma is part of the name.
 
 ## How long a project stays local
 
 `drive rule set artifacts --cold-after 7` lets Drive turn clean files back into placeholders after seven days of project inactivity. The default is 30 days. Setting this to 0 makes clean files eligible at the next check. You can also free space yourself with `drive evict <path>`.
 
 Say a project has a `.git` folder and you open its cloud-only `README.md`. Drive downloads the README first and queues the rest of the project. Each completed download starts the clock again, even if the file was last edited months ago. Create a file on day six and the whole project gets another seven days. Packages under the same project share that protection, even if each has its own `package.json`. A no-pull marker separates the projects on either side.
+
+Drive asks macOS to keep files you save or download on disk until Drive releases them. Upgrading leaves existing placeholders alone. If a tool reports “Resource deadlock avoided” on an older project, run `drive pull <project-folder>`. Drive checks which files macOS still has and queues the missing copies. Wait for the downloads to finish before reopening the project.
 
 On macOS, File Provider can miss reads of files already on disk. If you only read local files, Drive can still evict them. Use `drive pull <path>` to refresh the project. Outside a marked project, Drive only evicts files automatically when the filesystem can report reads reliably.
 

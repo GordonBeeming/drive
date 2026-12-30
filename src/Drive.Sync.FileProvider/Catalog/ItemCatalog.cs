@@ -58,6 +58,8 @@ internal sealed record ItemRow
 
     public StagedKind StagedKind { get; init; }
 
+    public bool KeepDownloaded { get; init; }
+
     /// <summary>When a hydrated staged file stops counting as content and may be deleted, in Unix milliseconds.</summary>
     public long StagedUntilMs { get; init; }
 
@@ -82,9 +84,9 @@ internal sealed class ItemCatalog : IDisposable
 
     private const string Columns =
         "id, parent, name, is_dir, size, version, content_ver, meta_ver, mtime, clean_hash, cur_hash, hash_size, hash_ticks, "
-        + "staged_path, staged_kind, staged_until, change_seq, engine_id";
+        + "staged_path, staged_kind, staged_until, change_seq, engine_id, keep_downloaded";
 
-    private const int SchemaVersion = 3;
+    private const int SchemaVersion = 4;
     private const int MaxTombstones = 50_000;
 
     private readonly SqliteConnection _db;
@@ -203,6 +205,21 @@ internal sealed class ItemCatalog : IDisposable
                 });
             }
 
+            if (version is > 0 and < 4)
+            {
+                // An old clean hash is no proof that macOS still has the bytes. Leave legacy items lazy
+                // until a save, download or explicit pull confirms the user wants them here.
+                InTransaction(() =>
+                {
+                    if (ScalarLong("SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'keep_downloaded'") == 0)
+                    {
+                        Execute("ALTER TABLE items ADD COLUMN keep_downloaded INTEGER NOT NULL DEFAULT 0");
+                    }
+
+                    Execute("PRAGMA user_version = 4");
+                });
+            }
+
             Epoch = GetMeta("epoch") ?? throw new InvalidOperationException("The item catalog has no epoch.");
         }
     }
@@ -251,6 +268,7 @@ internal sealed class ItemCatalog : IDisposable
                 staged_until INTEGER NOT NULL DEFAULT 0,
                 change_seq  INTEGER NOT NULL DEFAULT 0,
                 engine_id   TEXT NULL,
+                keep_downloaded INTEGER NOT NULL DEFAULT 0,
                 name_form   TEXT NOT NULL DEFAULT ''
             );
             CREATE UNIQUE INDEX ux_items_parent_name ON items (parent, name);
@@ -267,7 +285,7 @@ internal sealed class ItemCatalog : IDisposable
         SetMeta("floor", "0");
         duringCreation?.Invoke();
         using var root = _db.CreateCommand();
-        root.CommandText = $"INSERT INTO items ({Columns}) VALUES ($id,$parent,$name,1,0,0,'s0',0,0,NULL,NULL,-1,-1,NULL,0,0,1,NULL)";
+        root.CommandText = $"INSERT INTO items ({Columns}) VALUES ($id,$parent,$name,1,0,0,'s0',0,0,NULL,NULL,-1,-1,NULL,0,0,1,NULL,0)";
         root.Parameters.AddWithValue("$id", RootId);
         root.Parameters.AddWithValue("$parent", RootId);
         root.Parameters.AddWithValue("$name", string.Empty);
@@ -679,12 +697,12 @@ internal sealed class ItemCatalog : IDisposable
         {
             using var cmd = _db.CreateCommand();
             cmd.CommandText =
-                $"INSERT INTO items ({Columns}, name_form) VALUES ($id,$parent,$name,$dir,$size,$version,$cv,$mv,$mtime,$clean,$cur,$hs,$ht,$sp,$sk,$su,$cs,$eid,$nf) "
+                $"INSERT INTO items ({Columns}, name_form) VALUES ($id,$parent,$name,$dir,$size,$version,$cv,$mv,$mtime,$clean,$cur,$hs,$ht,$sp,$sk,$su,$cs,$eid,$keep,$nf) "
                 + "ON CONFLICT(id) DO UPDATE SET parent = excluded.parent, name = excluded.name, is_dir = excluded.is_dir, size = excluded.size, "
                 + "version = excluded.version, content_ver = excluded.content_ver, meta_ver = excluded.meta_ver, mtime = excluded.mtime, "
                 + "clean_hash = excluded.clean_hash, cur_hash = excluded.cur_hash, hash_size = excluded.hash_size, hash_ticks = excluded.hash_ticks, "
                 + "staged_path = excluded.staged_path, staged_kind = excluded.staged_kind, staged_until = excluded.staged_until, "
-                + "change_seq = excluded.change_seq, engine_id = excluded.engine_id, name_form = excluded.name_form";
+                + "change_seq = excluded.change_seq, engine_id = excluded.engine_id, keep_downloaded = excluded.keep_downloaded, name_form = excluded.name_form";
             cmd.Parameters.AddWithValue("$id", row.Id);
             cmd.Parameters.AddWithValue("$parent", row.Parent);
             cmd.Parameters.AddWithValue("$name", row.Name);
@@ -703,6 +721,7 @@ internal sealed class ItemCatalog : IDisposable
             cmd.Parameters.AddWithValue("$sk", (int)row.StagedKind);
             cmd.Parameters.AddWithValue("$su", row.StagedUntilMs);
             cmd.Parameters.AddWithValue("$cs", row.ChangeSeq);
+            cmd.Parameters.AddWithValue("$keep", row.KeepDownloaded ? 1 : 0);
             cmd.Parameters.AddWithValue("$eid", (object?)row.EngineId ?? DBNull.Value);
             BeforeWrite?.Invoke(cmd.CommandText);
             cmd.ExecuteNonQuery();
@@ -816,6 +835,7 @@ internal sealed class ItemCatalog : IDisposable
                 StagedKind = (StagedKind)r.GetInt32(14),
                 StagedUntilMs = r.GetInt64(15),
                 ChangeSeq = r.GetInt64(16),
+                KeepDownloaded = r.GetInt32(18) != 0,
                 EngineId = r.IsDBNull(17) ? null : r.GetString(17),
             });
         }

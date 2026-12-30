@@ -47,8 +47,10 @@ final class DriveItem: NSObject, NSFileProviderItem {
     var isUploaded: Bool { wire.uploaded ?? true }
     var isUploading: Bool { wire.uploaded == false }
 
-    // Explicit so eviction is not refused by an inherited "keep downloaded" policy.
-    var contentPolicy: NSFileProviderContentPolicy { .downloadLazily }
+    // Never apply this to folders. Doing so would fetch untouched placeholders below them.
+    var contentPolicy: NSFileProviderContentPolicy {
+        wire.kind == .file && wire.keepDownloaded == true ? .downloadEagerlyAndKeepDownloaded : .downloadLazily
+    }
 
     var documentSize: NSNumber? {
         wire.kind == .file ? NSNumber(value: wire.size) : nil

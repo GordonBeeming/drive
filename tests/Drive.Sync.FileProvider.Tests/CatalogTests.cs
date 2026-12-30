@@ -83,6 +83,34 @@ public sealed class CatalogTests : IDisposable
     }
 
     [Fact]
+    public void Upgrading_leaves_old_clean_items_lazy_and_persists_new_retention_requests()
+    {
+        var path = Path.Combine(_dir, "v3.db");
+        var saved = Row("old", "old.txt") with { CleanHash = "old-hash" };
+        using (var old = ItemCatalog.Open(path))
+        {
+            old.Save(saved);
+        }
+
+        using (var raw = new SqliteConnection($"Data Source={path};Pooling=False"))
+        {
+            raw.Open();
+            using var cmd = raw.CreateCommand();
+            cmd.CommandText = "ALTER TABLE items DROP COLUMN keep_downloaded; PRAGMA user_version = 3;";
+            cmd.ExecuteNonQuery();
+        }
+
+        using (var upgraded = ItemCatalog.Open(path))
+        {
+            Assert.Equal(saved, upgraded.Get(saved.Id));
+            upgraded.Save(saved with { KeepDownloaded = true });
+        }
+
+        using var reopened = ItemCatalog.Open(path);
+        Assert.True(reopened.Get(saved.Id)?.KeepDownloaded);
+    }
+
+    [Fact]
     public void A_catalog_from_before_the_tombstone_index_gets_it_when_opened()
     {
         var path = Path.Combine(_dir, "v1.db");
