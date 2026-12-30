@@ -137,7 +137,7 @@ public sealed partial class FileProviderAdapter
         Size = row.IsDirectory ? 0 : (ulong)Math.Max(0, row.Size),
         Mtime = row.Mtime,
         ContentVersion = row.ContentVersion,
-        MetaVersion = "m" + row.MetaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        MetaVersion = MetadataVersion(row) + (row.KeepDownloaded ? ".keep" : string.Empty),
         KeepDownloaded = !row.IsDirectory && row.KeepDownloaded ? true : null,
         Uploaded = IsUploaded(row) ? null : false,
     };
@@ -968,10 +968,14 @@ public sealed partial class FileProviderAdapter
         return ExtensionReply.Of(new WireReply { Id = request.Id });
     }
 
+    // Advertise a policy change to macOS without invalidating a delete based on the same name and parent.
+    private static string MetadataVersion(ItemRow row) => "m" + row.MetaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
     private static bool StaleBase(WireRequest request, ItemRow row) =>
         (!string.IsNullOrEmpty(request.BaseContentVersion) && !string.Equals(request.BaseContentVersion, row.ContentVersion, StringComparison.Ordinal))
         || (!string.IsNullOrEmpty(request.BaseMetaVersion)
-            && !string.Equals(request.BaseMetaVersion, "m" + row.MetaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal));
+            && !string.Equals(request.BaseMetaVersion, MetadataVersion(row), StringComparison.Ordinal)
+            && !string.Equals(request.BaseMetaVersion, MetadataVersion(row) + ".keep", StringComparison.Ordinal));
 
     private async Task ReportAsync(LocalEvent localEvent, CancellationToken ct)
     {

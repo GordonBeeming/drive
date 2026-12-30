@@ -569,6 +569,56 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
         Assert.Equal(WireErrorCodes.Invalid, reply.Error?.Code);
     }
 
+    [Theory]
+    [InlineData("busy", 2, false)]
+    [InlineData("retry", 2, true)]
+    [InlineData("late", 1, true)]
+    public async Task Eviction_rechecks_local_availability_and_restores_retention_on_refusal(string mode, int attempts, bool evicted)
+    {
+        var name = $"release-{mode}.txt";
+        await mount.SeedAsync(name);
+        await mount.WaitForPlaceholderAsync(name);
+        var id = mount.ItemId(name);
+        await mount.System.DownloadAsync(id);
+        var calls = 0;
+        mount.System.EvictFailure = item =>
+        {
+            if (item != id)
+            {
+                return null;
+            }
+
+            calls++;
+            if (mode == "late")
+            {
+                mount.System.MarkDataless(name);
+            }
+
+            return mode == "retry" && calls > 1 ? null : "busy";
+        };
+
+        try
+        {
+            var eviction = mount.Ours.EvictAsync(null, Path.Combine(mount.LinkPath, name), CancellationToken.None);
+            if (evicted)
+            {
+                Assert.Equal(1, (await eviction).Evicted);
+            }
+            else
+            {
+                await Assert.ThrowsAsync<Drive.Sync.Engine.SyncRequestException>(() => eviction);
+            }
+
+            Assert.Equal(attempts, calls);
+            Assert.Equal(evicted, mount.System.IsDataless(name));
+            Assert.Equal(!evicted, (await Extension.StatAsync(id)).Item?.KeepDownloaded == true);
+        }
+        finally
+        {
+            mount.System.EvictFailure = null;
+        }
+    }
+
     [Fact]
     public async Task Evicting_asks_the_system_to_drop_the_content_and_keeps_the_item()
     {

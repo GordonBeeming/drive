@@ -1058,7 +1058,6 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
                 StagedPath = final,
                 StagedKind = StagedKind.Hydrated,
                 StagedUntilMs = NowMs + (long)_options.HydratedHold.TotalMilliseconds,
-                MetaVersion = r.KeepDownloaded ? r.MetaVersion : seq,
                 ChangeSeq = seq,
             };
         });
@@ -1116,7 +1115,10 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
 
         if (!row.KeepDownloaded)
         {
-            SetRetention(row, true);
+            if (SetRetention(row, true) is null)
+            {
+                return false;
+            }
         }
 
         if (disk.IsDataless)
@@ -1127,14 +1129,14 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
         return false;
     }
 
-    private ItemRow SetRetention(ItemRow row, bool keep)
+    private ItemRow? SetRetention(ItemRow row, bool keep)
     {
-        var updated = UpdateIfObserved(row, r =>
+        var updated = UpdateIfObserved(row, r => r with { KeepDownloaded = keep, ChangeSeq = _catalog.NextSeq() });
+        if (updated is not null)
         {
-            var seq = _catalog.NextSeq();
-            return r with { KeepDownloaded = keep, MetaVersion = seq, ChangeSeq = seq };
-        }) ?? throw new ConcurrentEditException(row.Name);
-        NotifyChanged();
+            NotifyChanged();
+        }
+
         return updated;
     }
 
@@ -1177,12 +1179,6 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
         }
 
         var announce = IsUnconfirmed(row);
-        var release = !announce && row.KeepDownloaded;
-        if (release)
-        {
-            row = SetRetention(row, false);
-        }
-
         if (announce)
         {
             // Automatic maintenance must go through macOS. Until the item is announced a path-only
@@ -1204,30 +1200,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
         }
         else if (onDisk is { IsDirectory: false, IsDataless: false })
         {
-            IReadOnlyList<HostItemFailure> failures;
-            using (BeginSystemOperation([row.Id]))
-            {
-                failures = await _host.EvictAsync(_domain, [row.Id], cancellationToken).ConfigureAwait(false);
-                // The working set signal is asynchronous. Give the system time to see the lazy policy
-                // before retrying a refused eviction. Never retry over a newer save.
-                if (release && failures.Count > 0)
-                {
-                    await Task.Delay(_options.SignalDelay + TimeSpan.FromMilliseconds(500), _time, cancellationToken).ConfigureAwait(false);
-                    if (_catalog.Get(row.Id) != row || !string.Equals(
-                        await HashFileAsync(LocalFile(domainPath, placeholder.Path), cancellationToken).ConfigureAwait(false),
-                        row.CleanHash, StringComparison.Ordinal))
-                    {
-                        throw new ConcurrentEditException(placeholder.Path);
-                    }
-
-                    failures = await _host.EvictAsync(_domain, [row.Id], cancellationToken).ConfigureAwait(false);
-                }
-            }
-
-            if (failures.Count > 0)
-            {
-                throw new IOException($"The system would not evict '{placeholder.Path}': {failures[0].Message}");
-            }
+            await EvictLocalAsync(row, domainPath, placeholder.Path, cancellationToken).ConfigureAwait(false);
         }
 
         // The system took the bytes while a save could have been delivered. Whatever the row holds now that it did not when
@@ -1235,7 +1208,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
         var changed = false;
         var evicted = UpdateIfObserved(row, r =>
         {
-            changed = announce || r.Version != placeholder.Version || r.Size != placeholder.Size;
+            changed = announce || r.KeepDownloaded || r.Version != placeholder.Version || r.Size != placeholder.Size;
             return r with
             {
                 StagedPath = null,
@@ -1265,6 +1238,67 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
         if (changed)
         {
             NotifyChanged();
+        }
+    }
+
+    private async Task EvictLocalAsync(ItemRow row, string domainPath, string path, CancellationToken ct)
+    {
+        var full = LocalFile(domainPath, path);
+        var release = row.KeepDownloaded;
+        if (release)
+        {
+            row = SetRetention(row, false) ?? throw new ConcurrentEditException(path);
+        }
+
+        try
+        {
+            using var operation = BeginSystemOperation([row.Id]);
+            if (release)
+            {
+                // Send the policy before requesting eviction. Waiting for the background signal delay
+                // here would block the mount's tree lock once per file.
+                await _host.SignalWorkingSetAsync(_domain, ct).ConfigureAwait(false);
+            }
+
+            for (var attempt = 0; ; attempt++)
+            {
+                if (release)
+                {
+                    var disk = _fs.Stat(full);
+                    if (disk is { IsDirectory: false, IsDataless: true })
+                    {
+                        return;
+                    }
+
+                    if (disk is not { IsDirectory: false } || _catalog.Get(row.Id) != row || !string.Equals(
+                        await HashFileAsync(full, ct).ConfigureAwait(false), row.CleanHash, StringComparison.Ordinal))
+                    {
+                        throw new ConcurrentEditException(path);
+                    }
+                }
+
+                var failures = await _host.EvictAsync(_domain, [row.Id], ct).ConfigureAwait(false);
+                if (failures.Count == 0 || _fs.Stat(full) is { IsDirectory: false, IsDataless: true })
+                {
+                    return;
+                }
+
+                if (!release || attempt != 0)
+                {
+                    throw new IOException($"The system would not evict '{path}': {failures[0].Message}");
+                }
+
+                await _host.SignalWorkingSetAsync(_domain, ct).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            if (release && _fs.Stat(full) is { IsDirectory: false, IsDataless: false })
+            {
+                SetRetention(row, true);
+            }
+
+            throw;
         }
     }
 
@@ -1560,7 +1594,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
             }
 
             var seq = _catalog.NextSeq();
-            return next with { ChangeSeq = seq, MetaVersion = r.KeepDownloaded ? r.MetaVersion : seq };
+            return next with { ChangeSeq = seq };
         });
 
         if (discard is not null)
