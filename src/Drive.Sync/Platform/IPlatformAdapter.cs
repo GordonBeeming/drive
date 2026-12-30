@@ -220,6 +220,10 @@ public interface IPlatformAdapter : IAsyncDisposable
     /// </summary>
     bool ReportsAccess => false;
 
+    /// <summary>On explicit pull, request local retention and report whether a hot file needs downloading again.
+    /// Only a confirmed dataless file without local edits or staged content needs a fresh download.</summary>
+    bool PrepareLocalPull(string path) => false;
+
     /// <summary>Whether reads can be observed, or null if the platform could not determine this yet.</summary>
     bool? MaintenanceAccessTimes => ReportsAccess;
 

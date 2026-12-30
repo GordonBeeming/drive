@@ -127,6 +127,9 @@ public sealed class WireItem
     /// Absent means uploaded.
     /// </summary>
     public bool? Uploaded { get; set; }
+
+    /// <summary>True when the system should retain local content until Drive releases it.</summary>
+    public bool? KeepDownloaded { get; set; }
 }
 
 /// <summary>The two item kinds on the wire.</summary>

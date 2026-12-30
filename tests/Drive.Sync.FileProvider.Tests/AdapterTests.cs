@@ -18,6 +18,26 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
     }
 
     [Fact]
+    public async Task Folder_pull_repairs_a_local_save_dropped_by_the_system()
+    {
+        const string path = "active/report.txt";
+        await mount.SeedAsync("active/marker.txt");
+        await mount.WaitForPlaceholderAsync("active/marker.txt");
+        var folder = (await Extension.ListAsync(WireIds.Root)).Single(i => i.Name == "active");
+        var content = TestDevice.Random(2048, 8);
+        var item = await UserCreatesAsync(folder.Id, "active", "report.txt", content);
+        await Wait.UntilAsync(async () => mount.ServerVersion(path) == 1
+            && (await Extension.StatAsync(item.Id)).Item?.Uploaded is null, "the local save to commit");
+
+        Assert.True((await Extension.StatAsync(item.Id)).Item?.KeepDownloaded);
+        mount.System.MarkDataless(path);
+        var pull = await mount.Ours.PullAsync(null, Path.Combine(mount.LinkPath, "active"), true, CancellationToken.None);
+        Assert.Equal(0, pull.AlreadyLocal);
+        await Wait.UntilAsync(() => !mount.System.IsDataless(path), "the local save to come back");
+        Assert.Equal(content, await File.ReadAllBytesAsync(mount.System.FullPath(path)));
+    }
+
+    [Fact]
     public async Task A_file_made_on_another_device_lists_as_a_placeholder_with_its_size_and_version()
     {
         await mount.SeedAsync("notes/a.txt", 1234);
@@ -27,6 +47,8 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
         var folder = Assert.Single(root, i => i.Name == "notes");
         var file = Assert.Single(await Extension.ListAsync(folder.Id));
 
+        Assert.Null(file.KeepDownloaded);
+        Assert.Null(folder.KeepDownloaded);
         Assert.Equal("a.txt", file.Name);
         Assert.Equal(WireKinds.File, file.Kind);
         Assert.Equal(1234UL, file.Size);
@@ -547,6 +569,67 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
         Assert.Equal(WireErrorCodes.Invalid, reply.Error?.Code);
     }
 
+    [Theory]
+    [InlineData("busy", 2, false)]
+    [InlineData("retry", 2, true)]
+    [InlineData("late", 1, true)]
+    public async Task Eviction_rechecks_local_availability_and_restores_retention_on_refusal(string mode, int attempts, bool evicted)
+    {
+        var name = $"release-{mode}.txt";
+        await mount.SeedAsync(name);
+        await mount.WaitForPlaceholderAsync(name);
+        var id = mount.ItemId(name);
+        await mount.System.DownloadAsync(id);
+        var anchor = await Extension.AnchorAsync();
+        var released = false;
+        var calls = 0;
+        mount.System.EvictFailure = item =>
+        {
+            if (item != id)
+            {
+                return null;
+            }
+
+            calls++;
+            if (mode == "late")
+            {
+                mount.System.MarkDataless(name);
+            }
+
+            return mode == "retry" && Volatile.Read(ref released) ? null : "busy";
+        };
+
+        try
+        {
+            var eviction = mount.Ours.EvictAsync(null, Path.Combine(mount.LinkPath, name), CancellationToken.None);
+            if (mode != "late")
+            {
+                await Wait.UntilAsync(() => Volatile.Read(ref calls) > 0, "first refusal");
+                await Task.Delay(100);
+                var page = await Extension.ChangesAsync(anchor, workingSet: true);
+                Assert.Contains(page.Items ?? [], i => i.Id == id && i.KeepDownloaded is null);
+                Volatile.Write(ref released, true);
+            }
+
+            if (evicted)
+            {
+                Assert.Equal(1, (await eviction).Evicted);
+            }
+            else
+            {
+                await Assert.ThrowsAsync<Drive.Sync.Engine.SyncRequestException>(() => eviction);
+            }
+
+            Assert.Equal(attempts, calls);
+            Assert.Equal(evicted, mount.System.IsDataless(name));
+            Assert.Equal(!evicted, (await Extension.StatAsync(id)).Item?.KeepDownloaded == true);
+        }
+        finally
+        {
+            mount.System.EvictFailure = null;
+        }
+    }
+
     [Fact]
     public async Task Evicting_asks_the_system_to_drop_the_content_and_keeps_the_item()
     {
@@ -556,11 +639,13 @@ public sealed class AdapterTests(MountFixture mount) : IClassFixture<MountFixtur
         await Wait.UntilAsync(
             () => mount.Ours.GetStatus(null, Path.Combine(mount.LinkPath, "cold.txt")).Path?.State == "hot", "cold.txt to be hot");
 
+        Assert.True((await Extension.StatAsync(mount.ItemId("cold.txt"))).Item?.KeepDownloaded);
         var result = await mount.Ours.EvictAsync(null, Path.Combine(mount.LinkPath, "cold.txt"), CancellationToken.None);
 
         Assert.Equal(1, result.Evicted);
         Assert.Contains(mount.ItemId("cold.txt"), mount.System.Evictions);
         Assert.True(mount.System.IsDataless("cold.txt"));
+        Assert.Null((await Extension.StatAsync(mount.ItemId("cold.txt"))).Item?.KeepDownloaded);
         Assert.Equal(700UL, (await Extension.StatAsync(mount.ItemId("cold.txt"))).Item?.Size);
     }
 

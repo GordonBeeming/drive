@@ -137,7 +137,8 @@ public sealed partial class FileProviderAdapter
         Size = row.IsDirectory ? 0 : (ulong)Math.Max(0, row.Size),
         Mtime = row.Mtime,
         ContentVersion = row.ContentVersion,
-        MetaVersion = "m" + row.MetaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        MetaVersion = MetadataVersion(row) + (row.KeepDownloaded ? ".keep" : string.Empty),
+        KeepDownloaded = !row.IsDirectory && row.KeepDownloaded ? true : null,
         Uploaded = IsUploaded(row) ? null : false,
     };
 
@@ -223,6 +224,17 @@ public sealed partial class FileProviderAdapter
         }
 
         var batch = _catalog.ChangesSince(since, _options.ChangesPageSize, request.WorkingSet == true);
+        if (request.WorkingSet == true && !_policyReplies.IsEmpty)
+        {
+            foreach (var item in batch.Updated)
+            {
+                if (!item.KeepDownloaded && _policyReplies.TryGetValue(item.ChangeSeq, out var served))
+                {
+                    served.TrySetResult();
+                }
+            }
+        }
+
         return ExtensionReply.Of(new WireReply
         {
             Id = request.Id,
@@ -465,6 +477,7 @@ public sealed partial class FileProviderAdapter
                     HashedSize = length,
                     HashedTicks = (info.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks,
                     StagedPath = staged,
+                    KeepDownloaded = true,
                     StagedKind = StagedKind.Pending,
                     ChangeSeq = seq,
                 };
@@ -647,6 +660,7 @@ public sealed partial class FileProviderAdapter
                 HashedSize = length,
                 HashedTicks = (new FileInfo(staged).LastWriteTimeUtc - DateTime.UnixEpoch).Ticks,
                 StagedPath = staged,
+                KeepDownloaded = true,
                 StagedKind = StagedKind.Pending,
                 ChangeSeq = seq,
             };
@@ -892,6 +906,7 @@ public sealed partial class FileProviderAdapter
                 // new as its arrival, so a folder copy that was already there does not look like a newer save.
                 Mtime = prepared.ContentMtime ?? NowMs / 1000.0,
                 StagedPath = final,
+                KeepDownloaded = true,
                 StagedKind = StagedKind.Pending,
             };
         });
@@ -964,10 +979,14 @@ public sealed partial class FileProviderAdapter
         return ExtensionReply.Of(new WireReply { Id = request.Id });
     }
 
+    // Advertise a policy change to macOS without invalidating a delete based on the same name and parent.
+    private static string MetadataVersion(ItemRow row) => "m" + row.MetaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
     private static bool StaleBase(WireRequest request, ItemRow row) =>
         (!string.IsNullOrEmpty(request.BaseContentVersion) && !string.Equals(request.BaseContentVersion, row.ContentVersion, StringComparison.Ordinal))
         || (!string.IsNullOrEmpty(request.BaseMetaVersion)
-            && !string.Equals(request.BaseMetaVersion, "m" + row.MetaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal));
+            && !string.Equals(request.BaseMetaVersion, MetadataVersion(row), StringComparison.Ordinal)
+            && !string.Equals(request.BaseMetaVersion, MetadataVersion(row) + ".keep", StringComparison.Ordinal));
 
     private async Task ReportAsync(LocalEvent localEvent, CancellationToken ct)
     {

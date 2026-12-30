@@ -82,7 +82,7 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
 
     public ExtensionClient? Extension { get; set; }
 
-    public string? EvictFailure { get; set; }
+    public Func<string, string?>? EvictFailure { get; set; }
 
     /// <summary>
     /// When set, the eviction of that one item empties the file first and marks it dataless only after the hook has run,
@@ -285,7 +285,7 @@ internal sealed class FakeSystem : IHostBridge, IDomainFileSystem
                 Evictions.Add(id);
             }
 
-            if (EvictFailure is { } failure)
+            if (EvictFailure?.Invoke(id) is { } failure)
             {
                 failures.Add(new HostItemFailure(id, failure));
                 continue;

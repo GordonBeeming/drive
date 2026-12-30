@@ -211,7 +211,9 @@ Request: `v`, `id`, `op`, and as the operation needs `domain`, `displayName`, `i
   about the new domain at once and an `unavailable` answer starts a backoff that lasts minutes.
 - Opening a placeholder from a process whose tree has dataless materialisation switched off fails with `EDEADLK`.
   `scripts/macos-materialize-exec.py` turns it back on for a command.
-- `NSFileProviderItem.contentPolicy` is `.downloadLazily` on every item; with the inherited policy eviction is refused.
+- `NSFileProviderItem.contentPolicy` is `.downloadEagerlyAndKeepDownloaded` for files with `keepDownloaded: true`.
+  The daemon sets this optional flag on local saves and downloads, then clears it before eviction.
+  Folders and items without the flag use `.downloadLazily` to avoid fetching whole trees on upgrade.
 - Notifications about file system changes in the domain folder (FSEvents) are delayed by seconds and sometimes coalesced
   or dropped, which is why edits are found by polling and the events are only hints.
 

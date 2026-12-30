@@ -182,7 +182,7 @@ internal sealed partial class MountEngine : ILocalEventSink, IAsyncDisposable
         switch (localEvent.Kind)
         {
             case LocalEventKind.OpenedCold:
-                await PullAsync(localEvent.Path, wait: true, cancellationToken).ConfigureAwait(false);
+                await PullAsync(localEvent.Path, wait: true, cancellationToken, fromPlatform: true).ConfigureAwait(false);
                 break;
 
             case LocalEventKind.Accessed:

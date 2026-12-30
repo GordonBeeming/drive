@@ -959,6 +959,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
                 Size = spec.Size,
                 Version = spec.Version,
                 ContentVersion = ContentVersionOf(spec.Version),
+                KeepDownloaded = false,
                 CleanHash = null,
                 CurrentHash = null,
                 ChangeSeq = _catalog.NextSeq(),
@@ -1033,7 +1034,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
 
         var staged = new FileInfo(final);
         var ticks = (staged.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks;
-        var changedVersion = false;
+        var metadataChanged = false;
 
         // Tests use this to let a save land while the content was being copied.
         AfterHydrateCopy?.Invoke();
@@ -1042,12 +1043,14 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
         // and installing over it would orphan the save and let the engine commit it as an edit of the new version.
         var updated = UpdateIfObserved(row, r =>
         {
-            changedVersion = r.Version != version || r.Size != length;
+            metadataChanged = !r.KeepDownloaded || r.Version != version || r.Size != length;
+            var seq = metadataChanged ? _catalog.NextSeq() : r.ChangeSeq;
             return r with
             {
                 Size = length,
                 Version = version,
                 ContentVersion = ContentVersionOf(version),
+                KeepDownloaded = true,
                 CleanHash = hash,
                 CurrentHash = hash,
                 HashedSize = length,
@@ -1055,7 +1058,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
                 StagedPath = final,
                 StagedKind = StagedKind.Hydrated,
                 StagedUntilMs = NowMs + (long)_options.HydratedHold.TotalMilliseconds,
-                ChangeSeq = changedVersion ? _catalog.NextSeq() : r.ChangeSeq,
+                ChangeSeq = seq,
             };
         });
 
@@ -1076,7 +1079,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
             throw new ConcurrentEditException(path);
         }
 
-        if (changedVersion)
+        if (metadataChanged)
         {
             NotifyChanged();
         }
@@ -1093,6 +1096,48 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
         {
             _downloads.Writer.TryWrite(row.Id);
         }
+    }
+
+    /// <inheritdoc />
+    public bool PrepareLocalPull(string path)
+    {
+        if (Folder is not { } folder || _fs.Stat(LocalFile(folder, path)) is not { IsDirectory: false } disk
+            || _catalog.FindByPath(path) is not { IsDirectory: false } row || IsUnconfirmed(row)
+            || row.StagedKind == StagedKind.Pending || !IsUploaded(row))
+        {
+            return false;
+        }
+
+        if (disk.IsDataless && SourceOf(row, path) is null)
+        {
+            return true;
+        }
+
+        if (!row.KeepDownloaded)
+        {
+            if (SetRetention(row, true) is null)
+            {
+                return false;
+            }
+        }
+
+        if (disk.IsDataless)
+        {
+            _downloads.Writer.TryWrite(row.Id);
+        }
+
+        return false;
+    }
+
+    private ItemRow? SetRetention(ItemRow row, bool keep)
+    {
+        var updated = UpdateIfObserved(row, r => r with { KeepDownloaded = keep, ChangeSeq = _catalog.NextSeq() });
+        if (updated is not null)
+        {
+            NotifyChanged();
+        }
+
+        return updated;
     }
 
     /// <inheritdoc />
@@ -1155,16 +1200,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
         }
         else if (onDisk is { IsDirectory: false, IsDataless: false })
         {
-            IReadOnlyList<HostItemFailure> failures;
-            using (BeginSystemOperation([row.Id]))
-            {
-                failures = await _host.EvictAsync(_domain, [row.Id], cancellationToken).ConfigureAwait(false);
-            }
-
-            if (failures.Count > 0)
-            {
-                throw new IOException($"The system would not evict '{placeholder.Path}': {failures[0].Message}");
-            }
+            await EvictLocalAsync(row, domainPath, placeholder.Path, cancellationToken).ConfigureAwait(false);
         }
 
         // The system took the bytes while a save could have been delivered. Whatever the row holds now that it did not when
@@ -1172,13 +1208,14 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
         var changed = false;
         var evicted = UpdateIfObserved(row, r =>
         {
-            changed = announce || r.Version != placeholder.Version || r.Size != placeholder.Size;
+            changed = announce || r.KeepDownloaded || r.Version != placeholder.Version || r.Size != placeholder.Size;
             return r with
             {
                 StagedPath = null,
                 StagedKind = StagedKind.None,
                 StagedUntilMs = 0,
                 CurrentHash = null,
+                KeepDownloaded = false,
                 CleanHash = null,
                 HashedSize = -1,
                 HashedTicks = -1,
@@ -1201,6 +1238,91 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
         if (changed)
         {
             NotifyChanged();
+        }
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, TaskCompletionSource> _policyReplies = new();
+
+    private async Task EvictLocalAsync(ItemRow row, string domainPath, string path, CancellationToken ct)
+    {
+        var full = LocalFile(domainPath, path);
+        var release = row.KeepDownloaded;
+        var served = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (release)
+        {
+            row = SetRetention(row, false) ?? throw new ConcurrentEditException(path);
+            _policyReplies[row.ChangeSeq] = served;
+        }
+
+        try
+        {
+            using var operation = BeginSystemOperation([row.Id]);
+            if (release)
+            {
+                // Send the policy before requesting eviction. Waiting for the background signal delay
+                // here would block the mount's tree lock once per file.
+                await _host.SignalWorkingSetAsync(_domain, ct).ConfigureAwait(false);
+            }
+
+            for (var attempt = 0; ; attempt++)
+            {
+                if (release)
+                {
+                    var disk = _fs.Stat(full);
+                    if (disk is { IsDirectory: false, IsDataless: true })
+                    {
+                        return;
+                    }
+
+                    if (disk is not { IsDirectory: false } || _catalog.Get(row.Id) != row || !string.Equals(
+                        await HashFileAsync(full, ct).ConfigureAwait(false), row.CleanHash, StringComparison.Ordinal))
+                    {
+                        throw new ConcurrentEditException(path);
+                    }
+                }
+
+                var failures = await _host.EvictAsync(_domain, [row.Id], ct).ConfigureAwait(false);
+                if (failures.Count == 0 || _fs.Stat(full) is { IsDirectory: false, IsDataless: true })
+                {
+                    return;
+                }
+
+                if (!release || attempt != 0)
+                {
+                    throw new IOException($"The system would not evict '{path}': {failures[0].Message}");
+                }
+
+                // A signal only schedules enumeration. On refusal, allow the extension to collect the
+                // released item and macOS to process the reply. Never wait indefinitely for a lost page.
+                try
+                {
+                    await served.Task.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    _log.LogDebug("Working set did not request the policy for {Path} before retry.", path);
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(75), ct).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            if (release && _fs.Stat(full) is { IsDirectory: false, IsDataless: false }
+                && _catalog.Get(row.Id) is { } current && current.ChangeSeq == row.ChangeSeq
+                && current.CurrentHash == row.CurrentHash)
+            {
+                SetRetention(current, true);
+            }
+
+            throw;
+        }
+        finally
+        {
+            if (release)
+            {
+                _policyReplies.TryRemove(row.ChangeSeq, out _);
+            }
         }
     }
 
@@ -1466,7 +1588,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
             && onDisk.Size == source.Size;
         string? discard = null;
         var applied = false;
-        var becameUploaded = false;
+        var notifySystem = false;
         _catalog.Update(row.Id, r =>
         {
             // The row may have moved on since it was read: only the generation that was confirmed is touched.
@@ -1481,6 +1603,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
             discard = release ? r.StagedPath : null;
             var next = r with
             {
+                KeepDownloaded = true,
                 CleanHash = hash,
                 CurrentHash = hash,
                 StagedPath = release ? null : r.StagedPath,
@@ -1488,8 +1611,14 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
             };
 
             // The item's "uploaded" flag turning true is a change the system only learns about by being told.
-            becameUploaded = !IsUploaded(r) && IsUploaded(next);
-            return becameUploaded ? next with { ChangeSeq = _catalog.NextSeq() } : next;
+            notifySystem = !IsUnconfirmed(r) && (!r.KeepDownloaded || (!IsUploaded(r) && IsUploaded(next)));
+            if (!notifySystem)
+            {
+                return next;
+            }
+
+            var seq = _catalog.NextSeq();
+            return next with { ChangeSeq = seq };
         });
 
         if (discard is not null)
@@ -1497,7 +1626,7 @@ public sealed partial class FileProviderAdapter : IPlatformAdapter, IPlatformAda
             TryDelete(discard);
         }
 
-        if (becameUploaded)
+        if (notifySystem)
         {
             NotifyChanged();
         }
